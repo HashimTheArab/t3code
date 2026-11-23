@@ -11,7 +11,11 @@ const at = (ms: number) => CLOCK_START + (ms * RATE) / 1000;
 const PRE_ROLL = (500 * RATE) / 1000;
 
 /** Splits a mono signal into whole frames; a trailing partial frame is dropped. */
-function energyFrames(signal: Float32Array, frameSamples: number, startSample = 0): EnergyFrame[] {
+function energyFrames(
+  signal: Float32Array,
+  frameSamples: number,
+  startSample: number,
+): EnergyFrame[] {
   const frames: EnergyFrame[] = [];
   for (let offset = 0; offset + frameSamples <= signal.length; offset += frameSamples) {
     let energy = 0;
@@ -75,8 +79,8 @@ function speech(spansMs: ReadonlyArray<readonly [number, number]>, totalMs: numb
 }
 
 describe.each([10, 20])("onset gate with %i ms frames", (frameMs) => {
-  const frames = (signal: Float32Array, startSample = CLOCK_START) =>
-    energyFrames(signal, (frameMs * RATE) / 1000, startSample);
+  const frames = (signal: Float32Array) =>
+    energyFrames(signal, (frameMs * RATE) / 1000, CLOCK_START);
   const gate = () => createOnsetGate(RATE);
 
   it("opens once at a burst's first sample with half a second of pre-roll", () => {

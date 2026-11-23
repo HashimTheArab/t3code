@@ -6,7 +6,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { PHRASES } from "./phrases.ts";
 
 // A real short instruction in each language, and one that contains a cancel word.
-const INSTRUCTIONS: Record<string, readonly [string, string]> = {
+const INSTRUCTIONS: Record<keyof typeof PHRASES, readonly [string, string]> = {
   de: ["Führ die Tests aus", "Nicht abbrechen, warte noch"],
   en: ["Run the tests", "Don't cancel that yet"],
   es: ["Ejecuta las pruebas", "No hace falta cancelar nada"],
@@ -19,12 +19,12 @@ const INSTRUCTIONS: Record<string, readonly [string, string]> = {
   zh: ["运行测试", "先不要取消"],
 };
 
-describe.each(Object.keys(INSTRUCTIONS))("%s phrases", (language) => {
-  const [instruction, containsCancel] = INSTRUCTIONS[language]!;
+describe.each(Object.keys(PHRASES) as Array<keyof typeof PHRASES>)("%s phrases", (language) => {
+  const [instruction, containsCancel] = INSTRUCTIONS[language];
   const spoken = { transcript: language === "pt" ? "pt-BR" : language, ui: "en" };
 
   it("cancel only as a whole utterance, ignoring case, punctuation and spacing", () => {
-    for (const phrase of PHRASES[language]!.cancel) {
+    for (const phrase of PHRASES[language].cancel) {
       expect(isCancelPhrase(phrase)).toBe(true);
       expect(isCancelPhrase(` ${phrase.toUpperCase().replaceAll(" ", "")}! `)).toBe(true);
       expect(isCancelPhrase(`${phrase} ${instruction}`)).toBe(false);
@@ -35,7 +35,7 @@ describe.each(Object.keys(INSTRUCTIONS))("%s phrases", (language) => {
   });
 
   it("flag hallucinations only as a whole utterance", () => {
-    for (const phrase of PHRASES[language]!.hallucinations) {
+    for (const phrase of PHRASES[language].hallucinations) {
       expect(isTranscriptionHallucination(`${phrase}.`, spoken)).toBe(true);
       expect(isTranscriptionHallucination(`${instruction} ${phrase}`, spoken)).toBe(false);
     }
@@ -61,7 +61,6 @@ describe("phrase language", () => {
     expect(hallucination("Silence.", "en-US")).toBe(true);
     expect(hallucination("Tack", "en", "sv")).toBe(false);
     expect(hallucination("Tack!", "sv-SE")).toBe(true);
-    expect(hallucination("Obrigado", "pt-BR")).toBe(true);
     expect(hallucination("Thank you", "it")).toBe(false);
   });
 

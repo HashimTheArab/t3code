@@ -1,11 +1,6 @@
 // Per transcript language, not UI catalog strings: the two can differ. Hallucinations are text
 // speech-to-text models emit for silence or noise, mostly subtitle credits from training data.
-export const PHRASES: Readonly<
-  Record<
-    string,
-    { readonly cancel: ReadonlyArray<string>; readonly hallucinations: ReadonlyArray<string> }
-  >
-> = {
+export const PHRASES = {
   de: {
     cancel: [
       "abbrechen",
@@ -192,7 +187,7 @@ export const PHRASES: Readonly<
       "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
     ],
   },
-};
+} as const;
 
 // Case, spacing, punctuation, accents, invisible joiners and full-width forms do not count;
 // spacing varies most in Korean, Japanese and Chinese transcripts.
@@ -224,9 +219,8 @@ export interface TranscriptLanguage {
 }
 
 /**
- * Whether the whole utterance is phantom text from silence or noise, including no words at all.
- * Hallucinations are real words elsewhere ("Tack", "Silence !"), so only the transcript's own
- * language applies; under "auto", the UI language plus English.
+ * Whether the whole utterance is phantom text from silence or noise, or has no words. Only the
+ * transcript's own language applies (UI plus English under "auto"): these are words elsewhere.
  */
 export function isTranscriptionHallucination(
   transcript: string,
