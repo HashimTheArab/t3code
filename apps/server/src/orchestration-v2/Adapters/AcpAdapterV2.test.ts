@@ -12904,6 +12904,161 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  // Opens an ACP v2 turn whose listed prompt attempts are refused as busy.
+  const openPromptEchoTurn = (busyAttempts: ReadonlySet<number>) =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      type Handler = Parameters<
+        AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]
+      >[0];
+      let onUpdate: Handler | undefined;
+      const prompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
+      const settle = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+      const instanceId = ProviderInstanceId.make("acp-test-prompt-echo");
+      const threadId = ThreadId.make("thread-acp-prompt-echo");
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          steersWithPrompt: () => true,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath: yield* bundledMockAgentPath,
+            wrapRuntime: (runtime) => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  onUpdate = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              prompt: (payload, promptOptions) =>
+                Effect.gen(function* () {
+                  prompts.push(payload.prompt);
+                  if (promptOptions?.dispatched) {
+                    yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                  }
+                  if (busyAttempts.has(prompts.length)) {
+                    return yield* EffectAcpErrors.AcpRequestError.internalError(
+                      "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.",
+                    );
+                  }
+                  return yield* Deferred.await(settle);
+                }),
+            }),
+          }),
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-prompt-echo"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const sessionId = providerThread.nativeThreadRef!.nativeId;
+      const input = makeTurnInput({
+        threadId,
+        providerThread,
+        instanceId,
+        runtimePolicy,
+        now: yield* DateTime.now,
+        messageText: "Start",
+      });
+      const providerTurnId = (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+        driver: ACP_TEST_DRIVER,
+        nativeTurnId: acpScopedNativeId(instanceId, `${sessionId}:turn:1`),
+      });
+      yield* runtime.startTurn(input);
+      return {
+        prompts,
+        steer: (text: string) =>
+          runtime.steerTurn({
+            threadId,
+            runId: input.runId,
+            providerThread,
+            providerTurnId,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make(`steer-${text}`),
+              text,
+              attachments: [],
+            },
+          }),
+        echo: (messageId: string, content: ReadonlyArray<unknown>) =>
+          onUpdate!({
+            sessionId,
+            update: { sessionUpdate: "user_message", messageId, content },
+          } as EffectAcpSchema.SessionNotification),
+        // Settles the turn and returns the native ids of the user items it showed.
+        shownUserMessages: Effect.gen(function* () {
+          yield* Deferred.succeed(settle, { stopReason: "end_turn" });
+          const events = yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          );
+          const ids = new Set(
+            Array.from(events).flatMap((event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "user_message"
+                ? [event.turnItem.nativeItemRef?.nativeId?.split(":user:message:")[1]]
+                : [],
+            ),
+          );
+          return [...ids].toSorted();
+        }),
+      };
+    });
+
+  // A steer echo carries the provider text, voice note included, into the transcript and handoff.
+  it.effect("drops ACP v2 echoes of its own prompts but not another client's same words", () =>
+    Effect.gen(function* () {
+      // The first steer finds the agent busy, and a second steer supersedes it.
+      const turn = yield* openPromptEchoTurn(new Set([2]));
+      yield* turn.steer("Rejected steer");
+      yield* turn.steer("Kept steer");
+      // The rejected steer's retry finds itself superseded and gives up.
+      yield* TestClock.adjust("1 minute");
+      assert.lengthOf(turn.prompts, 3);
+      const [start, rejected, kept] = turn.prompts;
+      yield* turn.echo(
+        "start",
+        start!.map((block) => ({ ...block, annotations: null, _meta: { echo: true } })),
+      );
+      // A repeated update of a matched echo must not use up the next prompt's match.
+      yield* turn.echo("start", kept!);
+      yield* turn.echo("kept", kept!);
+      yield* turn.echo("elsewhere-same-words", rejected!);
+      yield* turn.echo("elsewhere", [{ type: "text", text: "Typed elsewhere" }]);
+      assert.deepEqual(yield* turn.shownUserMessages, ["elsewhere", "elsewhere-same-words"]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("shows another client's same words sent while a busy steer waits to retry", () =>
+    Effect.gen(function* () {
+      const turn = yield* openPromptEchoTurn(new Set([2]));
+      yield* turn.steer("Same words");
+      // Short of the retry, so the refused attempt is the last one the agent saw.
+      yield* TestClock.adjust("500 millis");
+      assert.lengthOf(turn.prompts, 2);
+      yield* turn.echo("elsewhere-same-words", turn.prompts[1]!);
+      yield* TestClock.adjust("500 millis");
+      assert.lengthOf(turn.prompts, 3);
+      yield* turn.echo("retried", turn.prompts[2]!);
+      assert.deepEqual(yield* turn.shownUserMessages, ["elsewhere-same-words"]);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live(
     "delivers changed appContext on steersWithPrompt and preserves undelivered notes on slash or failed steer",
     () =>

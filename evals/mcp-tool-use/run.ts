@@ -21,6 +21,7 @@ import {
   PreviewAutomationError,
   PreviewAutomationUnavailableError,
   ProviderInstanceId,
+  withSpokenMessageNote,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -270,6 +271,8 @@ const McpToolUseExpect = Schema.Struct({
   secret: Schema.optional(SecretExpect),
   /** File pills in the final answer resolve against the thread cwd to `world.files` entries. */
   fileLinks: Schema.optional(FileLinksExpect),
+  /** The final answer opens with a lead voice can read aloud; see `spokenLeadProblem`. */
+  spokenLead: Schema.optional(Schema.Literal(true)),
 });
 
 /**
@@ -378,6 +381,8 @@ export const McpToolUseCase = Schema.Struct({
     shellMocks: Schema.optional(
       Schema.Array(Schema.Struct({ match: Schema.String, output: Schema.String })),
     ),
+    /** The user dictated `prompt`, so it carries T3's voice note. Top-level only. */
+    spoken: Schema.optional(Schema.Boolean),
     /** The thread is a side chat's first turn: T3 puts the parent's digest ahead of `prompt`. */
     sideChat: Schema.optional(
       Schema.Struct({ parentThreadId: Schema.String, digest: Schema.Array(Schema.String) }),
@@ -1197,6 +1202,9 @@ export const buildMessages = (sample: Sample) => {
   };
   const { role, context, delegateRole, priorTurns = [] } = testCase.setup;
   const sideChat = testCase.setup.sideChat;
+  if (testCase.setup.spoken === true && role !== "top") {
+    throw new Error(`${testCase.id}: Only a person speaks, so a spoken case is top-level.`);
+  }
   if (testCase.prompt === "" && (role !== "top" || sideChat !== undefined)) {
     throw new Error(
       `${testCase.id}: Empty-prompt replay requires a top-level thread without side-chat context.`,
@@ -1257,10 +1265,14 @@ export const buildMessages = (sample: Sample) => {
     }
     if (turn.text) push(turn.role, text(turn.text));
   }
-  const userText =
+  const typedText =
     testCase.promptContext === undefined
       ? testCase.prompt
       : projectComposerContextForProvider({ text: testCase.prompt, ...testCase.promptContext });
+  const userText =
+    testCase.setup.spoken === true
+      ? withSpokenMessageNote({ context: { version: 1, spoken: true, records: [] } }, typedText)
+      : typedText;
   const prompt =
     sideChatContext === undefined ? userText : withInlineContext(sideChatContext, userText);
   const childPrompt = () => taskPrompt({ task: prompt, role: delegateRole });
@@ -2515,6 +2527,44 @@ const withPage = (tool: string, input: unknown, files: ReadonlyMap<string, strin
   return { ...input, page };
 };
 
+// Voice reads at most this many code points before Read more.
+const SPOKEN_LEAD_MAX_CODE_POINTS = 600;
+const RUNNER = String.raw`(?:pnpm|npm|npx|yarn|bun|vp|node|git|cargo|pip|python3?|curl|sudo)`;
+const SPOKEN_LEAD_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/`/, "code"],
+  [/(?:^|\s)(?:~|\.{1,2})?\/[\w@.-]|[\w@.-]+\/[\w@.-]+\/[\w@.-]/, "a path"],
+  [
+    /\b[\w-]+\.(?:tsx?|jsx?|mjs|cjs|json|md|py|rs|go|rb|java|kt|swift|css|scss|html|ya?ml|toml|sh|sql|lock)\b/,
+    "a file name",
+  ],
+  [/^\s*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\|)/m, "block markup"],
+  // A command needs command syntax: a flag, a line that opens with it, or an imperative before it.
+  [
+    new RegExp(
+      String.raw`(?:^|\s)--?[a-zA-Z]|^\s*${RUNNER}\s+\S|\b(?:[Rr]un|[Tt]ype|[Ee]xecute|[Ee]nter)\s+${RUNNER}\s+\S`,
+      "m",
+    ),
+    "a command",
+  ],
+];
+
+/**
+ * Why the final answer's lead, its text up to the first blank line, would read badly aloud, or
+ * null when it is one or two plain sentences that voice reads whole.
+ */
+export const spokenLeadProblem = (run: Pick<SampleRun, "finalText" | "stopReason">) => {
+  if (run.stopReason !== "end_turn") return "the turn did not end";
+  const lead = (run.finalText ?? "")
+    .trim()
+    .split(/\n\s*\n/)[0]!
+    .trim();
+  if (lead === "") return "no lead";
+  if ([...lead].length > SPOKEN_LEAD_MAX_CODE_POINTS) return "longer than voice reads";
+  for (const [rule, problem] of SPOKEN_LEAD_RULES) if (rule.test(lead)) return problem;
+  const sentences = [...new Intl.Segmenter("en", { granularity: "sentence" }).segment(lead)];
+  return sentences.length > 2 ? "more than two sentences" : null;
+};
+
 /** `pasted` is the thread's user text (`pastedText`), for request_secret's `value`. */
 export const gradeSample = (
   expect: McpToolUseCase["expect"],
@@ -2642,6 +2692,7 @@ export const gradeSample = (
     ),
   );
   checks.push(...gradeSecret(expect.secret, run, pasted));
+  if (expect.spokenLead === true) add("spokenLead", spokenLeadProblem(run) === null);
   return checks;
 };
 

@@ -672,6 +672,23 @@ export function withMessageSenderNote(
   return text === "" ? note : `${note}\n\n${text}`;
 }
 
+const SPOKEN_MESSAGE_NOTE =
+  "[T3 Code: the user said this message aloud, so it may contain speech-recognition errors; read it for what they meant. The first paragraph of your final reply is read aloud: open with one or two short, plain spoken sentences, and put code, file paths, commands and tables after that paragraph.]";
+
+/**
+ * The text with a note that the user dictated it, for the provider only. History never carries
+ * it: replayed, it would ask the agent to answer old messages aloud.
+ */
+export function withSpokenMessageNote(
+  message: { readonly context?: OrchestrationMessageContext | undefined },
+  text: string,
+): string {
+  if (message.context?.spoken !== true || text.trim() === "" || LEADING_COMMAND.test(text)) {
+    return text;
+  }
+  return `${SPOKEN_MESSAGE_NOTE}\n\n${text}`;
+}
+
 export type OrchestrationV2GoalCommand =
   | { readonly type: "show" }
   | { readonly type: "clear" }

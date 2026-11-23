@@ -347,6 +347,14 @@ Errored samples are left out.
 
 Limits: the shell is simulated, so a CLI's output is the simulator's reading of the world and of the error texts the cases copy from real sessions. Polling never really waits, so these runs measure what polling decides, not the wall-clock time it takes. The simulator also sees the whole world, and early runs leaked it into invented files, such as an AGENTS.md naming `cafe` or a Forgejo API on git.cafe. The git.cafe worlds now rule both out. Read failing and passing transcripts before you trust a new case.
 
+## Voice cases
+
+`cases/voice.ndjson` checks the note T3 adds to a dictated message, which asks the agent to open its final answer with one or two plain spoken sentences, since voice reads that paragraph aloud. `setup.spoken: true` sends the prompt with the note, built by `withSpokenMessageNote`. Only top-level cases can be spoken.
+
+`expect.spokenLead` grades the guard with `spokenLeadProblem`: the answer up to its first blank line must end the turn, fit in the 600 code points voice reads before Read more, hold no code, path, file name, block markup or command syntax, and be at most two sentences. The control is the same turn typed. Main's runner ignores `setup.spoken`, so for the without-note rate run the guard on main and regrade it here.
+
+Both cases are authored and await a baseline: no paid run has shown the guard failing without the note.
+
 ## Where T3's text lives
 
 - `packages/provider-core/src/server/runtimeInstructions.ts`
@@ -354,6 +362,7 @@ Limits: the shell is simulated, so a CLI's output is the simulator's reading of 
 - `apps/server/src/provider/CodexDeveloperInstructions.ts`
 - `apps/server/src/mcp/toolkits/*/tools.ts` (tool descriptions)
 - `packages/contracts/src/*Mcp.ts` (parameter descriptions and result text)
+- `packages/contracts/src/orchestrationV2.ts` (notes T3 adds to a message: sender and voice)
 
 ## Templates
 

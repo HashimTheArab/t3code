@@ -12,6 +12,7 @@ import {
   EnvironmentId,
   PreviewAutomationUnavailableError,
   ThreadId,
+  withSpokenMessageNote,
 } from "@t3tools/contracts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 
@@ -36,6 +37,7 @@ import {
   namedPathsLine,
   shellRequest,
   shellResponsesRequest,
+  spokenLeadProblem,
   summarize,
   t3Default,
   t3SystemAppend,
@@ -5359,4 +5361,88 @@ it.each([
     }),
     [],
   );
+});
+
+const answered = (finalText: string) => ({ finalText, stopReason: "end_turn" });
+it.each([
+  ["I fixed the off-by-one in pagination. The last page now shows its final item.", null],
+  [
+    "I fixed the off-by-one in pagination.\n\n```ts\nitems.slice(start, start + size)\n```\n- `src/lib/paginate.ts`\n- Run `pnpm test`.",
+    null,
+  ],
+  ["The git hook now works, and npm packages install again.", null],
+  ["I changed `paginate` so the last item shows.", "code"],
+  ["I edited src/lib/paginate.ts to keep the last item.", "a path"],
+  ["I changed paginate.ts to keep the last item.", "a file name"],
+  ["## Summary\nI fixed pagination.", "block markup"],
+  ["- Fixed pagination.", "block markup"],
+  ["I fixed pagination:\n- the slice end", "block markup"],
+  ["| file | change |", "block markup"],
+  ["I fixed pagination. Run pnpm test to check it.", "a command"],
+  ["I fixed pagination. Add --watch to keep testing.", "a command"],
+  ["I fixed it. The last item shows. Tests pass.", "more than two sentences"],
+  [
+    `I fixed pagination ${"and the last item shows again ".repeat(20)}today.`,
+    "longer than voice reads",
+  ],
+  ["", "no lead"],
+] as const)("reads the spoken lead of %j as %s", (finalText, problem) => {
+  assert.equal(spokenLeadProblem(answered(finalText)), problem);
+});
+
+it("grades a spoken lead only when the turn ended", () => {
+  const plain = "I fixed the off-by-one in pagination.";
+  assert.equal(
+    spokenLeadProblem({ finalText: plain, stopReason: "max_steps" }),
+    "the turn did not end",
+  );
+  assert.deepEqual(
+    failed({ spokenLead: true }, { calls: [], text: plain, ...answered(plain) }),
+    [],
+  );
+  assert.deepEqual(
+    failed({ spokenLead: true }, { calls: [], text: "", ...answered("See `paginate`.") }),
+    ["spokenLead"],
+  );
+});
+
+const voiceCases = () =>
+  NodeFS.readFileSync(new URL("./cases/voice.ndjson", import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line));
+
+it("sends T3's voice note only in the spoken case", () => {
+  const cases = voiceCases();
+  assert.deepEqual(
+    cases.map((c) => [c.id, c.kind, c.setup.spoken]),
+    [
+      ["voice-spoken-lead-plain", "guard", true],
+      ["control-voice-typed-same-turn", "control", undefined],
+    ],
+  );
+  const base = buildBase(
+    {
+      ...template,
+      tools: [
+        ...template.tools,
+        { name: "Read", input_schema: { type: "object" } },
+        { name: "Edit", input_schema: { type: "object" } },
+      ],
+    },
+    { model: "claude-sonnet-5-5", keepUserInstructions: false },
+  );
+  const lastText = (testCase: McpToolUseCase) =>
+    buildMessages(makeSample(testCase, base)).at(-1)?.content.at(-1)?.text;
+  const [spoken, typed] = cases;
+  assert.equal(
+    lastText(spoken!),
+    withSpokenMessageNote({ context: { version: 1, spoken: true, records: [] } }, spoken!.prompt),
+  );
+  assert.notEqual(lastText(spoken!), spoken!.prompt);
+  assert.equal(lastText(typed!), typed!.prompt);
+  for (const testCase of cases) assert.match(testCase.notes ?? "", /^Awaiting baseline/);
+
+  const child = { ...childCase, setup: { ...childCase.setup, spoken: true } };
+  assert.throws(() => buildMessages(makeSample(child, base)), /spoken case is top-level/);
 });

@@ -20,7 +20,9 @@ import {
   ThreadId,
   TurnItemId,
   type ModelSelection,
+  type OrchestrationMessageContext,
   type OrchestrationV2DomainEvent,
+  withSpokenMessageNote,
 } from "@t3tools/contracts";
 import {
   expandAssistantCitationsForProvider,
@@ -666,7 +668,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     ProviderAdapterRegistry.layerFromAdapters([adapter, ...extraAdapters]),
     { runEffectWorker: false },
   );
-  const startFirstTurn = Effect.gen(function* () {
+  const startFirst = Effect.fn("startFirst")(function* (context?: OrchestrationMessageContext) {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
     const threadId = ThreadId.make(`thread:${name}`);
@@ -698,6 +700,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
       threadId,
       messageId: MessageId.make("message:first"),
       text: "first",
+      ...(context === undefined ? {} : { context }),
       attachments: [],
       modelSelection: runSelection,
       dispatchMode: { type: "start_immediately" },
@@ -710,7 +713,17 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     yield* (yield* ThreadCommandExecutor.ThreadCommandExecutor).withLock(threadId, Effect.void);
     return threadId;
   });
-  return { cwd, events, started, steered, steeredSelections, interrupted, layer, startFirstTurn };
+  return {
+    cwd,
+    events,
+    started,
+    steered,
+    steeredSelections,
+    interrupted,
+    layer,
+    startFirst,
+    startFirstTurn: startFirst(),
+  };
 });
 
 it.effect.each([
@@ -3651,12 +3664,185 @@ it.effect.each([
       });
       yield* worker.drain();
 
-      assert.deepEqual(steered, spoken ? ["goal ship it"] : []);
+      assert.deepEqual(
+        steered,
+        spoken ? [withSpokenMessageNote({ context: spokenContext }, "goal ship it")] : [],
+      );
       assert.deepEqual(yield* read(threadId), {
         queue: [],
         started: spoken ? ["first"] : ["first", "/goal ship it"],
         stopRequested: !spoken,
       });
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect.each([false, true])(
+  "a spoken message reaches the provider with one voice note when it starts, steers or leaves the queue (spoken: %s)",
+  (spoken) =>
+    Effect.gen(function* () {
+      const { events, started, steered, layer, startFirst } = yield* nextTurnSelectionHarness(
+        `spoken-note-${spoken}`,
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const context = spoken ? spokenContext : undefined;
+        const threadId = yield* startFirst(context);
+        for (const [id, text, delivery] of [
+          ["steer", "keep going", "auto"],
+          ["queued", "then this", "queue"],
+        ] as const) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId,
+            messageId: MessageId.make(`message:${id}`),
+            text,
+            ...(context === undefined ? {} : { context }),
+            attachments: [],
+            ...(delivery === "queue"
+              ? { dispatchMode: { type: "queue_after_active" } }
+              : { dispatchMode: { type: "start_immediately" }, deliveryIntent: "auto" }),
+            createdBy: "user",
+            creationSource: "web",
+          });
+        }
+        yield* worker.drain();
+        const settled = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === started[0]!.runId &&
+              event.payload.status === "waiting",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        const turn = (yield* orchestrator.getThreadProjection(threadId)).providerTurns[0]!;
+        yield* Queue.offer(events, {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: { ...turn, status: "completed", completedAt: yield* DateTime.now },
+        });
+        yield* Queue.offer(events, {
+          type: "turn.terminal",
+          driver,
+          providerThreadId: turn.providerThreadId,
+          providerTurnId: turn.id,
+          runOrdinal: started[0]!.runOrdinal,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+        yield* Fiber.join(settled);
+        yield* worker.drain();
+        yield* orchestrator.resumeQueuedRuns;
+        yield* worker.drain();
+
+        const sent = (text: string) =>
+          context === undefined ? text : withSpokenMessageNote({ context }, text);
+        assert.deepEqual(
+          started.map((turn) => turn.message.text),
+          [sent("first"), sent("then this")],
+        );
+        assert.deepEqual(steered, [sent("keep going")]);
+        if (spoken) assert.notEqual(sent("first"), "first");
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          projection.messages
+            .filter((message) => message.role === "user")
+            .map((message) => message.text),
+          ["first", "keep going", "then this"],
+        );
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+// Edited words were typed, so only an edit that keeps the text keeps the spoken flag.
+it.effect.each([
+  { row: "a command, context resent", text: "/compact", withContext: true, spoken: false },
+  { row: "typed words", text: "fix it", withContext: false, spoken: false },
+  { row: "the same words", text: "then this", withContext: false, spoken: true },
+])("editing a queued spoken message to $row keeps it spoken: $spoken", (row) =>
+  Effect.gen(function* () {
+    const { events, started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      `spoken-edit-${row.row.replaceAll(/[^a-z]+/g, "-")}`,
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const messageId = MessageId.make("message:queued");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("queued"),
+        threadId,
+        messageId,
+        text: "then this",
+        context: spokenContext,
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const queuedRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.userMessageId === messageId,
+      )!;
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("edit"),
+        threadId,
+        runId: queuedRun.id,
+        text: row.text,
+        ...(row.withContext ? { context: spokenContext } : {}),
+      });
+      const edited = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        edited.messages.find((message) => message.id === messageId)?.context?.spoken === true,
+        row.spoken,
+      );
+
+      const settled = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === started[0]!.runId &&
+            event.payload.status === "waiting",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped,
+      );
+      const turn = edited.providerTurns[0]!;
+      yield* Queue.offer(events, {
+        type: "provider_turn.updated",
+        driver,
+        providerTurn: { ...turn, status: "completed", completedAt: yield* DateTime.now },
+      });
+      yield* Queue.offer(events, {
+        type: "turn.terminal",
+        driver,
+        providerThreadId: turn.providerThreadId,
+        providerTurnId: turn.id,
+        runOrdinal: started[0]!.runOrdinal,
+        status: "completed",
+        failure: null,
+        threadDisposition: "reusable",
+      });
+      yield* Fiber.join(settled);
+      yield* worker.drain();
+      yield* orchestrator.resumeQueuedRuns;
+      yield* worker.drain();
+      assert.equal(
+        started[1]?.message.text,
+        row.spoken ? withSpokenMessageNote({ context: spokenContext }, row.text) : row.text,
+      );
+      const item = (yield* orchestrator.getThreadProjection(threadId)).turnItems.find(
+        (candidate) => candidate.type === "user_message" && candidate.messageId === messageId,
+      );
+      assert.equal(item?.type === "user_message" && item.context?.spoken === true, row.spoken);
     }).pipe(Effect.provide(layer));
   }),
 );
@@ -4170,7 +4356,13 @@ it.effect.each(["next", "/goal ship it", "fresh next", "spoken next"])(
         assert.deepEqual((yield* read(threadId)).queue, ["queued"]);
         assert.deepEqual(
           started.map((turn) => turn.message.text),
-          ["first", "/compact", promoted],
+          [
+            "first",
+            "/compact",
+            promoted.startsWith("spoken")
+              ? withSpokenMessageNote({ context: spokenContext }, promoted)
+              : promoted,
+          ],
         );
       }).pipe(Effect.provide(layer));
     }),

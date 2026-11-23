@@ -214,6 +214,44 @@ function sendPromptWhenIdle<A>(
   );
 }
 
+// An echo may add `_meta` or spell an absent field as null; neither changes the prompt.
+const promptBlockContent = (block: EffectAcpSchema.ContentBlock) =>
+  Object.fromEntries(
+    Object.entries(block).filter(([key, value]) => key !== "_meta" && value != null),
+  );
+
+function isPromptEcho(
+  echo: ReadonlyArray<EffectAcpSchema.ContentBlock>,
+  prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>,
+): boolean {
+  return (
+    echo.length === prompt.length &&
+    echo.every((block, index) =>
+      Equal.equals(promptBlockContent(block), promptBlockContent(prompt[index]!)),
+    )
+  );
+}
+
+/** A refused attempt is never echoed, so the same words before a retry are another client's. */
+function sendExpectingEcho<A>(
+  turn: Pick<ActiveAcpTurn, "pendingPromptEchoes" | "matchesPromptEchoes">,
+  prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>,
+  send: Effect.Effect<A, EffectAcpErrors.AcpError>,
+): Effect.Effect<A, EffectAcpErrors.AcpError> {
+  if (!turn.matchesPromptEchoes) return send;
+  return Effect.suspend(() => {
+    turn.pendingPromptEchoes.push(prompt);
+    return send.pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          const index = turn.pendingPromptEchoes.indexOf(prompt);
+          if (index !== -1) turn.pendingPromptEchoes.splice(index, 1);
+        }),
+      ),
+    );
+  });
+}
+
 /**
  * Emit first chunks and segment-close events immediately; coalesce later chunks into full-text snapshots.
  * This avoids quadratic output; scheduled flushes can run late under host load.
@@ -1694,11 +1732,13 @@ interface ActiveAcpTurn {
   readonly startedAt: DateTime.Utc;
   readonly completed: Deferred.Deferred<void, never>;
   readonly itemOrdinals: Map<string, number>;
-  readonly outgoingPrompt?: ReadonlyArray<EffectAcpSchema.ContentBlock> | undefined;
+  readonly matchesPromptEchoes: boolean; // ACP v2 echoes prompts without the id we saw
+  /** Prompts with the agent and not yet echoed back, matched by content. */
+  readonly pendingPromptEchoes: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>>;
   appContextOffered?: ReadonlyMap<string, string> | undefined;
   readonly appContextCommittedSequence: Map<string, number>;
   appContextSequence: number;
-  consumedPromptMessageId?: string;
+  readonly consumedPromptMessageIds: Set<string>;
   readonly user: ActiveTextStream;
   readonly assistant: ActiveTextStream;
   readonly reasoning: ActiveTextStream;
@@ -6155,23 +6195,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* emitProviderRetry(context, "completed");
           }
           if (
-            context.outgoingPrompt !== undefined &&
-            (update.sessionUpdate === "user_message" ||
-              update.sessionUpdate === "user_message_chunk")
+            update.sessionUpdate === "user_message" ||
+            update.sessionUpdate === "user_message_chunk"
           ) {
             // ACP v2 prompt acknowledgments lack a messageId; correlate one full echo by content.
-            if (
-              context.consumedPromptMessageId === undefined &&
-              update.sessionUpdate === "user_message" &&
-              Equal.equals(update.content, context.outgoingPrompt)
-            ) {
-              context.consumedPromptMessageId = update.messageId;
-            }
-            if (
-              context.consumedPromptMessageId !== undefined &&
-              context.consumedPromptMessageId === update.messageId
-            )
+            const messageId = update.messageId ?? undefined;
+            if (messageId !== undefined && context.consumedPromptMessageIds.has(messageId)) return;
+            const echoed =
+              update.sessionUpdate === "user_message"
+                ? context.pendingPromptEchoes.findIndex((prompt) =>
+                    isPromptEcho(update.content ?? [], prompt),
+                  )
+                : -1;
+            if (echoed !== -1) {
+              context.pendingPromptEchoes.splice(echoed, 1);
+              if (messageId !== undefined) context.consumedPromptMessageIds.add(messageId);
               return;
+            }
           }
           switch (update.sessionUpdate) {
             case "state_update": {
@@ -9681,10 +9721,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               startedAt,
               completed,
               itemOrdinals: new Map(),
-              outgoingPrompt:
-                (yield* Ref.get(activeSessionSetup))?.initializeResult.protocolVersion === 2
-                  ? promptParts?.prompt
-                  : undefined,
+              matchesPromptEchoes:
+                (yield* Ref.get(activeSessionSetup))?.initializeResult.protocolVersion === 2,
+              pendingPromptEchoes: [],
+              consumedPromptMessageIds: new Set(),
               appContextOffered:
                 promptParts !== null &&
                 promptParts.appContextEntries.length > 0 &&
@@ -9915,7 +9955,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                      () =>
+                        sendExpectingEcho(
+                          context,
+                          promptParts!.prompt,
+                          runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                        ),
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
@@ -10060,9 +10105,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       sendPromptWhenIdle(
                         context,
                         () =>
-                          runtime.prompt(
-                            { prompt: steerPrompt },
-                            { dispatched, released: releasedForSteer },
+                          sendExpectingEcho(
+                            context,
+                            steerPrompt,
+                            runtime.prompt(
+                              { prompt: steerPrompt },
+                              { dispatched, released: releasedForSteer },
+                            ),
                           ),
                         superseded,
                       ),

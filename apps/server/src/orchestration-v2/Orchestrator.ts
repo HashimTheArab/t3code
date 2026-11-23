@@ -116,6 +116,7 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
@@ -12521,6 +12522,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const emitEvent = emit(events, command);
     const editedAttachments =
       command.attachments === undefined ? {} : { attachments: command.attachments };
+    // Edited words were typed, so only an edit that keeps the text stays spoken.
+    const staysSpoken = isSpokenMessage(queuedMessage) && command.text === queuedMessage.text;
+    const context = command.context ?? queuedMessage.context;
+    const editedContext =
+      context === undefined
+        ? {}
+        : {
+            context: staysSpoken ? { ...context, spoken: true } : Struct.omit(context, ["spoken"]),
+          };
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -12532,7 +12542,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...queuedMessage,
         text: command.text,
         ...editedAttachments,
-        ...(command.context ? { context: command.context } : {}),
+        ...editedContext,
         updatedAt: now,
       }),
     });
@@ -12548,7 +12558,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...queuedTurnItem,
           text: command.text,
           ...editedAttachments,
-          ...(command.context ? { context: command.context } : {}),
+          ...editedContext,
           updatedAt: now,
         }),
       });
