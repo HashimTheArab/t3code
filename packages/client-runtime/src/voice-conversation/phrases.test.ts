@@ -88,4 +88,30 @@ describe("phrase language", () => {
       expect(isTranscriptionHallucination("👍🏽 ❤️ 👨‍👩‍👧", language)).toBe(true);
     }
   });
+
+  it("drops non-speech tags in every shipped language", () => {
+    const tags: Record<keyof typeof PHRASES, string> = {
+      de: "(Applaus) [Gelächter]",
+      en: "[MUSIC PLAYING] (laughs)",
+      es: "(Aplausos) [Risas]",
+      fr: "[Rires] (Applaudissements)",
+      ja: "(拍手) [笑い]",
+      ko: "[음악] (박수)",
+      pt: "[Risos] (Aplausos)",
+      ru: "[Смех] (Аплодисменты)",
+      sv: "(Applåder) [Skratt]",
+      zh: "[掌声] (笑声)",
+    };
+    for (const [code, text] of Object.entries(tags)) {
+      expect(isTranscriptionHallucination(text, { transcript: code, ui: "en" })).toBe(true);
+      expect(isTranscriptionHallucination(text, { transcript: "auto", ui: "en" })).toBe(true);
+    }
+  });
+
+  it("matches a hallucination left beside a non-speech tag", () => {
+    const english = { transcript: "en", ui: "en" };
+    expect(isTranscriptionHallucination("[BLANK_AUDIO] (Thank you)", english)).toBe(true);
+    expect(isTranscriptionHallucination("[Music] Thanks for watching!", english)).toBe(true);
+    expect(isTranscriptionHallucination("[Music] Run the tests", english)).toBe(false);
+  });
 });

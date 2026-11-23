@@ -207,13 +207,14 @@ const HALLUCINATIONS = new Map(
   Object.entries(PHRASES).map(([language, entry]) => [language, phraseSet(entry.hallucinations)]),
 );
 
-// Engines tag non-speech as [BLANK_AUDIO] or (music) whatever the language; any other bracketed
-// text may be speech.
+// Engines tag non-speech as [BLANK_AUDIO] or (music) in the transcript's language; any other
+// bracketed text may be speech.
 const NON_SPEECH_TAGS = phraseSet([
   "blank audio",
   "no speech",
   "silence",
   "music",
+  "music playing",
   "applause",
   "laughter",
   "laughs",
@@ -221,11 +222,43 @@ const NON_SPEECH_TAGS = phraseSet([
   "noise",
   "background noise",
   "musik",
+  "applaus",
+  "gelächter",
+  "lachen",
+  "stille",
   "música",
+  "aplausos",
+  "risas",
+  "risos",
+  "silencio",
+  "silêncio",
   "musique",
-  "музыка",
+  "applaudissements",
+  "rires",
   "音楽",
+  "拍手",
+  "笑い",
+  "笑",
+  "無音",
+  "음악",
+  "박수",
+  "웃음",
+  "침묵",
+  "музыка",
+  "аплодисменты",
+  "смех",
+  "тишина",
+  "applåder",
+  "skratt",
+  "tystnad",
   "音乐",
+  "音樂",
+  "掌声",
+  "掌聲",
+  "笑声",
+  "笑聲",
+  "静音",
+  "靜音",
 ]);
 
 const primarySubtag = (tag: string) => tag.trim().toLowerCase().split(/[-_]/)[0]!;
@@ -248,11 +281,12 @@ export function isTranscriptionHallucination(
   transcript: string,
   language: TranscriptLanguage,
 ): boolean {
-  const phrase = normalizePhrase(transcript);
-  const untagged = transcript.replace(/\[([^\]]*)\]|\(([^)]*)\)/g, (tag, square, round) =>
-    NON_SPEECH_TAGS.has(normalizePhrase(square ?? round)) ? "" : tag,
+  const phrase = normalizePhrase(
+    transcript.replace(/\[([^\]]*)\]|\(([^)]*)\)/g, (tag, square, round) =>
+      NON_SPEECH_TAGS.has(normalizePhrase(square ?? round)) ? "" : tag,
+    ),
   );
-  if (normalizePhrase(untagged) === "") return true;
+  if (phrase === "") return true;
   const languages =
     language.transcript === "auto"
       ? [primarySubtag(language.ui), "en"]
