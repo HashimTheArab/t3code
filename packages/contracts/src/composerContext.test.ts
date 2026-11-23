@@ -227,6 +227,13 @@ describe("OrchestrationMessageContext", () => {
     expect(decodeContext(wire).records.map((record) => record.contextId)).toEqual(["ctx_1"]);
   });
 
+  it("keeps the spoken flag, decodes contexts without it, and rejects a non-boolean", () => {
+    const encode = Schema.encodeUnknownSync(Schema.toCodecJson(OrchestrationMessageContext));
+    expect(decodeContext(encode({ version: 1, records: [], spoken: true })).spoken).toBe(true);
+    expect(decodeContext({ version: 1, records: [] }).spoken).toBeUndefined();
+    expect(() => decodeContext({ version: 1, records: [], spoken: "yes" })).toThrow();
+  });
+
   it("rejects oversized arrays before dropping malformed records", () => {
     expect(() =>
       decodeContext({ version: 1, records: Array.from({ length: 201 }, () => ({})) }),
