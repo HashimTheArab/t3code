@@ -37,7 +37,6 @@ import {
   namedPathsLine,
   shellRequest,
   shellResponsesRequest,
-  spokenLeadDiagnostic,
   spokenLeadProblem,
   summarize,
   t3Default,
@@ -5413,13 +5412,13 @@ const voiceCases = () =>
     .split("\n")
     .map((line) => decodeDeviceCase(line));
 
-it("sends T3's voice note only in the spoken arm, and records both arms' leads", () => {
+it("sends T3's voice note only in the spoken case", () => {
   const cases = voiceCases();
   assert.deepEqual(
     cases.map((c) => [c.id, c.kind, c.setup.spoken]),
     [
       ["voice-spoken-lead-plain", "guard", true],
-      ["control-voice-typed-same-turn", "control", false],
+      ["control-voice-typed-same-turn", "control", undefined],
     ],
   );
   const base = buildBase(
@@ -5442,40 +5441,8 @@ it("sends T3's voice note only in the spoken arm, and records both arms' leads",
   );
   assert.notEqual(lastText(spoken!), spoken!.prompt);
   assert.equal(lastText(typed!), typed!.prompt);
-  for (const testCase of cases) {
-    assert.match(testCase.notes ?? "", /^Awaiting baseline/);
-    assert.deepEqual(spokenLeadDiagnostic(testCase, answered("See `paginate`.")), {
-      spokenLead: { pass: false, problem: "code" },
-    });
-  }
-  assert.deepEqual(spokenLeadDiagnostic(childCase, answered("See `paginate`.")), {});
+  for (const testCase of cases) assert.match(testCase.notes ?? "", /^Awaiting baseline/);
 
-  for (const spokenSetting of [true, false]) {
-    const child = { ...childCase, setup: { ...childCase.setup, spoken: spokenSetting } };
-    assert.throws(() => buildMessages(makeSample(child, base)), /spoken case is top-level/);
-  }
-});
-
-it("adds an ungraded spoken lead table only when a run has voice cases", () => {
-  const usage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
-  const row = (id: string, spokenLead?: boolean) => ({
-    id,
-    kind: "guard" as const,
-    pattern: "spoken reply lead",
-    role: "top",
-    pass: true,
-    usage,
-    shellUsage: usage,
-    ...(spokenLead === undefined ? {} : { spokenLead: { pass: spokenLead } }),
-  });
-  const options = {
-    header: "run",
-    shellModel: "claude-haiku-5-5",
-    model: "claude-sonnet-5-5",
-  } as const;
-  const summary = summarize([row("V", true), row("V", false), row("C")], options);
-  assert.include(summary, "## Spoken lead (not graded)");
-  assert.include(summary, "| V | 1 of 2 |");
-  assert.notInclude(summary.split("## Spoken lead")[1], "| C |");
-  assert.notInclude(summarize([row("C")], options), "Spoken lead");
+  const child = { ...childCase, setup: { ...childCase.setup, spoken: true } };
+  assert.throws(() => buildMessages(makeSample(child, base)), /spoken case is top-level/);
 });

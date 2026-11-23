@@ -640,9 +640,7 @@ export function isCompactionCommandMessage(message: CompactionMessageFields): bo
   );
 }
 
-// Skill parsers read `$5M` as money, not a mention.
-const LEADING_COMMAND =
-  /^\s*(?:\/|\p{Sc}(?![0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?(?:\s|$))[a-zA-Z0-9:_-]*[a-zA-Z])/u;
+const LEADING_COMMAND = /^\s*(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u;
 
 /**
  * Who sent a message, in a line the model reads before its text, or the text unchanged when a

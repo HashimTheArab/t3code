@@ -349,9 +349,9 @@ Limits: the shell is simulated, so a CLI's output is the simulator's reading of 
 
 ## Voice cases
 
-`cases/voice.ndjson` checks the note T3 adds to a dictated message, which asks the agent to open its final answer with one or two plain spoken sentences, since voice reads that paragraph aloud. `setup.spoken: true` sends the prompt with the note, built by `withSpokenMessageNote`; `false` sends it unchanged as the typed arm. Only top-level cases can be spoken.
+`cases/voice.ndjson` checks the note T3 adds to a dictated message, which asks the agent to open its final answer with one or two plain spoken sentences, since voice reads that paragraph aloud. `setup.spoken: true` sends the prompt with the note, built by `withSpokenMessageNote`. Only top-level cases can be spoken.
 
-`expect.spokenLead` grades the flagged case with `spokenLeadProblem`: the answer up to its first blank line must end the turn, fit in the 600 code points voice reads before Read more, hold no code, path, file name, block markup or command syntax, and be at most two sentences. Both arms record the same check ungraded as `spokenLead` in `results.jsonl`, and the summary's "Spoken lead (not graded)" table compares them, while the control passes on the shared detail check alone.
+`expect.spokenLead` grades the guard with `spokenLeadProblem`: the answer up to its first blank line must end the turn, fit in the 600 code points voice reads before Read more, hold no code, path, file name, block markup or command syntax, and be at most two sentences. The control is the same turn typed. Main's runner ignores `setup.spoken`, so for the without-note rate run the guard on main and regrade it here.
 
 Both cases are authored and await a baseline: no paid run has shown the guard failing without the note.
 

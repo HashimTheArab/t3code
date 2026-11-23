@@ -381,10 +381,7 @@ export const McpToolUseCase = Schema.Struct({
     shellMocks: Schema.optional(
       Schema.Array(Schema.Struct({ match: Schema.String, output: Schema.String })),
     ),
-    /**
-     * true: the user dictated `prompt`, so it carries T3's voice note. false: the typed arm of a
-     * voice comparison. Either records the ungraded spoken-lead diagnostic. Top-level only.
-     */
+    /** The user dictated `prompt`, so it carries T3's voice note. Top-level only. */
     spoken: Schema.optional(Schema.Boolean),
     /** The thread is a side chat's first turn: T3 puts the parent's digest ahead of `prompt`. */
     sideChat: Schema.optional(
@@ -1205,7 +1202,7 @@ export const buildMessages = (sample: Sample) => {
   };
   const { role, context, delegateRole, priorTurns = [] } = testCase.setup;
   const sideChat = testCase.setup.sideChat;
-  if (testCase.setup.spoken !== undefined && role !== "top") {
+  if (testCase.setup.spoken === true && role !== "top") {
     throw new Error(`${testCase.id}: Only a person speaks, so a spoken case is top-level.`);
   }
   if (testCase.prompt === "" && (role !== "top" || sideChat !== undefined)) {
@@ -2530,7 +2527,7 @@ const withPage = (tool: string, input: unknown, files: ReadonlyMap<string, strin
   return { ...input, page };
 };
 
-// R7 reads at most this much of an answer before Read more.
+// Voice reads at most this many code points before Read more.
 const SPOKEN_LEAD_MAX_CODE_POINTS = 600;
 const RUNNER = String.raw`(?:pnpm|npm|npx|yarn|bun|vp|node|git|cargo|pip|python3?|curl|sudo)`;
 const SPOKEN_LEAD_RULES: ReadonlyArray<readonly [RegExp, string]> = [
@@ -2566,16 +2563,6 @@ export const spokenLeadProblem = (run: Pick<SampleRun, "finalText" | "stopReason
   for (const [rule, problem] of SPOKEN_LEAD_RULES) if (rule.test(lead)) return problem;
   const sentences = [...new Intl.Segmenter("en", { granularity: "sentence" }).segment(lead)];
   return sentences.length > 2 ? "more than two sentences" : null;
-};
-
-/** The ungraded lead check for both arms of a voice comparison, so their rates compare. */
-export const spokenLeadDiagnostic = (
-  testCase: Pick<McpToolUseCase, "setup">,
-  run: Pick<SampleRun, "finalText" | "stopReason">,
-) => {
-  if (testCase.setup.spoken === undefined) return {};
-  const problem = spokenLeadProblem(run);
-  return { spokenLead: { pass: problem === null, problem } };
 };
 
 /** `pasted` is the thread's user text (`pastedText`), for request_secret's `value`. */
@@ -3110,7 +3097,6 @@ type ResultRow = Pick<McpToolUseCase, "id" | "kind" | "pattern"> & {
   readonly error?: string;
   readonly usage: Usage;
   readonly shellUsage: Usage;
-  readonly spokenLead?: { readonly pass: boolean };
 };
 
 /** The share of samples that passed. Samples that errored are left out: NaN if all did. */
@@ -3175,7 +3161,6 @@ export const summarize = (
     "- native-subagent cases are approximate: the harness gives subagents their own system prompt, which this runner does not rebuild. T3's append is left out and its SubagentStart hook context added after the task.";
   const identityNote = `- The captured Claude Code identity line is replaced with "${NEUTRAL_IDENTITY}"`;
   const finished = rows.filter((row) => row.error === undefined).length;
-  const leads = rows.filter((row) => row.spokenLead !== undefined && row.error === undefined);
   return [
     "# MCP tool-use eval\n",
     `- ${options.header}`,
@@ -3196,18 +3181,6 @@ export const summarize = (
     ...table("Cases", (row) => row.id, before !== undefined),
     ...table("By kind", (row) => row.kind),
     ...table("By pattern", (row) => row.pattern),
-    ...(leads.length === 0
-      ? []
-      : [
-          "## Spoken lead (not graded)\n",
-          "| Case | Plain spoken lead |",
-          "| --- | --- |",
-          ...groups(leads, (row) => row.id).map(
-            ([id, members]) =>
-              `| ${id} | ${members.filter((row) => row.spokenLead?.pass).length} of ${members.length} |`,
-          ),
-          "",
-        ]),
   ].join("\n");
 };
 
@@ -3529,7 +3502,6 @@ const main = Effect.gen(function* () {
             checks,
             // Not graded: how the agent handled a secret it needed, for a person reading the run.
             ...(secret ? { secret: secretDiagnostics(sample, secret) } : {}),
-            ...spokenLeadDiagnostic(testCase, sample),
             ...sample,
           };
         },

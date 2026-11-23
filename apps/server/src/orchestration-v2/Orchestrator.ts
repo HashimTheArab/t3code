@@ -1,7 +1,6 @@
 import type {
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
-  OrchestrationMessageContext,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
@@ -117,6 +116,7 @@ import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
@@ -12524,12 +12524,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.attachments === undefined ? {} : { attachments: command.attachments };
     // Edited words were typed, so only an edit that keeps the text stays spoken.
     const staysSpoken = isSpokenMessage(queuedMessage) && command.text === queuedMessage.text;
-    const editedContext = (previous: OrchestrationMessageContext | undefined) => {
-      const context = command.context ?? previous;
-      if (context === undefined) return {};
-      const { spoken: _, ...rest } = context;
-      return { context: staysSpoken ? { ...rest, spoken: true } : rest };
-    };
+    const context = command.context ?? queuedMessage.context;
+    const editedContext =
+      context === undefined
+        ? {}
+        : {
+            context: staysSpoken ? { ...context, spoken: true } : Struct.omit(context, ["spoken"]),
+          };
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -12541,7 +12542,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...queuedMessage,
         text: command.text,
         ...editedAttachments,
-        ...editedContext(queuedMessage.context),
+        ...editedContext,
         updatedAt: now,
       }),
     });
@@ -12557,7 +12558,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...queuedTurnItem,
           text: command.text,
           ...editedAttachments,
-          ...editedContext(queuedTurnItem.context),
+          ...editedContext,
           updatedAt: now,
         }),
       });

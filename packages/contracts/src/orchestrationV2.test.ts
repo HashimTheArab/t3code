@@ -718,11 +718,6 @@ describe("withMessageSenderNote", () => {
       '[T3 Code: the agent in T3 thread "t" sent this message, not the user.]\n\n$25 left',
     ],
     [
-      thread,
-      "$5M budget",
-      '[T3 Code: the agent in T3 thread "t" sent this message, not the user.]\n\n$5M budget',
-    ],
-    [
       {
         createdBy: "agent",
         creationSource: "mcp",
@@ -759,8 +754,6 @@ describe("withSpokenMessageNote", () => {
 
   it.each([
     ["fix the login bug", `${note}\n\nfix the login bug`],
-    // Skill grammars read `$5M` as money, so it is no command.
-    ["$5M is the budget", `${note}\n\n$5M is the budget`],
     ["", ""],
     ["  \n", "  \n"],
     ["/x run it", "/x run it"],

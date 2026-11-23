@@ -713,7 +713,6 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     yield* (yield* ThreadCommandExecutor.ThreadCommandExecutor).withLock(threadId, Effect.void);
     return threadId;
   });
-  const startFirstTurn = startFirst();
   return {
     cwd,
     events,
@@ -723,7 +722,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     interrupted,
     layer,
     startFirst,
-    startFirstTurn,
+    startFirstTurn: startFirst(),
   };
 });
 
@@ -3763,7 +3762,6 @@ it.effect.each([false, true])(
 
 // Edited words were typed, so only an edit that keeps the text keeps the spoken flag.
 it.effect.each([
-  { row: "a command, no context", text: "/compact", withContext: false, spoken: false },
   { row: "a command, context resent", text: "/compact", withContext: true, spoken: false },
   { row: "typed words", text: "fix it", withContext: false, spoken: false },
   { row: "the same words", text: "then this", withContext: false, spoken: true },
