@@ -12165,4 +12165,149 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
     }),
   );
+
+  it.effect.each([
+    { case: "a question on the thread", own: "user_input", expected: true },
+    { case: "an approval on a live subagent", chain: ["subagent"], expected: true },
+    { case: "an approval two subagents down", chain: ["subagent", "subagent"], expected: true },
+    {
+      case: "a subagent's approval under a side chat",
+      chain: ["sideChat", "subagent"],
+      expected: true,
+    },
+    {
+      case: "a question on a direct side chat",
+      chain: ["sideChat"],
+      kind: "user_input",
+      expected: true,
+    },
+    {
+      case: "a question on a side chat's side chat",
+      chain: ["sideChat", "sideChat"],
+      kind: "user_input",
+      expected: false,
+    },
+    { case: "a subagent's question", chain: ["subagent"], kind: "user_input", expected: false },
+    {
+      case: "a subagent's sign-in refresh",
+      chain: ["subagent"],
+      kind: "auth_refresh",
+      expected: false,
+    },
+    { case: "an approval on an idle subagent", chain: ["subagent"], idle: true, expected: false },
+    {
+      case: "an approval on a provider-native subagent",
+      chain: ["subagent"],
+      native: true,
+      expected: false,
+    },
+    {
+      case: "an approval below an archived subagent",
+      chain: ["subagent", "subagent"],
+      archived: true,
+      expected: false,
+    },
+    {
+      case: "a lineage cycle without requests",
+      chain: ["subagent", "subagent"],
+      cycle: true,
+      expected: false,
+    },
+  ] as const)("hasRequestNeedingUser: $case -> $expected", (row) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const name = row.case.replaceAll(" ", "-");
+      const rootId = ThreadId.make(`thread:asks:${name}`);
+      const chain = "chain" in row ? row.chain : [];
+      const ids = [rootId, ...chain.map((_, depth) => ThreadId.make(`${rootId}:${depth + 1}`))];
+      const at = recordsAt(1);
+      for (const [depth, threadId] of ids.entries()) {
+        const kind = depth === 0 ? undefined : chain[depth - 1];
+        const parentId = depth === 0 ? null : ids[depth - 1]!;
+        const created = recordsThreadCreated(threadId) as {
+          readonly payload: Record<string, unknown>;
+        };
+        yield* store.apply({
+          ...created,
+          payload: {
+            ...created.payload,
+            ...("native" in row && kind !== undefined ? { creationSource: "provider" } : {}),
+            ...("archived" in row && depth === 1 ? { archivedAt: at } : {}),
+            lineage: {
+              // A cycle makes the root a subagent of its deepest descendant.
+              parentThreadId: "cycle" in row && depth === 0 ? ids.at(-1)! : parentId,
+              relationshipToParent:
+                kind === "subagent" || ("cycle" in row && depth === 0)
+                  ? "subagent"
+                  : kind === undefined
+                    ? null
+                    : "fork",
+              rootThreadId: rootId,
+              ...(kind === "sideChat" ? { sideChat: true } : {}),
+            },
+          },
+        } as never);
+        if (depth > 0 && !("idle" in row)) {
+          const runId = RunId.make(`run:${threadId}`);
+          yield* store.apply({
+            id: EventId.make(`event:${runId}`),
+            type: "run.created",
+            threadId,
+            runId,
+            occurredAt: at,
+            payload: {
+              id: runId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`message:${runId}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: at,
+              startedAt: at,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+        }
+      }
+      if (!("cycle" in row)) {
+        const asking = "own" in row ? rootId : ids.at(-1)!;
+        yield* store.apply({
+          id: EventId.make(`event:request:${asking}`),
+          type: "runtime-request.updated",
+          threadId: asking,
+          occurredAt: at,
+          payload: {
+            id: RuntimeRequestId.make(`request:${asking}`),
+            nodeId: NodeId.make(`node:${asking}`),
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "own" in row ? row.own : "kind" in row ? row.kind : "command",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt: at,
+            resolvedAt: null,
+          },
+        });
+      }
+      const { statements, tracer } = traceSqlStatements();
+      assert.equal(
+        yield* store.hasRequestNeedingUser(rootId).pipe(Effect.withTracer(tracer)),
+        row.expected,
+      );
+      // The family read seeks the root-thread index, not every thread.
+      const plan = yield* queryPlan(statements.find((query) => query.includes("WITH RECURSIVE")));
+      assert.isTrue(
+        plan.some((detail) =>
+          detail.includes("orchestration_v2_projection_threads_root_thread_idx"),
+        ),
+        plan.join("\n"),
+      );
+    }),
+  );
 });

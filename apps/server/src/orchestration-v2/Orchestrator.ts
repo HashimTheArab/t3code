@@ -26,6 +26,7 @@ import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
   CommandId,
+  SpokenMessageRefusal,
   type GuestMessageId,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
@@ -323,6 +324,15 @@ export class OrchestratorThreadAboveModeLimitError extends Schema.TaggedError<Or
   }
 }
 
+export class OrchestratorSpokenMessageRefusedError extends Schema.TaggedError<OrchestratorSpokenMessageRefusedError>()(
+  "OrchestratorSpokenMessageRefusedError",
+  { commandId: CommandId, threadId: ThreadId, reason: SpokenMessageRefusal },
+) {
+  override get message(): string {
+    return "Answer the pending request before speaking to this thread. Nothing was sent.";
+  }
+}
+
 export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<OrchestratorProviderSelectionBusyError>()(
   "OrchestratorProviderSelectionBusyError",
   { commandId: CommandId, threadId: ThreadId },
@@ -398,6 +408,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorThreadAboveModeLimitError,
   OrchestratorProviderSelectionBusyError,
   OrchestratorRuntimeModeAboveCeilingError,
+  OrchestratorSpokenMessageRefusedError,
 ]);
 export type OrchestratorV2Error = typeof OrchestratorV2Error.Type;
 
@@ -16380,6 +16391,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
+  // Unread-steer and steer follow-up recovery resend an accepted spoken message by its id and text.
+  const redispatchesSpokenMessage = Effect.fnUntraced(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+  ) {
+    const stored = (yield* projectionStore
+      .getMessagesById(command.threadId, [command.messageId])
+      .pipe(mapDispatchError(command))).get(command.messageId);
+    return (
+      stored !== undefined &&
+      isSpokenMessage(stored) &&
+      stored.text === spokenTextAsSent(command.text)
+    );
+  });
+
   /** `sideChatIds` are the live side chats a delete, archive, or unarchive cascades to, read under their locks. */
   const dispatchWithReceiptEffect = Effect.fn("orchestrationV2.dispatch.withReceipt")(function* (
     command: OrchestrationV2ServerCommand,
@@ -16416,6 +16441,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
+    }
+
+    // A new utterance waits for whatever the thread or its children ask the user. Checked before the
+    // queue work below so a refused send starts nothing; commitCommand rechecks atomically.
+    const newSpokenThreadId =
+      command.type === "message.dispatch" &&
+      isSpokenMessage(command) &&
+      !(yield* redispatchesSpokenMessage(command))
+        ? command.threadId
+        : undefined;
+    if (newSpokenThreadId !== undefined) {
+      const pending = yield* projectionStore
+        .hasRequestNeedingUser(newSpokenThreadId)
+        .pipe(mapDispatchError(command));
+      if (pending) {
+        return yield* new OrchestratorSpokenMessageRefusedError({
+          commandId: command.commandId,
+          threadId: newSpokenThreadId,
+          reason: "request-pending",
+        });
+      }
     }
 
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
@@ -16588,6 +16634,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
+        ...(newSpokenThreadId === undefined
+          ? {}
+          : { refuseWhileRequestNeedsUser: newSpokenThreadId }),
       })
       .pipe(
         Effect.mapError(
@@ -16600,6 +16649,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+    if (committed.refused !== undefined && newSpokenThreadId !== undefined) {
+      return yield* new OrchestratorSpokenMessageRefusedError({
+        commandId: command.commandId,
+        threadId: newSpokenThreadId,
+        reason: committed.refused,
+      });
+    }
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
