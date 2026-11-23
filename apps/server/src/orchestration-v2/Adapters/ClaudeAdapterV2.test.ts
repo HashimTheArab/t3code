@@ -54,6 +54,7 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  withSpokenMessageNote,
 } from "@t3tools/contracts";
 import { mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
 import { assert, describe, it } from "@effect/vitest";
@@ -6045,6 +6046,77 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+  );
+
+  // Skill arguments copy the text after the mention, so the voice note must lead it.
+  it.effect("keeps a spoken message's voice note out of its skill arguments", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-spoken-skill-" });
+      const directory = path.join(homePath, "skills", "review");
+      yield* fs.makeDirectory(directory, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(directory, "SKILL.md"),
+        "---\nname: review\n---\nFollow the review instructions.\n",
+      );
+      const harness = yield* makeWakeHarnessWithOptions({
+        settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath },
+      });
+      const text = withSpokenMessageNote(
+        { context: { version: 1, spoken: true, records: [] } },
+        "Use $review on this change",
+      );
+      const note = text.split("\n\n")[0]!;
+      const input = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId: RunAttemptId.make("spoken-skill"),
+        text,
+        attachments: [],
+        runtimePolicy: { ...CLAUDE_TEST_RUNTIME_POLICY, cwd: homePath },
+      });
+      yield* harness.runtime.startTurn(input);
+      yield* harness.runtime.steerTurn({
+        threadId: harness.threadId,
+        runId: input.runId,
+        providerThread: harness.providerThread,
+        providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+          driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+          nativeTurnId: `turn:${input.attemptId}`,
+        }),
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make("spoken-skill-steer"),
+          text,
+          attachments: [],
+        },
+      });
+
+      assert.lengthOf(harness.offeredMessages, 2);
+      for (const offered of harness.offeredMessages) {
+        const blocks = offered.message.content as ReadonlyArray<{ readonly text: string }>;
+        assert.lengthOf(
+          blocks
+            .map((block) => block.text)
+            .join("\n")
+            .split(note),
+          2,
+        );
+        assert.equal(blocks.at(-1)?.text, "/review on this change");
+      }
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   // regression: #29750 Claude sets a goal only from a prompt that opens with /goal

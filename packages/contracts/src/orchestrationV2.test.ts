@@ -26,6 +26,7 @@ import {
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
   withMessageSenderNote,
+  withSpokenMessageNote,
 } from "./orchestrationV2.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
@@ -717,6 +718,11 @@ describe("withMessageSenderNote", () => {
       '[T3 Code: the agent in T3 thread "t" sent this message, not the user.]\n\n$25 left',
     ],
     [
+      thread,
+      "$5M budget",
+      '[T3 Code: the agent in T3 thread "t" sent this message, not the user.]\n\n$5M budget',
+    ],
+    [
       {
         createdBy: "agent",
         creationSource: "mcp",
@@ -743,5 +749,45 @@ describe("withMessageSenderNote", () => {
     [{ createdBy: "agent", creationSource: "server" }, "Hi", "Hi"],
   ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
+  });
+});
+
+describe("withSpokenMessageNote", () => {
+  const note =
+    "[T3 Code: the user said this message aloud, so it may contain speech-recognition errors; read it for what they meant. The first paragraph of your final reply is read aloud: open with one or two short, plain spoken sentences, and put code, file paths, commands and tables after that paragraph.]";
+  const spoken = { context: { version: 1, spoken: true, records: [] } } as const;
+
+  it.each([
+    ["fix the login bug", `${note}\n\nfix the login bug`],
+    // Skill grammars read `$5M` as money, so it is no command.
+    ["$5M is the budget", `${note}\n\n$5M is the budget`],
+    ["", ""],
+    ["  \n", "  \n"],
+    ["/x run it", "/x run it"],
+    ["$review this", "$review this"],
+  ])("notes spoken %j for the provider", (text, expected) => {
+    expect(withSpokenMessageNote(spoken, text)).toBe(expected);
+  });
+
+  it.each([
+    {},
+    { context: undefined },
+    { context: { version: 1, records: [] } },
+    { context: { version: 1, spoken: false, records: [] } },
+  ] as const)("leaves %j's text unchanged", (message) => {
+    expect(withSpokenMessageNote(message, "fix the login bug")).toBe("fix the login bug");
+  });
+
+  it("follows a sender note and parses as no command", () => {
+    const message = { ...spoken, createdBy: "user", creationSource: "web" } as const;
+    expect(
+      withMessageSenderNote(
+        { ...message, scheduledTaskId: ScheduledTaskId.make("s") },
+        withSpokenMessageNote(message, "Hi"),
+      ),
+    ).toBe(
+      `[T3 Code: scheduled task "s" sent this prompt, not the user typing in this chat.]\n\n${note}\n\nHi`,
+    );
+    expect(note).not.toMatch(/\p{Sc}|\s\//u);
   });
 });

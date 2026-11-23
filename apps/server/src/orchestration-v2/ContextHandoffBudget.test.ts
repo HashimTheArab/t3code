@@ -2,6 +2,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { assert, describe, it } from "@effect/vitest";
 import {
   ContextHandoffId,
+  MessageId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -164,6 +165,22 @@ describe("handoff budget", () => {
       }),
     );
     assert.equal(historyResponseItems([command!], "Activity")[1]?.type, "message");
+    // The voice note asks for a spoken answer, so history replays only the words.
+    assert.equal(
+      historicalMessage({
+        ...base,
+        status: "completed",
+        type: "user_message",
+        messageId: MessageId.make("message:spoken"),
+        inputIntent: "turn_start",
+        createdBy: "user",
+        creationSource: "web",
+        text: "fix the login bug",
+        context: { version: 1, spoken: true, records: [] },
+        attachments: [],
+      })?.text,
+      "fix the login bug",
+    );
   });
 
   it("omits oversized multilingual items whole, preserves original constraints and recent work", () => {
