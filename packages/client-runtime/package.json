@@ -203,6 +203,10 @@
       "types": "./src/voice-input/index.ts",
       "default": "./src/voice-input/index.ts"
     },
+    "./voice-conversation": {
+      "types": "./src/voice-conversation/index.ts",
+      "default": "./src/voice-conversation/index.ts"
+    },
     "./t3ToolSummary": {
       "types": "./src/t3ToolSummary.ts",
       "default": "./src/t3ToolSummary.ts"
