@@ -217,18 +217,12 @@ export interface EventSinkV2Shape {
     };
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
-    /**
-     * Writes nothing, not even a receipt, while this thread has a request needing the user.
-     * Provider requests commit without the thread lock, so only the write transaction can tell.
-     */
-    readonly refuseWhileRequestNeedsUser?: ThreadId;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
       readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
       readonly committed: boolean;
       readonly cancelledEffectCount: number;
-      readonly refused?: "request-pending";
     },
     EventSinkV2Error
   >;
@@ -797,27 +791,6 @@ const layerBase: Layer.Layer<
       const result = yield* commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
-          if (
-            input.refuseWhileRequestNeedsUser !== undefined &&
-            (yield* projectionStore.hasRequestNeedingUser(input.refuseWhileRequestNeedsUser))
-          ) {
-            const receipt: CommandReceiptStore.CommandReceiptV2 = {
-              commandId: input.commandId,
-              threadId: input.threadId,
-              commandType: input.commandType,
-              acceptedAt: input.acceptedAt,
-              resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
-              status: "rejected",
-              error: "A request needs the user.",
-            };
-            return {
-              receipt,
-              storedEvents: [],
-              committed: false as const,
-              cancelledEffectIds: [],
-              refused: "request-pending" as const,
-            };
-          }
           const reserved = yield* commandReceipts.insertIfAbsent({
             commandId: input.commandId,
             threadId: input.threadId,
@@ -920,7 +893,6 @@ const layerBase: Layer.Layer<
         storedEvents: result.storedEvents,
         committed: result.committed,
         cancelledEffectCount: result.cancelledEffectIds.length,
-        ...("refused" in result ? { refused: result.refused } : {}),
       };
     });
 

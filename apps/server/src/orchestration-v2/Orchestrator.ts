@@ -6544,13 +6544,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       selectionChanged &&
       (providerInstanceChanged || selectionTransition?.type !== "apply_on_next_turn");
     const turnCapabilities = session.providerSession.capabilities.turns;
-    const attachmentsNeedRestart =
-      input.attachments.length > 0 && turnCapabilities.activeSteeringAcceptsAttachments === false;
+    const mustRestart =
+      input.forceRestart ||
+      selectionMustApplyNow ||
+      (input.attachments.length > 0 && turnCapabilities.activeSteeringAcceptsAttachments === false);
     if (
       input.queueUnlessActiveSteer === true &&
-      (input.forceRestart ||
-        selectionMustApplyNow ||
-        attachmentsNeedRestart ||
+      (mustRestart ||
         !turnCapabilities.supportsActiveSteering ||
         turnCapabilities.activeSteeringInterruptsTools === true)
     ) {
@@ -6665,7 +6665,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: input.command.threadId,
         providerInstanceId: targetRun.providerInstanceId,
         capabilities: session.providerSession.capabilities,
-        forceRestart: input.forceRestart || selectionMustApplyNow || attachmentsNeedRestart,
+        forceRestart: mustRestart,
       }),
     );
 
@@ -7295,6 +7295,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (command.modelSelection ?? projection.thread.modelSelection).instanceId
     ) {
       projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+    }
+    // A new utterance waits for whatever the thread or its children ask the user; recovery resends
+    // an accepted one by its id and stored text.
+    if (
+      spoken &&
+      !projection.messages.some(
+        (message) => message.id === command.messageId && message.text === command.text,
+      ) &&
+      (yield* projectionStore
+        .hasRequestNeedingUser(command.threadId)
+        .pipe(mapDispatchError(command)))
+    ) {
+      return yield* new OrchestratorSpokenMessageRefusedError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+        reason: "request-pending",
+      });
     }
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
@@ -16089,14 +16106,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "message.dispatch": {
         const thread = yield* refuseNativeSubagentMessage(command);
-        // The server sends the guest's words, so the flag would describe someone else's message.
-        if (command.guestMessageId !== undefined && isSpokenMessage(command)) {
-          return yield* new OrchestratorDispatchError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "A guest message cannot be sent as a spoken message.",
-          });
-        }
         const guestSend =
           command.guestMessageId === undefined
             ? undefined
@@ -16391,20 +16400,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
-  // Unread-steer and steer follow-up recovery resend an accepted spoken message by its id and text.
-  const redispatchesSpokenMessage = Effect.fnUntraced(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
-  ) {
-    const stored = (yield* projectionStore
-      .getMessagesById(command.threadId, [command.messageId])
-      .pipe(mapDispatchError(command))).get(command.messageId);
-    return (
-      stored !== undefined &&
-      isSpokenMessage(stored) &&
-      stored.text === spokenTextAsSent(command.text)
-    );
-  });
-
   /** `sideChatIds` are the live side chats a delete, archive, or unarchive cascades to, read under their locks. */
   const dispatchWithReceiptEffect = Effect.fn("orchestrationV2.dispatch.withReceipt")(function* (
     command: OrchestrationV2ServerCommand,
@@ -16441,27 +16436,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
-    }
-
-    // A new utterance waits for whatever the thread or its children ask the user. Checked before the
-    // queue work below so a refused send starts nothing; commitCommand rechecks atomically.
-    const newSpokenThreadId =
-      command.type === "message.dispatch" &&
-      isSpokenMessage(command) &&
-      !(yield* redispatchesSpokenMessage(command))
-        ? command.threadId
-        : undefined;
-    if (newSpokenThreadId !== undefined) {
-      const pending = yield* projectionStore
-        .hasRequestNeedingUser(newSpokenThreadId)
-        .pipe(mapDispatchError(command));
-      if (pending) {
-        return yield* new OrchestratorSpokenMessageRefusedError({
-          commandId: command.commandId,
-          threadId: newSpokenThreadId,
-          reason: "request-pending",
-        });
-      }
     }
 
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
@@ -16509,10 +16483,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
       Effect.catch((cause) =>
         Effect.gen(function* () {
-          // Refusals depend on modes the user can change; a recorded rejection would block the retry.
+          // These refusals end once the user acts; a recorded rejection would block the retry.
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
-            cause._tag === "OrchestratorRuntimeModeAboveCeilingError"
+            cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
+            cause._tag === "OrchestratorSpokenMessageRefusedError"
           ) {
             return yield* cause;
           }
@@ -16634,9 +16609,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
-        ...(newSpokenThreadId === undefined
-          ? {}
-          : { refuseWhileRequestNeedsUser: newSpokenThreadId }),
       })
       .pipe(
         Effect.mapError(
@@ -16649,13 +16621,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
-    if (committed.refused !== undefined && newSpokenThreadId !== undefined) {
-      return yield* new OrchestratorSpokenMessageRefusedError({
-        commandId: command.commandId,
-        threadId: newSpokenThreadId,
-        reason: committed.refused,
-      });
-    }
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
