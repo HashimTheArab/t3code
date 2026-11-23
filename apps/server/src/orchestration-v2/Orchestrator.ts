@@ -135,6 +135,7 @@ import {
   providerTurnCapabilities,
   resolveMessageDispatch,
   resolveMessageDispatchIntent,
+  SpokenRedispatch,
   spokenTextAsSent,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
@@ -3653,6 +3654,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(message.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
         ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
       }).pipe(
+        Effect.provideService(SpokenRedispatch, true),
         Effect.catchCause((cause) =>
           Effect.logWarning("Failed to requeue an unread steer", {
             threadId,
@@ -7295,23 +7297,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (command.modelSelection ?? projection.thread.modelSelection).instanceId
     ) {
       projection = yield* getProjectionWithPendingEvents(command.threadId, events);
-    }
-    // A new utterance waits for whatever the thread or its children ask the user; recovery resends
-    // an accepted one by its id and stored text.
-    if (
-      spoken &&
-      !projection.messages.some(
-        (message) => message.id === command.messageId && message.text === command.text,
-      ) &&
-      (yield* projectionStore
-        .hasRequestNeedingUser(command.threadId)
-        .pipe(mapDispatchError(command)))
-    ) {
-      return yield* new OrchestratorSpokenMessageRefusedError({
-        commandId: command.commandId,
-        threadId: command.threadId,
-        reason: "request-pending",
-      });
     }
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
@@ -16438,6 +16423,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
     }
 
+    // A new utterance waits for whatever the thread or its children ask the user. Checked before the
+    // queue work below so a refused send starts nothing; the commit rechecks atomically.
+    const newSpokenThreadId =
+      command.type === "message.dispatch" && isSpokenMessage(command) && !(yield* SpokenRedispatch)
+        ? command.threadId
+        : undefined;
+    const spokenRefusal = (threadId: ThreadId) =>
+      new OrchestratorSpokenMessageRefusedError({
+        commandId: command.commandId,
+        threadId,
+        reason: "request-pending",
+      });
+    if (
+      newSpokenThreadId !== undefined &&
+      (yield* projectionStore
+        .hasRequestNeedingUser(newSpokenThreadId)
+        .pipe(mapDispatchError(command)))
+    ) {
+      return yield* spokenRefusal(newSpokenThreadId);
+    }
+
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
     // A restart continuation resumes the ended run, so it must not be overtaken by the queue.
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
@@ -16609,6 +16615,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
+        ...(newSpokenThreadId === undefined
+          ? {}
+          : { refuseWhileRequestNeedsUser: newSpokenThreadId }),
       })
       .pipe(
         Effect.mapError(
@@ -16621,6 +16630,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+    if (committed.refused !== undefined && newSpokenThreadId !== undefined) {
+      return yield* spokenRefusal(newSpokenThreadId);
+    }
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,

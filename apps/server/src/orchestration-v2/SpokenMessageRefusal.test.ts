@@ -12,6 +12,7 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -26,11 +27,18 @@ import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const instanceId = ProviderInstanceId.make("codex");
+/** Runs once when dispatch next reads the provider's capabilities, as a concurrent provider event. */
+let duringPlanning: Effect.Effect<void> = Effect.void;
 const modelSelection = { instanceId, model: "gpt-5" };
 const adapter = {
   instanceId,
   driver: ProviderDriverKind.make("codex"),
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  getCapabilities: () =>
+    Effect.suspend(() => {
+      const hook = duringPlanning;
+      duringPlanning = Effect.void;
+      return hook;
+    }).pipe(Effect.as(CodexProviderCapabilitiesV2)),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("No provider process is started before the worker runs"),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
@@ -243,19 +251,88 @@ it.layer(layerTest)("spoken messages and pending requests", (it) => {
           projection.messages.map((message) => message.id),
           MessageId.make(`message:${threadId}:spoken`),
         );
-        assert.lengthOf(projection.runs, 2);
+        assert.deepEqual(
+          projection.runs.map((run) => run.status),
+          ["completed", "queued"],
+        );
       }),
   );
 
-  it.effect("lets the server resend an accepted spoken message, but not new words by its id", () =>
+  it.effect("refuses a spoken send when a request opens while the send is planned", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:spoken-refused-race");
+      yield* createThread(threadId);
+      yield* send(threadId, "active");
+      const services = yield* Effect.context<
+        EventSink.EventSinkV2 | ProjectionStore.ProjectionStoreV2
+      >();
+      // The provider's request commits without the thread lock, after the admission read.
+      duringPlanning = openApproval(threadId, "thread").pipe(
+        Effect.provideContext(services),
+        Effect.orDie,
+      );
+
+      const refused = yield* send(threadId, "spoken", { spoken: true, queue: true }).pipe(
+        Effect.flip,
+      );
+      assert.equal(refused._tag, "OrchestratorSpokenMessageRefusedError");
+      assert.deepEqual(yield* messageIds(threadId), [MessageId.make(`message:${threadId}:active`)]);
+
+      // Nothing was reserved, so the same send goes through once the request is answered.
+      yield* openApproval(threadId, "thread", "resolved");
+      yield* send(threadId, "spoken", { spoken: true, queue: true });
+      assert.include(yield* messageIds(threadId), MessageId.make(`message:${threadId}:spoken`));
+    }),
+  );
+
+  it.effect("requeues an accepted spoken steer, but refuses a client resend of it", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
       const threadId = ThreadId.make("thread:spoken-recovery");
       yield* createThread(threadId);
-      yield* send(threadId, "spoken", { spoken: true, text: "/fix the popover" });
-      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      yield* send(threadId, "active");
+      const started = yield* orchestrator.getThreadProjection(threadId);
+      const run = started.runs[0]!;
+      const turnStart = started.turnItems[0]!;
+      const steerId = MessageId.make(`message:${threadId}:steer`);
       const now = yield* DateTime.now;
+      // A spoken steer the turn ended without reading.
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:spoken-recovery:message"),
+            type: "message.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              ...started.messages[0]!,
+              id: steerId,
+              text: "fix the popover",
+              context: { version: 1, records: [], spoken: true },
+            },
+          },
+          {
+            id: EventId.make("event:spoken-recovery:steer"),
+            type: "turn-item.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              ...turnStart,
+              id: TurnItemId.make("turn-item:spoken-recovery:steer"),
+              ordinal: turnStart.ordinal + 1,
+              status: "pending",
+              completedAt: null,
+              ...(turnStart.type === "user_message"
+                ? { messageId: steerId, inputIntent: "steer" as const, text: "fix the popover" }
+                : {}),
+            },
+          },
+        ],
+      });
       yield* projections.apply({
         id: EventId.make("event:spoken-recovery:ended"),
         type: "run.updated",
@@ -265,29 +342,30 @@ it.layer(layerTest)("spoken messages and pending requests", (it) => {
         payload: { ...run, status: "completed", startedAt: now, completedAt: now },
       });
       yield* openApproval(threadId, "thread");
-      const resend = (commandId: string, text: string) =>
-        orchestrator.dispatch({
+      const followUps = Effect.map(orchestrator.getThreadProjection(threadId), (projection) =>
+        projection.runs.filter((candidate) => candidate.userMessageId === steerId),
+      );
+
+      const forged = yield* orchestrator
+        .dispatch({
           type: "message.dispatch",
-          commandId: CommandId.make(commandId),
+          commandId: CommandId.make("command:spoken-recovery:client-resend"),
           threadId,
-          messageId: MessageId.make(`message:${threadId}:spoken`),
-          text,
+          messageId: steerId,
+          text: "fix the popover",
           context: { version: 1, records: [], spoken: true },
           attachments: [],
           dispatchMode: { type: "start_immediately" },
           createdBy: "user",
           creationSource: "web",
-        });
-
-      const forged = yield* resend("command:forged", "something else").pipe(Effect.flip);
+        })
+        .pipe(Effect.flip);
       assert.equal(forged._tag, "OrchestratorSpokenMessageRefusedError");
-      // Recovery resends the stored text, which is already plain.
-      yield* resend("command:recovery", "fix the popover");
-      const messages = (yield* orchestrator.getThreadProjection(threadId)).messages;
-      assert.deepEqual(
-        messages.map((message) => message.text),
-        ["fix the popover"],
-      );
+      assert.lengthOf(yield* followUps, 0);
+
+      // A typed send runs the unread-steer recovery, which the pending request does not stop.
+      yield* send(threadId, "typed");
+      assert.lengthOf(yield* followUps, 1);
     }),
   );
 });

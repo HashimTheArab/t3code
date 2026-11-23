@@ -78,6 +78,11 @@ export function isSpokenMessage(message: {
   return message.context?.spoken === true;
 }
 
+/** Set only by server recovery resending an accepted spoken message, which a pending request must not refuse. */
+export const SpokenRedispatch = Context.Reference<boolean>("t3/orchestration-v2/SpokenRedispatch", {
+  defaultValue: () => false,
+});
+
 /** Spoken words carry no command: leading slashes go, so no slash or goal parser can match. */
 export function spokenTextAsSent(text: string): string {
   return text.replace(/^[\s/]+/u, "");
