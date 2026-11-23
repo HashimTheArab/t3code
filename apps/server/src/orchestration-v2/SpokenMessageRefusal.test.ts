@@ -221,41 +221,39 @@ it.layer(layerTest)("spoken messages and pending requests", (it) => {
       }),
   );
 
-  it.effect(
-    "a spoken send refused after the queue catches up with a lagging run end stores nothing",
-    () =>
-      Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const projections = yield* ProjectionStore.ProjectionStoreV2;
-        const threadId = ThreadId.make("thread:spoken-refused-queue");
-        yield* createThread(threadId);
-        yield* send(threadId, "active");
-        yield* send(threadId, "queued", { queue: true });
-        // The run ended but the run-end reaction has not started the queue yet.
-        const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
-        const now = yield* DateTime.now;
-        yield* projections.apply({
-          id: EventId.make("event:spoken-refused-queue:ended"),
-          type: "run.updated",
-          threadId,
-          runId: active.id,
-          occurredAt: now,
-          payload: { ...active, status: "completed", startedAt: now, completedAt: now },
-        });
-        yield* openApproval(threadId, "child");
+  it.effect("a refused spoken send leaves a queued run that a lagging run end left waiting", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:spoken-refused-queue");
+      yield* createThread(threadId);
+      yield* send(threadId, "active");
+      yield* send(threadId, "queued", { queue: true });
+      // The run ended but the run-end reaction has not started the queue yet.
+      const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:spoken-refused-queue:ended"),
+        type: "run.updated",
+        threadId,
+        runId: active.id,
+        occurredAt: now,
+        payload: { ...active, status: "completed", startedAt: now, completedAt: now },
+      });
+      yield* openApproval(threadId, "child");
 
-        const refused = yield* send(threadId, "spoken", { spoken: true }).pipe(Effect.flip);
-        assert.equal(refused._tag, "OrchestratorSpokenMessageRefusedError");
-        const projection = yield* orchestrator.getThreadProjection(threadId);
-        assert.notInclude(
-          projection.messages.map((message) => message.id),
-          MessageId.make(`message:${threadId}:spoken`),
-        );
-        assert.deepEqual(
-          projection.runs.map((run) => run.status),
-          ["completed", "queued"],
-        );
-      }),
+      const refused = yield* send(threadId, "spoken", { spoken: true }).pipe(Effect.flip);
+      assert.equal(refused._tag, "OrchestratorSpokenMessageRefusedError");
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.notInclude(
+        projection.messages.map((message) => message.id),
+        MessageId.make(`message:${threadId}:spoken`),
+      );
+      assert.deepEqual(
+        projection.runs.map((run) => run.status),
+        ["completed", "queued"],
+      );
+    }),
   );
 
   it.effect("refuses a spoken send when a request opens while the send is planned", () =>

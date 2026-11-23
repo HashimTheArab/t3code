@@ -15,6 +15,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
   TurnItemId,
@@ -1724,6 +1725,82 @@ it.effect.each(declinedSteerTimings)(
         assert.equal(started[1]?.runId, queued?.id);
       }).pipe(Effect.provide(layer));
     }),
+);
+
+it.effect("requeues a declined spoken steer while a request waits for the user", () =>
+  Effect.gen(function* () {
+    let beforeDecline: Effect.Effect<void> = Effect.void;
+    const { layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "steering-declined-spoken",
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      (turn) =>
+        Effect.suspend(() => beforeDecline).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                driver,
+                providerThreadId: turn.providerThread.id,
+                providerTurnId: turn.providerTurnId,
+              }),
+            ),
+          ),
+        ),
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = yield* startFirstTurn;
+      const runId = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!.id;
+      const now = yield* DateTime.now;
+      // The request opens after the steer was accepted; recovering the steer must not wait on it.
+      beforeDecline = sink
+        .write({
+          events: [
+            {
+              id: EventId.make("event:declined-spoken:request"),
+              type: "runtime-request.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: RuntimeRequestId.make("request:declined-spoken"),
+                nodeId: NodeId.make("node:declined-spoken"),
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "command",
+                status: "pending",
+                responseCapability: { type: "message" },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+          ],
+        })
+        .pipe(Effect.asVoid, Effect.orDie);
+      const messageId = MessageId.make("message:declined-spoken");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("spoken-steer"),
+        threadId,
+        messageId,
+        text: "follow up",
+        context: { version: 1, records: [], spoken: true },
+        attachments: [],
+        dispatchMode: { type: "steer_active", targetRunId: runId },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.userMessageId === messageId && run.id !== runId,
+      );
+      assert.equal(queued?.status, "queued");
+    }).pipe(Effect.provide(layer));
+  }),
 );
 
 // regression: #26695 cancelling a Copilot prompt to steer it kills its background agents
