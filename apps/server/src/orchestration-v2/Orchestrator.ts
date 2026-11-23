@@ -16423,25 +16423,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
     }
 
-    // A new utterance waits for whatever the thread or its children ask the user. Checked before the
-    // queue work below so a refused send starts nothing; the commit rechecks atomically.
-    const newSpokenThreadId =
-      command.type === "message.dispatch" && isSpokenMessage(command) && !(yield* SpokenRedispatch)
-        ? command.threadId
-        : undefined;
-    const spokenRefusal = (threadId: ThreadId) =>
-      new OrchestratorSpokenMessageRefusedError({
-        commandId: command.commandId,
-        threadId,
-        reason: "request-pending",
-      });
+    // A request that commits after this read was not visible when the user spoke; the send goes ahead like a typed one.
     if (
-      newSpokenThreadId !== undefined &&
+      command.type === "message.dispatch" &&
+      isSpokenMessage(command) &&
+      !(yield* SpokenRedispatch) &&
       (yield* projectionStore
-        .hasRequestNeedingUser(newSpokenThreadId)
+        .hasRequestNeedingUser(command.threadId)
         .pipe(mapDispatchError(command)))
     ) {
-      return yield* spokenRefusal(newSpokenThreadId);
+      return yield* new OrchestratorSpokenMessageRefusedError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+        reason: "request-pending",
+      });
     }
 
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.
@@ -16489,11 +16484,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
       Effect.catch((cause) =>
         Effect.gen(function* () {
-          // These refusals end once the user acts; a recorded rejection would block the retry.
+          // Refusals depend on modes the user can change; a recorded rejection would block the retry.
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
-            cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
-            cause._tag === "OrchestratorSpokenMessageRefusedError"
+            cause._tag === "OrchestratorRuntimeModeAboveCeilingError"
           ) {
             return yield* cause;
           }
@@ -16615,9 +16609,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.updateDelegatedCompletionOnlyRunId === undefined
           ? {}
           : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
-        ...(newSpokenThreadId === undefined
-          ? {}
-          : { refuseWhileRequestNeedsUser: newSpokenThreadId }),
       })
       .pipe(
         Effect.mapError(
@@ -16630,9 +16621,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
-    if (committed.refused !== undefined && newSpokenThreadId !== undefined) {
-      return yield* spokenRefusal(newSpokenThreadId);
-    }
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,

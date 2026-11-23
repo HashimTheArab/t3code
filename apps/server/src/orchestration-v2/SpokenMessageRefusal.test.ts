@@ -27,16 +27,16 @@ import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const instanceId = ProviderInstanceId.make("codex");
-/** Runs once when dispatch next reads the provider's capabilities, as a concurrent provider event. */
-let duringPlanning: Effect.Effect<void> = Effect.void;
 const modelSelection = { instanceId, model: "gpt-5" };
+/** Runs once at the next capability read, as a provider event racing the send. */
+let onCapabilities: Effect.Effect<void> = Effect.void;
 const adapter = {
   instanceId,
   driver: ProviderDriverKind.make("codex"),
   getCapabilities: () =>
     Effect.suspend(() => {
-      const hook = duringPlanning;
-      duringPlanning = Effect.void;
+      const hook = onCapabilities;
+      onCapabilities = Effect.void;
       return hook;
     }).pipe(Effect.as(CodexProviderCapabilitiesV2)),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
@@ -256,30 +256,41 @@ it.layer(layerTest)("spoken messages and pending requests", (it) => {
     }),
   );
 
-  it.effect("refuses a spoken send when a request opens while the send is planned", () =>
+  it.effect("accepts a spoken send when a request opens after its admission check", () =>
     Effect.gen(function* () {
-      const threadId = ThreadId.make("thread:spoken-refused-race");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:spoken-request-mid-send");
       yield* createThread(threadId);
       yield* send(threadId, "active");
+      yield* send(threadId, "queued", { queue: true });
+      const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const now = yield* DateTime.now;
+      yield* projections.apply({
+        id: EventId.make("event:spoken-request-mid-send:ended"),
+        type: "run.updated",
+        threadId,
+        runId: active.id,
+        occurredAt: now,
+        payload: { ...active, status: "completed", startedAt: now, completedAt: now },
+      });
       const services = yield* Effect.context<
         EventSink.EventSinkV2 | ProjectionStore.ProjectionStoreV2
       >();
-      // The provider's request commits without the thread lock, after the admission read.
-      duringPlanning = openApproval(threadId, "thread").pipe(
+      // The child's approval commits without the thread lock, after the admission read.
+      onCapabilities = openApproval(threadId, "child").pipe(
         Effect.provideContext(services),
         Effect.orDie,
       );
 
-      const refused = yield* send(threadId, "spoken", { spoken: true, queue: true }).pipe(
-        Effect.flip,
-      );
-      assert.equal(refused._tag, "OrchestratorSpokenMessageRefusedError");
-      assert.deepEqual(yield* messageIds(threadId), [MessageId.make(`message:${threadId}:active`)]);
-
-      // Nothing was reserved, so the same send goes through once the request is answered.
-      yield* openApproval(threadId, "thread", "resolved");
       yield* send(threadId, "spoken", { spoken: true, queue: true });
-      assert.include(yield* messageIds(threadId), MessageId.make(`message:${threadId}:spoken`));
+      assert.isTrue(yield* projections.hasRequestNeedingUser(threadId));
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.include(
+        projection.messages.map((message) => message.id),
+        MessageId.make(`message:${threadId}:spoken`),
+      );
+      assert.notEqual(projection.runs[1]!.status, "queued");
     }),
   );
 
