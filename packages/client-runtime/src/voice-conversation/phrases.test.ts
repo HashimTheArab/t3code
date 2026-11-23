@@ -40,6 +40,8 @@ describe.each(Object.keys(PHRASES) as Array<keyof typeof PHRASES>)("%s phrases",
       expect(isTranscriptionHallucination(`${instruction} ${phrase}`, spoken)).toBe(false);
     }
     expect(isTranscriptionHallucination(instruction, spoken)).toBe(false);
+    expect(isTranscriptionHallucination(`[${instruction}]`, spoken)).toBe(false);
+    expect(isTranscriptionHallucination(`(${instruction})`, spoken)).toBe(false);
   });
 });
 
@@ -48,6 +50,7 @@ describe("phrase language", () => {
     // A French speaker whose speech was translated to English, or detected under 'auto'.
     expect(isCancelPhrase("annule ça")).toBe(true);
     expect(isCancelPhrase("Do not send")).toBe(true);
+    expect(isCancelPhrase("Do not send it.")).toBe(true);
     expect(isCancelPhrase("ＣＡＮＣＥＬ")).toBe(true);
     expect(isCancelPhrase("Cancelalo")).toBe(true);
     expect(isCancelPhrase("ｷｬﾝｾﾙ")).toBe(true);
@@ -81,6 +84,7 @@ describe("phrase language", () => {
       expect(isTranscriptionHallucination("♪ ♪", language)).toBe(true);
       expect(isTranscriptionHallucination("[BLANK_AUDIO]", language)).toBe(true);
       expect(isTranscriptionHallucination("(Musik) [Applause]", language)).toBe(true);
+      expect(isTranscriptionHallucination("(No, use staging)", language)).toBe(false);
       expect(isTranscriptionHallucination("👍🏽 ❤️ 👨‍👩‍👧", language)).toBe(true);
     }
   });

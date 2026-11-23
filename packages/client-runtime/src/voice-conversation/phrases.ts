@@ -32,6 +32,7 @@ export const PHRASES = {
       "don't send",
       "don't send it",
       "do not send",
+      "do not send it",
       "scratch that",
     ],
     hallucinations: [
@@ -206,6 +207,27 @@ const HALLUCINATIONS = new Map(
   Object.entries(PHRASES).map(([language, entry]) => [language, phraseSet(entry.hallucinations)]),
 );
 
+// Engines tag non-speech as [BLANK_AUDIO] or (music) whatever the language; any other bracketed
+// text may be speech.
+const NON_SPEECH_TAGS = phraseSet([
+  "blank audio",
+  "no speech",
+  "silence",
+  "music",
+  "applause",
+  "laughter",
+  "laughs",
+  "inaudible",
+  "noise",
+  "background noise",
+  "musik",
+  "música",
+  "musique",
+  "музыка",
+  "音楽",
+  "音乐",
+]);
+
 const primarySubtag = (tag: string) => tag.trim().toLowerCase().split(/[-_]/)[0]!;
 
 /** Whether the whole utterance cancels a pending send; only meaningful inside the send window. */
@@ -227,8 +249,10 @@ export function isTranscriptionHallucination(
   language: TranscriptLanguage,
 ): boolean {
   const phrase = normalizePhrase(transcript);
-  // Engines tag non-speech as [BLANK_AUDIO] or (music) whatever the language.
-  if (normalizePhrase(transcript.replace(/\[[^\]]*\]|\([^)]*\)/g, "")) === "") return true;
+  const untagged = transcript.replace(/\[([^\]]*)\]|\(([^)]*)\)/g, (tag, square, round) =>
+    NON_SPEECH_TAGS.has(normalizePhrase(square ?? round)) ? "" : tag,
+  );
+  if (normalizePhrase(untagged) === "") return true;
   const languages =
     language.transcript === "auto"
       ? [primarySubtag(language.ui), "en"]
