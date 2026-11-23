@@ -9632,6 +9632,42 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("keeps held agent messages when a run that speech started completes", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const dispatcherId = ThreadId.make("runtime-layer-held-queue-spoken");
+      const dispatcher = yield* queueTestThread(dispatcherId);
+      const witness = yield* queueTestThread(
+        ThreadId.make("runtime-layer-held-queue-spoken-witness"),
+      );
+      yield* dispatcher.send("active", "agent", true);
+      yield* dispatcher.send("issue", "agent", false);
+      yield* dispatcher.end("active", "failed");
+      yield* dispatcher.awaitHeld("issue");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${dispatcherId}:message:voice`),
+        threadId: dispatcherId,
+        messageId: MessageId.make(`${dispatcherId}:message:voice`),
+        text: "voice",
+        context: { version: 1, records: [], spoken: true },
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      assert.equal((yield* dispatcher.runFor("voice")).status, "starting");
+      yield* witness.send("active", "agent", true);
+      yield* witness.send("queued", "agent", false);
+      yield* dispatcher.end("voice", "completed");
+      // One listener handles every thread's completions in order.
+      yield* witness.end("active", "completed");
+      assert.equal(yield* Queue.take(witness.startedRunIds), (yield* witness.runFor("queued")).id);
+      assert.isTrue((yield* dispatcher.runFor("issue")).queueHeld);
+    }),
+  );
+
   it.effect.each(["a new message", "the held queue"] as const)(
     "starts %s in the project checkout after a failed turn whose worktree was set up",
     (next) =>

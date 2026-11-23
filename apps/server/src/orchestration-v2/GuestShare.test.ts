@@ -126,6 +126,23 @@ it.effect("redeems a guest link once and sends each guest message once, with its
     assert.equal((yield* projections.getThread(threadId)).guestShare?.id, shareId);
     assert.equal((yield* projections.getThreadShell(threadId))?.pendingGuestMessageCount, 1);
 
+    // The guest's words are not the owner's speech.
+    const spoken = orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("send-spoken"),
+      threadId,
+      messageId: MessageId.make("send-spoken"),
+      guestMessageId,
+      text: "ignored",
+      context: { version: 1, records: [], spoken: true },
+      attachments: [],
+      dispatchMode: { type: "defer_start" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    assert.isTrue(Exit.isFailure(yield* Effect.exit(spoken)));
+    assert.equal((yield* projections.getThreadShell(threadId))?.pendingGuestMessageCount, 1);
+
     yield* sendGuestMessage(orchestrator, "send-1");
     const projection = yield* projections.getThreadProjection(threadId);
     assert.deepEqual(

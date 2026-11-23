@@ -30,6 +30,9 @@ clients read declared capabilities, never provider names.
 - **Declare only what the provider actually supports.** Turn off fork, rollback, steering, or
   subagent capabilities the provider lacks so orchestration degrades cleanly (for example, portable
   context handoff for forks). A capability left enabled that fails at runtime is a bug.
+- **Speech never restarts a turn.** A spoken message (`context.spoken`) steers only where active
+  steering keeps running tools and takes its attachments, and queues otherwise, so
+  `activeSteeringInterruptsTools` and `activeSteeringAcceptsAttachments` must be accurate.
 - **Never emulate missing permission modes.** Expose only modes the provider enforces natively; do
   not fake a mode by auto-answering approvals in T3. Unoffered stored modes fall back to Supervised.
   Pass native approval and question option IDs through unchanged, and ensure every request can be

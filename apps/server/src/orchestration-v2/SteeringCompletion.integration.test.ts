@@ -29,6 +29,7 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -523,6 +524,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     turn: ProviderAdapter.ProviderAdapterV2SteerInput,
   ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterV2Error> = () => Effect.void,
   extraAdapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]> = [],
+  activeSteeringInterruptsTools?: boolean,
 ) {
   const driver = ProviderDriverKind.make(nativeGoals === undefined ? "codex" : "opencode");
   const cwd = yield* checkpointWorkspace(name);
@@ -539,6 +541,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
       supportsSteeringByInterruptRestart: canRestart,
       activeSteeringAcceptsAttachments: steeringAcceptsAttachments,
       ...(nativeGoals === undefined ? {} : { supportsNativeGoals: nativeGoals }),
+      ...(activeSteeringInterruptsTools === undefined ? {} : { activeSteeringInterruptsTools }),
     },
   };
   const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
@@ -2719,6 +2722,206 @@ const claudeAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
   openSession: () => Effect.die("the Claude instance never starts a turn here"),
 };
 
+const spokenContext = { version: 1 as const, records: [], spoken: true };
+
+// Each row's typed outcome is today's behavior; a spoken message there only queues.
+it.effect.each(
+  (
+    [
+      {
+        row: "auto, interrupt-restart only",
+        restart: true,
+        steer: false,
+        intent: "auto",
+        typed: "queued",
+      },
+      {
+        row: "steer, interrupt-restart only",
+        restart: true,
+        steer: false,
+        intent: "steer",
+        typed: "restarted",
+      },
+      {
+        row: "restart, interrupt-restart only",
+        restart: true,
+        steer: false,
+        intent: "restart",
+        typed: "restarted",
+      },
+      {
+        row: "image steer, text-only steering",
+        restart: true,
+        steer: true,
+        intent: "steer",
+        image: true,
+        typed: "restarted",
+      },
+      {
+        row: "auto, steering cancels tools",
+        restart: true,
+        steer: true,
+        intent: "auto",
+        cancelsTools: true,
+        typed: "steered",
+      },
+      {
+        row: "auto, Claude-shaped turn, thread moved to another instance",
+        restart: false,
+        steer: true,
+        intent: "auto",
+        switched: true,
+        typed: "failed",
+      },
+      {
+        row: "auto, Codex-shaped turn, thread moved to another instance",
+        restart: true,
+        steer: true,
+        intent: "auto",
+        switched: true,
+        typed: "restarted",
+      },
+      {
+        row: "steer before the provider turn starts",
+        restart: true,
+        steer: true,
+        intent: "steer",
+        gap: true,
+        typed: "steers once started",
+      },
+      {
+        row: "auto before the provider turn starts",
+        restart: true,
+        steer: true,
+        intent: "auto",
+        gap: true,
+        typed: "queued",
+      },
+    ] as const
+  ).flatMap((row) => [false, true].map((spoken) => ({ ...row, spoken }))),
+)("a spoken message never restarts or stops the running turn: $row (spoken: $spoken)", (row) =>
+  Effect.gen(function* () {
+    const { started, steered, interrupted, layer, startFirstTurn } =
+      yield* nextTurnSelectionHarness(
+        `spoken-${row.row.replaceAll(/[^a-z]+/g, "-")}-${row.spoken}`,
+        row.restart,
+        row.steer,
+        Effect.void,
+        !("image" in row),
+        undefined,
+        undefined,
+        [claudeAdapter],
+        "cancelsTools" in row ? true : undefined,
+      );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = yield* startFirstTurn;
+      const first = started[0]!;
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      const now = yield* DateTime.now;
+      if ("switched" in row) {
+        // The client omits a selection; the thread's own one now names another instance.
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:spoken-switch"),
+              type: "thread.provider-switched",
+              threadId,
+              providerInstanceId: claudeSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                ...before.thread,
+                providerInstanceId: claudeSelection.instanceId,
+                modelSelection: claudeSelection,
+              },
+            },
+          ],
+        });
+      }
+      if ("gap" in row) {
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:spoken-turn-pending"),
+              type: "provider-turn.updated",
+              threadId,
+              occurredAt: now,
+              payload: { ...before.providerTurns[0]!, status: "pending" },
+            },
+          ],
+        });
+      }
+      const commandId = CommandId.make("send");
+      const messageId = MessageId.make("message:send");
+      const exit = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId,
+          threadId,
+          messageId,
+          text: "look at this",
+          ...(row.spoken ? { context: spokenContext } : {}),
+          attachments:
+            "image" in row
+              ? [
+                  {
+                    type: "image",
+                    id: ChatAttachmentId.make("spoken-image"),
+                    name: "screenshot.png",
+                    mimeType: "image/png",
+                    sizeBytes: 4,
+                  },
+                ]
+              : [],
+          dispatchMode: { type: "start_immediately" },
+          deliveryIntent: row.intent,
+          createdBy: "user",
+          creationSource: "web",
+        }),
+      );
+      const effects = (yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(commandId)).map(
+        (effect) => effect.request.type,
+      );
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const queued = projection.runs.find(
+        (run) => run.userMessageId === messageId && run.status === "queued",
+      );
+      const outcome = Exit.isFailure(exit)
+        ? "failed"
+        : effects.includes("provider-turn.restart")
+          ? "restarted"
+          : effects.includes("provider-turn.steer")
+            ? "steered"
+            : queued?.steerWhenReadyRunId !== undefined
+              ? "steers once started"
+              : queued !== undefined
+                ? "queued"
+                : "other";
+      assert.equal(outcome, row.spoken ? "queued" : row.typed);
+      if (!row.spoken) return;
+      // It waits on the thread's selection, a newly picked instance included.
+      assert.equal(
+        queued?.providerInstanceId,
+        "switched" in row ? claudeSelection.instanceId : instanceId,
+      );
+      assert.notInclude(effects, "provider-turn.interrupt");
+      assert.isFalse(projection.turnItems.some((item) => item.type === "run_interrupt_request"));
+      yield* worker.drain();
+      assert.deepEqual(interrupted, []);
+      assert.deepEqual(steered, []);
+      assert.lengthOf(started, 1);
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === first.runId,
+        )?.status,
+        "running",
+      );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
 // Queues a scheduled delivery behind the Codex turn, stops that turn (Stop holds the queue), then
 // switches the thread to Claude: a thread changes instance only while no run is active.
 const scheduledDeliveryAfterClaudeSwitch = (name: string, text: string) =>
@@ -3187,70 +3390,79 @@ it.effect("queues a restart sent into a provider turn that failed before its run
   }),
 );
 
-it.effect("queues a plain send behind the stopped queue and releases its hold", () =>
-  Effect.gen(function* () {
-    const interruptReached = yield* Deferred.make<void>();
-    const releaseInterrupt = yield* Deferred.make<void>();
-    const { started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
-      "plain-send-after-stop",
-      false,
-      true,
-      Deferred.succeed(interruptReached, undefined).pipe(
-        Effect.andThen(Deferred.await(releaseInterrupt)),
-      ),
-    );
-    yield* Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const threadId = yield* startFirstTurn;
-      const send = (id: string, delivery: "queue" | "auto") =>
-        orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(id),
-          threadId,
-          messageId: MessageId.make(`message:${id}`),
-          text: id,
-          attachments: [],
-          modelSelection: runSelection,
-          ...(delivery === "queue"
-            ? { dispatchMode: { type: "queue_after_active" } }
-            : { dispatchMode: { type: "start_immediately" }, deliveryIntent: "auto" }),
-          createdBy: "user",
-          creationSource: "web",
-        });
-      yield* send("queued", "queue");
-      yield* orchestrator.dispatch({
-        type: "run.interrupt",
-        commandId: CommandId.make("stop"),
-        threadId,
-        runId: started[0]!.runId,
-        holdQueue: true,
-      });
-      // The provider has not stopped yet, so a plain send still resolves to a steer.
-      yield* send("sent", "auto");
-      // Once the stop settles, the run-update reactor promotes the queue on
-      // its own fiber, so read the queue while the provider is still stopping.
-      const draining = yield* worker.drain().pipe(Effect.forkScoped);
-      yield* Deferred.await(interruptReached);
-
-      const projection = yield* orchestrator.getThreadProjection(threadId);
-      assert.equal(started.length, 1);
-      const queued = projection.runs
-        .filter((run) => run.status === "queued")
-        .sort((left, right) => (left.queuePosition ?? 0) - (right.queuePosition ?? 0));
-      assert.deepEqual(
-        queued.map(
-          (run) => projection.messages.find((message) => message.id === run.userMessageId)?.text,
+it.effect.each([false, true])(
+  "queues a plain send behind the stopped queue; only a typed one releases its hold (spoken: %s)",
+  (spoken) =>
+    Effect.gen(function* () {
+      const interruptReached = yield* Deferred.make<void>();
+      const releaseInterrupt = yield* Deferred.make<void>();
+      const { started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+        `plain-send-after-stop-${spoken}`,
+        false,
+        true,
+        Deferred.succeed(interruptReached, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseInterrupt)),
         ),
-        ["queued", "sent"],
       );
-      // The user sent it, so the queue they stopped runs again once the provider stops.
-      assert.isFalse(queued.some((run) => run.queueHeld === true));
-      yield* Deferred.succeed(releaseInterrupt, undefined);
-      yield* Fiber.join(draining);
-      assert.deepEqual(steered, []);
-    }).pipe(Effect.provide(layer));
-  }),
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = yield* startFirstTurn;
+        const send = (id: string, delivery: "queue" | "auto") =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(id),
+            threadId,
+            messageId: MessageId.make(`message:${id}`),
+            text: id,
+            ...(spoken && delivery === "auto"
+              ? { context: { version: 1 as const, records: [], spoken: true } }
+              : {}),
+            attachments: [],
+            modelSelection: runSelection,
+            ...(delivery === "queue"
+              ? { dispatchMode: { type: "queue_after_active" } }
+              : { dispatchMode: { type: "start_immediately" }, deliveryIntent: "auto" }),
+            createdBy: "user",
+            creationSource: "web",
+          });
+        yield* send("queued", "queue");
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop"),
+          threadId,
+          runId: started[0]!.runId,
+          holdQueue: true,
+        });
+        // The provider has not stopped yet, so a plain send still resolves to a steer.
+        yield* send("sent", "auto");
+        // Once the stop settles, the run-update reactor promotes the queue on
+        // its own fiber, so read the queue while the provider is still stopping.
+        const draining = yield* worker.drain().pipe(Effect.forkScoped);
+        yield* Deferred.await(interruptReached);
+
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(started.length, 1);
+        const queued = projection.runs
+          .filter((run) => run.status === "queued")
+          .sort((left, right) => (left.queuePosition ?? 0) - (right.queuePosition ?? 0));
+        assert.deepEqual(
+          queued.map(
+            (run) => projection.messages.find((message) => message.id === run.userMessageId)?.text,
+          ),
+          ["queued", "sent"],
+        );
+        // A typed send means the user is back, so the queue they stopped runs again once the
+        // provider stops. Speech cannot undo Stop.
+        assert.deepEqual(
+          queued.map((run) => run.queueHeld === true),
+          [spoken, spoken],
+        );
+        yield* Deferred.succeed(releaseInterrupt, undefined);
+        yield* Fiber.join(draining);
+        assert.deepEqual(steered, []);
+      }).pipe(Effect.provide(layer));
+    }),
 );
 
 const goalHarness = Effect.fn("goalHarness")(function* (name: string, nativeGoals?: boolean) {
@@ -3262,7 +3474,13 @@ const goalHarness = Effect.fn("goalHarness")(function* (name: string, nativeGoal
     true,
     nativeGoals,
   );
-  const send = (id: string, text: string, delivery: "queue" | "auto", freshContext = false) =>
+  const send = (
+    id: string,
+    text: string,
+    delivery: "queue" | "auto",
+    freshContext = false,
+    spoken = false,
+  ) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       yield* orchestrator.dispatch({
@@ -3271,6 +3489,7 @@ const goalHarness = Effect.fn("goalHarness")(function* (name: string, nativeGoal
         threadId: ThreadId.make(`thread:${name}`),
         messageId: MessageId.make(`message:${id}`),
         text,
+        ...(spoken ? { context: { version: 1 as const, records: [], spoken: true } } : {}),
         attachments: [],
         modelSelection: runSelection,
         ...(freshContext ? { freshContext } : {}),
@@ -3324,6 +3543,45 @@ it.effect.each([undefined, false, true])(
         });
       }).pipe(Effect.provide(layer));
     }),
+);
+
+it.effect.each([
+  { text: "/goal ship it", spoken: false },
+  { text: "/goal ship it", spoken: true },
+  { text: "/ /goal ship it", spoken: true },
+])("a spoken $text is plain words and stops nothing (spoken: $spoken)", ({ text, spoken }) =>
+  Effect.gen(function* () {
+    const { steered, layer, startFirstTurn, read } = yield* goalHarness(
+      `spoken-goal-${text.length}-${spoken}`,
+      true,
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("goal"),
+        threadId,
+        messageId: MessageId.make("message:goal"),
+        text,
+        ...(spoken ? { context: { version: 1 as const, records: [], spoken: true } } : {}),
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        deliveryIntent: "auto",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+
+      assert.deepEqual(steered, spoken ? ["goal ship it"] : []);
+      assert.deepEqual(yield* read(threadId), {
+        queue: [],
+        started: spoken ? ["first"] : ["first", "/goal ship it"],
+        stopRequested: !spoken,
+      });
+    }).pipe(Effect.provide(layer));
+  }),
 );
 
 it.effect("starts a goal that names no model on the thread's model ahead of a queued pick", () =>
@@ -3746,12 +4004,13 @@ it.effect("stops the running turn for a goal an agent steers into it", () =>
 );
 
 // A fresh message skips compaction as its own turn, which steering a running turn would not.
-it.effect.each(["next", "/goal ship it", "fresh next"])(
+// A spoken message the user taps Steer on follows the typed rules: the tap is deliberate.
+it.effect.each(["next", "/goal ship it", "fresh next", "spoken next"])(
   "promoting %s into a compaction stops it and sends it next",
   (promoted) =>
     Effect.gen(function* () {
       const { events, layer, send, read, started, steered, startFirstTurn } = yield* goalHarness(
-        `compaction-promote-${promoted.length}`,
+        `compaction-promote-${promoted.replaceAll(/[^a-z]+/g, "-")}`,
       );
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3759,7 +4018,13 @@ it.effect.each(["next", "/goal ship it", "fresh next"])(
         const threadId = yield* startFirstTurn;
         yield* send("compact", "/compact", "queue");
         yield* send("queued", "queued", "queue");
-        yield* send("next", promoted, "queue", promoted.startsWith("fresh"));
+        yield* send(
+          "next",
+          promoted,
+          "queue",
+          promoted.startsWith("fresh"),
+          promoted.startsWith("spoken"),
+        );
         const settled = yield* orchestrator.streamDomainEvents.pipe(
           Stream.filter(
             (event) =>

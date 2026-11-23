@@ -10,7 +10,9 @@ import {
   RunAttemptId,
   RunId,
   ThreadId,
+  parseGoalCommand,
 } from "@t3tools/contracts";
+import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import * as Effect from "effect/Effect";
 
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
@@ -250,6 +252,22 @@ it("steers a Grok follow-up into its running turn without restarting it", () => 
   );
   assert.strictEqual(mode.type, "steer_active");
   assert.isTrue(grok.turns.supportsActiveSteering);
+});
+
+it.each([
+  ["/goal ship it", "goal ship it"],
+  ["/ /goal ship it", "goal ship it"],
+  ["  //goal x", "goal x"],
+  ["\u00a0/compact", "compact"],
+  ["///", ""],
+  ["fix the popover", "fix the popover"],
+])("sends speech %j as %j, which no command parser reads as a command", (text, sent) => {
+  assert.equal(CommandPolicy.spokenTextAsSent(text), sent);
+  assert.equal(CommandPolicy.spokenTextAsSent(sent), sent);
+  const message = { text: sent, attachments: [] };
+  assert.isFalse(isSlashCommand(message));
+  assert.isNull(parseGoalCommand(message));
+  assert.isFalse(CommandPolicy.isNativeMaintenanceCommand(message));
 });
 
 // regression: #32606 a slash command steered into a running turn replaced the task
