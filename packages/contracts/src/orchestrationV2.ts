@@ -4456,6 +4456,10 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
 );
 export type OrchestrationV2ThreadStreamItem = typeof OrchestrationV2ThreadStreamItem.Type;
 
+/** Why the server refused a spoken message; nothing was sent, so the same send can be retried. */
+export const SpokenMessageRefusal = Schema.Literals(["request-pending"]);
+export type SpokenMessageRefusal = typeof SpokenMessageRefusal.Type;
+
 export class OrchestrationV2DispatchCommandError extends Schema.TaggedError<OrchestrationV2DispatchCommandError>()(
   "OrchestrationV2DispatchCommandError",
   {
@@ -4463,6 +4467,7 @@ export class OrchestrationV2DispatchCommandError extends Schema.TaggedError<Orch
     commandType: Schema.String,
     message: Schema.String,
     detail: Schema.optional(Schema.String),
+    refusal: Schema.optional(SpokenMessageRefusal),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

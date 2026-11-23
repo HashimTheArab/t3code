@@ -585,6 +585,13 @@ export interface ProjectionStoreV2Shape {
   readonly hasPendingDelegatedCompletion: (
     childThreadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /**
+   * A pending runtime request on the thread, or one a local child rolls up to it as clients do:
+   * a live subagent's approval anywhere below, or any request on a direct side chat.
+   */
+  readonly hasRequestNeedingUser: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly getNextTurnItemOrdinal: (
     threadId: ThreadId,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
@@ -6807,6 +6814,56 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           Effect.mapError(controlReadError(childThreadId)),
         ),
       );
+    // Mirrors pendingSubagentRequestsByThread in client-runtime, for runtime requests only. The
+    // family read uses the root-thread index; archived and deleted threads end a lineage.
+    const hasRequestNeedingUser: ProjectionStoreV2Shape["hasRequestNeedingUser"] = (threadId) =>
+      sql<{ readonly found: number }>`
+        WITH RECURSIVE family AS (
+          SELECT
+            t.thread_id,
+            json_extract(t.payload_json, '$.lineage.parentThreadId') AS parent_thread_id,
+            json_extract(t.payload_json, '$.lineage.relationshipToParent') AS relationship,
+            json_extract(t.payload_json, '$.lineage.sideChat') AS side_chat,
+            json_extract(t.payload_json, '$.creationSource') AS creation_source
+          FROM orchestration_v2_projection_threads t
+          WHERE CASE WHEN json_valid(t.payload_json)
+              THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = (
+              SELECT json_extract(member.payload_json, '$.lineage.rootThreadId')
+              FROM orchestration_v2_projection_threads member
+              WHERE member.thread_id = ${threadId}
+            )
+            AND t.deleted_at IS NULL AND t.archived_at IS NULL
+        ),
+        descendants(thread_id, relationship, side_chat, creation_source, direct) AS (
+          SELECT thread_id, relationship, side_chat, creation_source, 1 FROM family
+          WHERE parent_thread_id = ${threadId} AND (relationship = 'subagent' OR side_chat = 1)
+          UNION
+          SELECT f.thread_id, f.relationship, f.side_chat, f.creation_source, 0
+          FROM family f JOIN descendants d ON f.parent_thread_id = d.thread_id
+          WHERE f.relationship = 'subagent' OR f.side_chat = 1
+        )
+        SELECT 1 AS found FROM orchestration_v2_projection_runtime_requests request
+        WHERE request.status = 'pending' AND request.thread_id = ${threadId}
+        UNION ALL
+        SELECT 1 AS found FROM descendants d
+        JOIN orchestration_v2_projection_runtime_requests request
+          ON request.thread_id = d.thread_id AND request.status = 'pending'
+        WHERE request.kind <> 'auth_refresh' AND (
+          (d.side_chat = 1 AND d.direct = 1)
+          OR (
+            d.relationship = 'subagent' AND d.creation_source IS NOT 'provider'
+            AND request.kind <> 'user_input'
+            AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs run
+              WHERE run.thread_id = d.thread_id
+                AND run.status IN ('preparing', 'starting', 'running', 'waiting')
+            )
+          )
+        )
+        LIMIT 1`.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError(controlReadError(threadId)),
+      );
     const getNextTurnItemOrdinal: ProjectionStoreV2Shape["getNextTurnItemOrdinal"] = (threadId) =>
       sql<{ ordinal: number | null }>`SELECT MAX(ordinal) AS ordinal
         FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`.pipe(
@@ -9928,6 +9985,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getSubagentCount: readOnReader(getSubagentCount),
       getRunCount: readOnReader(getRunCount),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
+      hasRequestNeedingUser: readOnReader(hasRequestNeedingUser),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),

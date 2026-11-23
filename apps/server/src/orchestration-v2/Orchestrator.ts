@@ -26,6 +26,7 @@ import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
   CommandId,
+  SpokenMessageRefusal,
   type GuestMessageId,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
@@ -129,10 +130,13 @@ import {
   goalCommandStopsActiveRun,
   isActiveRun,
   isNativeMaintenanceCommand,
+  isSpokenMessage,
   providerSwitchWaitsForTurn,
   providerTurnCapabilities,
   resolveMessageDispatch,
   resolveMessageDispatchIntent,
+  SpokenRedispatch,
+  spokenTextAsSent,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import {
@@ -321,6 +325,15 @@ export class OrchestratorThreadAboveModeLimitError extends Schema.TaggedError<Or
   }
 }
 
+export class OrchestratorSpokenMessageRefusedError extends Schema.TaggedError<OrchestratorSpokenMessageRefusedError>()(
+  "OrchestratorSpokenMessageRefusedError",
+  { commandId: CommandId, threadId: ThreadId, reason: SpokenMessageRefusal },
+) {
+  override get message(): string {
+    return "Answer the pending request before speaking to this thread. Nothing was sent.";
+  }
+}
+
 export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<OrchestratorProviderSelectionBusyError>()(
   "OrchestratorProviderSelectionBusyError",
   { commandId: CommandId, threadId: ThreadId },
@@ -396,6 +409,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorThreadAboveModeLimitError,
   OrchestratorProviderSelectionBusyError,
   OrchestratorRuntimeModeAboveCeilingError,
+  OrchestratorSpokenMessageRefusedError,
 ]);
 export type OrchestratorV2Error = typeof OrchestratorV2Error.Type;
 
@@ -3482,12 +3496,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     // Only the newest run completing shows the thread moved past the hold; a late or
     // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
+    const completedRun = latestExecutedRun(projection.runs);
     if (
-      latestExecutedRun(projection.runs)?.id !== completedRunId ||
+      completedRun?.id !== completedRunId ||
       projection.turnItems.length > 0 ||
       worktreeSetupPending(projection)
     )
       return;
+    // Speech cannot undo Stop, even by finishing a run it started after Stop settled.
+    const completedMessage = (yield* projectionStore.getMessagesById(threadId, [
+      completedRun.userMessageId,
+    ])).get(completedRun.userMessageId);
+    if (completedMessage !== undefined && isSpokenMessage(completedMessage)) return;
     const { messages } = projection;
     const unattended = new Set(
       messages
@@ -3634,6 +3654,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(message.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
         ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
       }).pipe(
+        Effect.provideService(SpokenRedispatch, true),
         Effect.catchCause((cause) =>
           Effect.logWarning("Failed to requeue an unread steer", {
             threadId,
@@ -6394,6 +6415,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly delegatedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
     readonly forceRestart: boolean;
+    /** Returns "queue", emitting nothing, where the message would restart the turn or cut a tool short. */
+    readonly queueUnlessActiveSteer?: boolean;
   }) {
     const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
     if (targetRun === undefined) {
@@ -6516,6 +6539,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           )
         : null;
+    // A selection the provider applies on its next turn joins the running
+    // turn as a steer and waits for the next turn. Restarting the turn for it
+    // would end the turn's native subagents, which a steer must never do.
+    const selectionMustApplyNow =
+      selectionChanged &&
+      (providerInstanceChanged || selectionTransition?.type !== "apply_on_next_turn");
+    const turnCapabilities = session.providerSession.capabilities.turns;
+    const mustRestart =
+      input.forceRestart ||
+      selectionMustApplyNow ||
+      (input.attachments.length > 0 && turnCapabilities.activeSteeringAcceptsAttachments === false);
+    if (
+      input.queueUnlessActiveSteer === true &&
+      (mustRestart ||
+        !turnCapabilities.supportsActiveSteering ||
+        turnCapabilities.activeSteeringInterruptsTools === true)
+    ) {
+      return "queue" as const;
+    }
     if (selectionTransition?.type === "reject") {
       return yield* new OrchestratorDispatchError({
         commandId: input.command.commandId,
@@ -6619,22 +6661,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     );
 
-    // A selection the provider applies on its next turn joins the running
-    // turn as a steer and waits for the next turn. Restarting the turn for it
-    // would end the turn's native subagents, which a steer must never do.
-    const selectionMustApplyNow =
-      selectionChanged &&
-      (providerInstanceChanged || selectionTransition?.type !== "apply_on_next_turn");
-    const attachmentsNeedRestart =
-      input.attachments.length > 0 &&
-      session.providerSession.capabilities.turns.activeSteeringAcceptsAttachments === false;
     const steeringPolicy = yield* mapDispatchError(input.command)(
       commandPolicy.decideSteeringExecution({
         commandId: input.command.commandId,
         threadId: input.command.threadId,
         providerInstanceId: targetRun.providerInstanceId,
         capabilities: session.providerSession.capabilities,
-        forceRestart: input.forceRestart || selectionMustApplyNow || attachmentsNeedRestart,
+        forceRestart: mustRestart,
       }),
     );
 
@@ -7188,10 +7221,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    incoming: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
+    // Speech only starts, steers or queues: never a restart, a stop, a command or a Stop release.
+    const spoken = isSpokenMessage(incoming);
+    const command = spoken ? { ...incoming, text: spokenTextAsSent(incoming.text) } : incoming;
     // A compacted thread reads every run, but attempts, nodes, messages, provider turns and prompts
     // only for its recent runs and the runs this command names. An idle compaction reads in full:
     // its busy check below looks for a delegated result's message under any old run.
@@ -7897,26 +7933,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ))) &&
         !(yield* stopReachedRun(command, command.threadId, target.id))
       ) {
-        const adapter = yield* providerAdapters
-          .get(target.providerInstanceId)
-          .pipe(mapDispatchError(command));
-        const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
-        yield* commandPolicy
-          .decideSteeringExecution({
-            commandId: command.commandId,
-            threadId: command.threadId,
-            providerInstanceId: target.providerInstanceId,
-            capabilities,
-          })
-          .pipe(mapDispatchError(command));
-        yield* ensureSteeringMessage(command, command);
-        steerWhenReadyRunId = target.id;
+        // A deferred steer is delivered once the turn starts, which can restart it.
+        if (!spoken) {
+          const adapter = yield* providerAdapters
+            .get(target.providerInstanceId)
+            .pipe(mapDispatchError(command));
+          const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
+          yield* commandPolicy
+            .decideSteeringExecution({
+              commandId: command.commandId,
+              threadId: command.threadId,
+              providerInstanceId: target.providerInstanceId,
+              capabilities,
+            })
+            .pipe(mapDispatchError(command));
+          yield* ensureSteeringMessage(command, command);
+          steerWhenReadyRunId = target.id;
+        }
         dispatchMode = { type: "queue_after_active" };
       }
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
-      yield* dispatchSteerIntoRun({
+      const targetRunId = dispatchMode.targetRunId;
+      const steered = yield* dispatchSteerIntoRun({
         command,
         events,
         effects,
@@ -7924,11 +7964,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection:
           delegatedCompletion === undefined && notification === undefined
             ? modelSelection
-            : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
+            : (projection.runs.find((run) => run.id === targetRunId)?.modelSelection ??
               modelSelection),
         delegatedCompletion,
         ...(notification === undefined ? {} : { notification }),
-        targetRunId: dispatchMode.targetRunId,
+        targetRunId,
         messageId: command.messageId,
         text: dispatchText,
         ...(command.context ? { context: command.context } : {}),
@@ -7942,8 +7982,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         forceRestart: dispatchMode.type === "restart_active",
+        queueUnlessActiveSteer: spoken,
       });
-      return;
+      if (steered !== "queue") return;
+      dispatchMode = { type: "queue_after_active" };
     }
 
     const activeProviderThread = dispatchProviderThread(
@@ -8000,10 +8042,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       modelSelection = queueTailModelSelection(projection);
     }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
-    // Client messages resume held queues; server continuations and scheduled tasks do not.
+    // Client messages resume held queues; server continuations, scheduled tasks and speech do not.
     // Provider failure or usage limits re-hold the queue.
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
     const sentByUserFromClient =
+      !spoken &&
       command.steerFollowUpOfRunId === undefined &&
       command.createdBy === "user" &&
       (command.creationSource === "web" || command.creationSource === "mobile") &&
@@ -16378,6 +16421,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
       if (shell !== null) yield* refuseAboveDispatchModeLimit(command, threadId, shell);
+    }
+
+    // A request that commits after this read was not visible when the user spoke; the send goes ahead like a typed one.
+    if (
+      command.type === "message.dispatch" &&
+      isSpokenMessage(command) &&
+      !(yield* SpokenRedispatch) &&
+      (yield* projectionStore
+        .hasRequestNeedingUser(command.threadId)
+        .pipe(mapDispatchError(command)))
+    ) {
+      return yield* new OrchestratorSpokenMessageRefusedError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+        reason: "request-pending",
+      });
     }
 
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.

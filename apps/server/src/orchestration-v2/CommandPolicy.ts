@@ -71,6 +71,23 @@ export function isProviderSignOutPrompt(message: {
   return message.attachments.length === 0 && message.text.trim().toLowerCase() === "/logout";
 }
 
+/** A message the user dictated. It only starts, steers or queues; it never restarts or stops work. */
+export function isSpokenMessage(message: {
+  readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+}): boolean {
+  return message.context?.spoken === true;
+}
+
+/** Set only by server recovery resending an accepted spoken message, which a pending request must not refuse. */
+export const SpokenRedispatch = Context.Reference<boolean>("t3/orchestration-v2/SpokenRedispatch", {
+  defaultValue: () => false,
+});
+
+/** Spoken words carry no command: leading slashes go, so no slash or goal parser can match. */
+export function spokenTextAsSent(text: string): string {
+  return text.replace(/^[\s/]+/u, "");
+}
+
 export function isNativeMaintenanceCommand(message: {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -106,7 +123,7 @@ export function resolveMessageDispatch(
   projection: OrchestrationV2ThreadProjection,
   message: Pick<
     Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
-    "dispatchMode" | "deliveryIntent" | "text" | "attachments"
+    "dispatchMode" | "deliveryIntent" | "text" | "attachments" | "context"
   >,
 ): MessageDispatchMode {
   const mode = resolveMessageDispatchIntent(
@@ -114,6 +131,9 @@ export function resolveMessageDispatch(
     message.dispatchMode,
     message.deliveryIntent,
   );
+  if (mode.type === "restart_active" && isSpokenMessage(message)) {
+    return { type: "queue_after_active" };
+  }
   // A provider runs a steered command in place of the turn's task, so commands wait.
   return mode.type === "steer_active" && isSlashCommand(message)
     ? { type: "queue_after_active" }
