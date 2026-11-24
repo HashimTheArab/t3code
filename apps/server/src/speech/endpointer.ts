@@ -20,7 +20,7 @@ const NO_SPEECH_FRAMES = 47;
 export function createEndpointer() {
   let frame = 0;
   let done = false;
-  let candidate: { start: number; positives: number } | undefined;
+  let candidate: number[] | undefined; // positive frame indices; the first is the onset
   let speech: { positives: number; silentFrom: number | undefined } | undefined;
 
   const score = (probability: number): EndpointerEvent | undefined => {
@@ -43,17 +43,21 @@ export function createEndpointer() {
     if (candidate) {
       if (probability < NEGATIVE) candidate = undefined;
       else {
-        if (probability >= POSITIVE) candidate.positives += 1;
-        if (candidate.positives >= CONFIRM_POSITIVE_FRAMES) {
-          speech = { positives: candidate.positives, silentFrom: undefined };
-          const startSample = candidate.start * VAD_FRAME_SAMPLES;
+        if (probability >= POSITIVE) candidate.push(index);
+        if (candidate.length >= CONFIRM_POSITIVE_FRAMES) {
+          speech = { positives: candidate.length, silentFrom: undefined };
+          const startSample = candidate[0]! * VAD_FRAME_SAMPLES;
           candidate = undefined;
           return { type: "speech-start", startSample };
         }
-        if (index - candidate.start + 1 >= CONFIRM_WINDOW_FRAMES) candidate = undefined;
+        // An expired window slides to its next onset so speech starting inside it is kept.
+        if (index - candidate[0]! + 1 >= CONFIRM_WINDOW_FRAMES) {
+          candidate.shift();
+          if (candidate.length === 0 || candidate[0]! >= NO_SPEECH_FRAMES) candidate = undefined;
+        }
       }
     } else if (probability >= POSITIVE && index < NO_SPEECH_FRAMES) {
-      candidate = { start: index, positives: 1 };
+      candidate = [index];
     }
     if (!candidate && index + 1 >= NO_SPEECH_FRAMES) {
       done = true;

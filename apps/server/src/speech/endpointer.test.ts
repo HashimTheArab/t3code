@@ -37,6 +37,10 @@ it("resolves a candidate that opened before the no-speech deadline within its wi
   ]);
   expect(run([...frames(46, 0), ...frames(3, 0.9), 0.1])).toEqual([{ type: "no-speech" }]);
   expect(run([...frames(46, 0), ...frames(3, 0.9)])).toEqual([]);
+  // An expiring weak candidate keeps the onset of speech that began inside its window.
+  expect(run([...frames(34, 0), 0.9, ...frames(10, 0.4), ...frames(10, 0.9)])).toEqual([
+    { type: "speech-start", startSample: 45 * 512 },
+  ]);
 });
 
 it("gives every confirmed utterance at least 256 ms of voiced time", () => {
