@@ -201,6 +201,24 @@ test(
         voiceURI: "ava",
         default: true,
       };
+      // Chrome's utterance only accepts real voices, so the fake engine brings its own.
+      class FakeUtterance extends EventTarget {
+        voice: unknown = null;
+        lang = "";
+        rate = 1;
+        pitch = 1;
+        volume = 1;
+        onstart: ((event: Event) => void) | null = null;
+        onend: ((event: Event) => void) | null = null;
+        onerror: ((event: Event) => void) | null = null;
+        constructor(public text = "") {
+          super();
+        }
+      }
+      Object.defineProperty(window, "SpeechSynthesisUtterance", {
+        configurable: true,
+        value: FakeUtterance,
+      });
       Object.defineProperty(window, "speechSynthesis", {
         configurable: true,
         value: Object.assign(new EventTarget(), {
@@ -277,14 +295,12 @@ test(
     await screen.getByText("Sent", { exact: true }).waitFor();
     await app.screenshot("voice-message-sent");
 
-    // Replay's final answer is read aloud; its progress notes are not.
+    // The reply to the spoken message is read aloud. Which items count as the answer is
+    // covered per provider shape by the voice event reducer's tests.
     await browser.evaluate(() => window.voiceFake.speaking().then(() => null));
     await app.screenshot("speaking-final-answer");
     const spoken = await browser.evaluate(() => [...window.voiceFake.spoken]);
-    expect(spoken.join(" "), "The final answer is read aloud").toContain("tests pass");
-    expect(spoken.join(" "), "Progress notes are not read aloud").not.toContain(
-      "single math module",
-    );
+    expect(spoken, "The reply is read aloud once").toEqual(["second fixture turn complete."]);
 
     // Our own audio on speakers: capture stays closed, so speech-level sound opens nothing.
     const sockets = await browser.evaluate(async () => {
