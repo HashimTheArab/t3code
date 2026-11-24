@@ -102,20 +102,29 @@ function captionsOnlyNotice() {
       );
 }
 
+// Playback and the start check share this, so every refusal to speak has a notice explaining it.
+async function loadDeviceVoice(wanted: SpeechVoice, signal: AbortSignal) {
+  const speech = synthesis();
+  const voices = speech === null ? [] : await loadVoices(speech, signal);
+  const voice = pickDeviceVoice(voices, wanted);
+  if (speech !== null && voice !== null) return { speech, voice };
+  if (installedVoices(voices).length === 0) return { notice: captionsOnlyNotice() };
+  return {
+    notice: m(
+      msg(
+        "No on-device voice speaks the conversation's language, so replies show as captions. Add one in your system's speech settings to hear them.",
+      ),
+    ),
+  };
+}
+
 /** Returns null when an installed voice speaks `voice`, else the captions-only notice saying why. */
 export async function loadCaptionsOnlyNotice(
   voice: SpeechVoice,
   signal: AbortSignal,
 ): Promise<string | null> {
-  const speech = synthesis();
-  const voices = speech === null ? [] : await loadVoices(speech, signal);
-  if (installedVoices(voices).length === 0) return captionsOnlyNotice();
-  if (pickDeviceVoice(voices, voice) !== null) return null;
-  return m(
-    msg(
-      "No on-device voice speaks the conversation's language, so replies show as captions. Add one in your system's speech settings to hear them.",
-    ),
-  );
+  const device = await loadDeviceVoice(voice, signal);
+  return "notice" in device ? device.notice : null;
 }
 
 /**
@@ -141,10 +150,9 @@ export function createDeviceSpeechOutput(): SpeechOutput {
   return {
     kind: "device",
     async speak(segment, { voice, rate, signal }) {
-      const speech = synthesis();
-      if (speech === null) throw new Error("System speech is unavailable.");
-      const chosen = pickDeviceVoice(await loadVoices(speech, signal), voice);
-      if (chosen === null) throw new Error(`No installed voice speaks ${voice.language}.`);
+      const device = await loadDeviceVoice(voice, signal);
+      if ("notice" in device) throw new Error(device.notice);
+      const { speech, voice: chosen } = device;
       signal.throwIfAborted();
       await new Promise<void>((resolve, reject) => {
         const utterance = new SpeechSynthesisUtterance(segment);

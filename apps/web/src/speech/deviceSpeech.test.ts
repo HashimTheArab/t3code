@@ -233,6 +233,21 @@ describe("loadCaptionsOnlyNotice", () => {
     expect(notice).toMatch(/language/);
   });
 
+  it("speak refuses a language no installed voice speaks with the same notice", async () => {
+    const { createDeviceSpeechOutput, loadCaptionsOnlyNotice } = await load();
+    synthesis.installVoices([voice("Samantha", "en-US")]);
+    const japanese = { id: null, language: "ja-JP" };
+    const notice = await loadCaptionsOnlyNotice(japanese, new AbortController().signal);
+
+    const spoken = createDeviceSpeechOutput().speak("こんにちは", {
+      ...speakOptions(),
+      voice: japanese,
+    });
+
+    await expect(spoken).rejects.toThrow(notice!);
+    expect(synthesis.spoken).toHaveLength(0);
+  });
+
   it("reports captions only when the engine never lists a voice", async () => {
     const { loadCaptionsOnlyNotice } = await load();
     vi.useFakeTimers();
