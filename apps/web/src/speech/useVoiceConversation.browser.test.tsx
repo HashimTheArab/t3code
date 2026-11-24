@@ -73,6 +73,7 @@ const QUEUED_BASE = threadWithHistory("queued", 1);
 const THREADS = {
   voice: threadWithHistory("voice", 1),
   reconnect: threadWithHistory("reconnect", 1),
+  resync: threadWithHistory("resync", 1),
   gated: threadWithQuestion("gated", "Which file should change?"),
   lock: threadWithHistory("lock", 1),
   leaving: threadWithHistory("leaving", 1),
@@ -288,6 +289,24 @@ it("a dropped connection pauses voice with capture gated until Resume on the new
   voice()!.start();
   expect(app.devices.microphone).toHaveBeenCalledOnce();
   expect(spokenSends()).toHaveLength(1);
+});
+
+it("a thread resync on the same socket keeps voice listening and sending", async () => {
+  const thread = THREADS.resync;
+  await using app = await openApp(thread);
+  await startListening(app.devices);
+  const opened = () => threadSubscriptionsOpened().filter((id) => id === thread.id).length;
+  const before = opened();
+
+  // Returning to the tab resubscribes the open thread without replacing the socket.
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.waitFor(() => expect(opened()).toBe(before + 1));
+  await vi.waitFor(() => expect(voice()?.resumeBlocked).toBeNull());
+  expect(voice()?.state?.status).toEqual({ kind: "listening" });
+  transcribe(await speak(app.devices), "after the resync");
+  await vi.waitFor(() =>
+    expect(spokenSends().map((send) => send.text)).toEqual(["after the resync"]),
+  );
 });
 
 it("a pending question gates capture, and the composer's Stop drops an utterance being heard", async () => {

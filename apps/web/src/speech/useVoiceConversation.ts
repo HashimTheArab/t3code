@@ -284,7 +284,9 @@ function openSession(input: SessionInput) {
     const current = projection();
     if (current !== null && live()) deliver(reducer.view(current, registry.get(sequence)));
     controller?.updateThread(view());
-    if (controller !== null && !connectionLost && !bindable(bound)) {
+    // A resync on the same socket only gates sends (admission checks the synced session).
+    const transport = connectedSession(registry.get(connection));
+    if (controller !== null && !connectionLost && transport !== bound) {
       connectionLost = true;
       controller.pause("connection-lost");
     }
