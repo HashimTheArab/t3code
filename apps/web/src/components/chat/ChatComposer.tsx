@@ -2048,6 +2048,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     terminalOpen,
     modelPickerOpen: isComposerModelPickerOpen,
     ...(backgroundThread ? { targetRef: composerFormRef } : {}),
+    conversation: props.voice.state === null ? null : props.voice.hold,
   });
 
   const resolveActiveComposerTrigger = (): {
@@ -3711,6 +3712,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             working={phase === "running"}
             runs={activeThreadRuns}
             onMoveToComposer={moveSpokenToComposer}
+            holdShortcut={dictationShortcutLabel}
             moveBlocked={
               pendingUserInputs.length > 0
                 ? gt("Answer the question on screen first")

@@ -28,6 +28,8 @@ import {
   type SpeechBenchmarkTier,
   type SpeechCustomWords,
   type SpeechModelUnloadTimeout,
+  VOICE_CONVERSATION_CAPTIONS_ONLY,
+  type VoiceConversationListen,
   type VoiceShortcutMode,
 } from "@t3tools/contracts";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
@@ -48,9 +50,11 @@ import {
   MonitorIcon,
   MicOffIcon,
   MicIcon,
+  PlayIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
+  SquareIcon,
   StarIcon,
   Trash2Icon,
   UnlinkIcon,
@@ -80,6 +84,8 @@ import {
 } from "../../speech/voiceConsent";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import { runEnvironmentSpeech } from "../../speech/runEnvironmentSpeech";
+import { createDeviceSpeechOutput, subscribeInstalledVoices } from "../../speech/deviceSpeech";
+import { agentVoice } from "../../speech/useVoiceConversation";
 import {
   getTextGenerationModelOptionsByInstance,
   resolveAppModelSelectionState,
@@ -176,6 +182,18 @@ const SHORTCUT_MODES: Record<VoiceShortcutMode, { label: string; hint: string }>
     hint: msg("Tap to start, tap to stop"),
   },
 };
+const LISTEN_MODES: Record<VoiceConversationListen, { label: string; hint: string }> = {
+  "hands-free": {
+    label: msg("Hands-free"),
+    hint: msg("Sends what you say when you stop talking"),
+  },
+  "push-to-talk": {
+    label: msg("Push-to-talk"),
+    hint: msg("Sends only while you hold the dictation shortcut or the talk button"),
+  },
+};
+const CONVERSATION_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const AUTOMATIC_VOICE = "";
 const UNLOAD_LABELS: Record<SpeechModelUnloadTimeout, string> = {
   never: msg("Never", { $context: "unload the speech model" }),
   immediately: msg("Immediately"),
@@ -1317,6 +1335,173 @@ function TranscriptionTest(props: {
   );
 }
 
+/** Listening mode and the on-device voice and rate replies are read with. */
+function ConversationSettings() {
+  const gt = useGT();
+  const messages = useMessages();
+  const setting = useSearchableSetting();
+  const settings = useClientSettings();
+  const [voices, setVoices] = useState<ReadonlyArray<SpeechSynthesisVoice>>([]);
+  const [testing, setTesting] = useState<AbortController | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows the speech engine's installed voices while settings are open
+  useEffect(() => subscribeInstalledVoices(setVoices), []);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- stops a test playback when settings close
+  useEffect(() => () => testing?.abort(), [testing]);
+  const chosen = settings.voiceConversationVoice;
+  const captionsOnly = chosen === VOICE_CONVERSATION_CAPTIONS_ONLY;
+  const chosenLabel =
+    chosen === AUTOMATIC_VOICE
+      ? gt("Automatic", { $context: "voice choice: best installed voice for the language" })
+      : captionsOnly
+        ? gt("Captions only")
+        : (voices.find((voice) => voice.voiceURI === chosen)?.name ??
+          gt("Unavailable voice: the automatic one is used"));
+  const testVoice = () => {
+    testing?.abort();
+    const controller = new AbortController();
+    setTesting(controller);
+    const { rate, ...voice } = agentVoice();
+    void createDeviceSpeechOutput()
+      .speak(gt("This is how replies will sound."), { voice, rate, signal: controller.signal })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted)
+          toastManager.add({ type: "error", title: thrownErrorMessage(error) });
+      })
+      .finally(() => setTesting((current) => (current === controller ? null : current)));
+  };
+  return (
+    <SettingsSection id="voice-conversations" title={gt("Conversations")}>
+      <SettingsRow
+        {...setting("voice-conversation-listen")}
+        title={gt("Listening")}
+        description={`${messages(LISTEN_MODES[settings.voiceConversationListen].hint)}.`}
+        control={
+          <Select
+            value={settings.voiceConversationListen}
+            onValueChange={(value) => {
+              if (value)
+                void updateClientSettings({
+                  voiceConversationListen: value as VoiceConversationListen,
+                });
+            }}
+          >
+            <SelectTrigger size="sm" aria-label={gt("Listening mode")}>
+              <SelectValue>
+                {messages(LISTEN_MODES[settings.voiceConversationListen].label)}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {(Object.keys(LISTEN_MODES) as VoiceConversationListen[]).map((mode) => (
+                <SelectItem key={mode} value={mode}>
+                  <span className="flex flex-col">
+                    {messages(LISTEN_MODES[mode].label)}
+                    <span className="text-xs text-muted-foreground">
+                      {messages(LISTEN_MODES[mode].hint)}
+                    </span>
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        }
+      />
+      <SettingsRow
+        {...setting("voice-conversation-voice")}
+        title={gt("Voice", { $context: "the voice replies are read aloud with" })}
+        description={gt("Replies are read by a voice installed on this device.")}
+        control={
+          <div className="flex min-w-0 items-center gap-1.5">
+            <Select
+              value={chosen}
+              onValueChange={(value) => {
+                if (value !== null) void updateClientSettings({ voiceConversationVoice: value });
+              }}
+            >
+              <SelectTrigger
+                size="sm"
+                aria-label={gt("Reply voice")}
+                className="min-w-0 @min-[32rem]/settings-row:max-w-64"
+              >
+                <SelectValue>
+                  <span className="truncate">{chosenLabel}</span>
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                <SelectItem value={AUTOMATIC_VOICE}>
+                  {gt("Automatic", {
+                    $context: "voice choice: best installed voice for the language",
+                  })}
+                </SelectItem>
+                <SelectItem value={VOICE_CONVERSATION_CAPTIONS_ONLY}>
+                  {gt("Captions only")}
+                </SelectItem>
+                {voices.map((voice) => (
+                  <SelectItem key={voice.voiceURI} value={voice.voiceURI}>
+                    <span className="flex min-w-0 gap-2">
+                      <span className="truncate">{voice.name}</span>
+                      <span className="text-muted-foreground">{voice.lang}</span>
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon-sm"
+                    aria-label={testing ? gt("Stop test voice") : gt("Test voice")}
+                    aria-disabled={captionsOnly || undefined}
+                    onClick={() => {
+                      if (testing) testing.abort();
+                      else if (!captionsOnly) testVoice();
+                    }}
+                  >
+                    {testing ? <SquareIcon /> : <PlayIcon />}
+                  </Button>
+                }
+              />
+              <TooltipPopup>
+                {captionsOnly
+                  ? gt("Captions only has no voice to test")
+                  : testing
+                    ? gt("Stop test voice")
+                    : gt("Test voice")}
+              </TooltipPopup>
+            </Tooltip>
+          </div>
+        }
+      />
+      <SettingsRow
+        {...setting("voice-conversation-rate")}
+        title={gt("Speaking rate")}
+        description={gt("How fast replies are read aloud.")}
+        control={
+          <Select
+            value={settings.voiceConversationRate}
+            onValueChange={(value) => {
+              if (value !== null) void updateClientSettings({ voiceConversationRate: value });
+            }}
+          >
+            <SelectTrigger size="sm" aria-label={gt("Speaking rate")}>
+              <SelectValue>{gt("{rate}×", { rate: settings.voiceConversationRate })}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {CONVERSATION_RATES.map((rate) => (
+                <SelectItem key={rate} value={rate}>
+                  {gt("{rate}×", { rate })}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        }
+      />
+    </SettingsSection>
+  );
+}
+
 export function VoiceSettingsPanel() {
   const messages = useMessages();
   const setting = useSearchableSetting();
@@ -1501,6 +1686,8 @@ export function VoiceSettingsPanel() {
           }
         />
       </SettingsSection>
+
+      <ConversationSettings />
 
       <SettingsSection id="voice-transcription" title={gt("Transcription")}>
         <SettingsRow

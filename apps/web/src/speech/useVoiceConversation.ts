@@ -30,18 +30,22 @@ import {
 import { VoiceTranscriptionError } from "@t3tools/client-runtime/voice-input";
 import {
   AuthOrchestrationOperateScope,
+  CLOUD_SPEECH_LABELS,
   CommandId,
   type EnvironmentId,
   type ScopedThreadRef,
   type SpeechTranscriptionOptions,
+  VOICE_CONVERSATION_CAPTIONS_ONLY,
+  type VoiceConversationListen,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg, useGT } from "gt-react";
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import { toastManager } from "../components/ui/toast";
 import { connectionAtomRuntime } from "../connection/runtime";
-import { getClientSettings } from "../hooks/useSettings";
+import { getClientSettings, useClientSettings } from "../hooks/useSettings";
 import { getActiveLocale, m } from "../i18n/messages";
 import { newMessageId, randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -63,7 +67,12 @@ import {
 import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
 import { useVoiceTranscriptionDestination } from "./useEnvironmentSpeechInput";
 import { spokenTurnInput, submitOutcome } from "./useVoiceConversation.logic";
-import { bindAudioGrant, subscribeAudioGrant } from "./voiceConsent";
+import {
+  bindAudioGrant,
+  markCloudNoticeShown,
+  subscribeAudioGrant,
+  useCloudNoticeGrant,
+} from "./voiceConsent";
 
 /** The monotonic clock capture stamps audio with; tests drive it with the audio they play. */
 export const voiceClock = { now: () => performance.now() };
@@ -182,12 +191,14 @@ function transcriptionOptions(): SpeechTranscriptionOptions {
   };
 }
 
-function agentVoice() {
-  const language = getClientSettings().speechLanguage;
+/** The voice and rate replies are read with, from this device's settings. */
+export function agentVoice() {
+  const settings = getClientSettings();
+  const { speechLanguage: language, voiceConversationVoice: voice } = settings;
   return {
-    id: null,
+    id: voice === "" || voice === VOICE_CONVERSATION_CAPTIONS_ONLY ? null : voice,
     language: language === "auto" ? (preferredSpeechLanguages()[0] ?? "") : language,
-    rate: 1,
+    rate: settings.voiceConversationRate,
   };
 }
 
@@ -232,6 +243,8 @@ const connectedSession = (
 
 interface SessionInput {
   readonly ref: ScopedThreadRef;
+  /** Push-to-talk ignores onsets, so only a hold opens an utterance. */
+  readonly listen: VoiceConversationListen;
   readonly bound: RpcSession;
   readonly grantId: string;
   readonly transcriber: () => ConversationTranscriber | null;
@@ -398,7 +411,14 @@ function openSession(input: SessionInput) {
     {
       threadId: ref.threadId,
       view: view(),
-      capture: capture.capture,
+      capture:
+        input.listen === "push-to-talk"
+          ? {
+              ...capture.capture,
+              open: (listener, options) =>
+                capture.capture.open({ ...listener, onset: () => {} }, options),
+            }
+          : capture.capture,
       utterances: timedUtterances(capture.utterances),
       ledger,
       submit,
@@ -423,6 +443,9 @@ function openSession(input: SessionInput) {
     // End may have run while the previous conversation released the microphone.
     if (ended) return void started.end("left");
     controller = started;
+    if (getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY) {
+      started.speech.voiceOff(true);
+    }
     for (const reason of suspended) started.suspend(reason, true);
     started.threadEvents(initial);
     initial = [];
@@ -457,11 +480,48 @@ function openSession(input: SessionInput) {
 
 type VoiceSession = ReturnType<typeof openSession>;
 
-let devConversation: (() => VoiceConversation | undefined) | null = null;
-/** Dev builds: the open thread's conversation, for `window.t3dev.voice`. */
-export function devVoiceConversation(): VoiceConversation | null {
-  return devConversation?.() ?? null;
+interface Hosted {
+  readonly ref: ScopedThreadRef;
+  read(): VoiceConversation | undefined;
 }
+// Every mounted thread view's conversation, newest last; at most one is active.
+const hosted = new Set<Hosted>();
+const activeListeners = new Set<() => void>();
+let anyActive = false;
+function publishActive() {
+  const next = [...hosted].some((entry) => entry.read()?.state != null);
+  if (next === anyActive) return;
+  anyActive = next;
+  for (const listener of activeListeners) listener();
+}
+const subscribeActive = (listener: () => void) => {
+  activeListeners.add(listener);
+  return () => {
+    activeListeners.delete(listener);
+  };
+};
+
+/** Whether a conversation is open anywhere in this client; changes only on start and end. */
+export function useVoiceConversationActive(): boolean {
+  return useSyncExternalStore(subscribeActive, () => anyActive);
+}
+
+/** The active conversation, else the one hosted for `ref`, else the newest hosted one. */
+export function hostedVoiceConversation(ref?: ScopedThreadRef | null): VoiceConversation | null {
+  const entries = [...hosted];
+  const conversations = entries.map((entry) => entry.read());
+  const key = ref ? threadKey(ref) : null;
+  return (
+    conversations.find((conversation) => conversation?.state != null) ??
+    (key === null
+      ? conversations.at(-1)
+      : conversations[entries.findIndex((entry) => threadKey(entry.ref) === key)]) ??
+    null
+  );
+}
+
+/** Dev builds: the open thread's conversation, for `window.t3dev.voice`. */
+export const devVoiceConversation = () => hostedVoiceConversation();
 
 export interface VoiceConversation {
   /** Why a conversation cannot start here, or null when it can. */
@@ -476,6 +536,15 @@ export interface VoiceConversation {
   readonly resumeBlocked: string | null;
   /** Why replies show as captions only. */
   readonly captionsNotice: string | null;
+  /** The open conversation's listening mode. */
+  readonly listen: VoiceConversationListen | null;
+  /** Shown before the first capture to a cloud destination; Start runs `acceptCloudNotice`. */
+  readonly cloudNotice: {
+    readonly provider: string;
+    readonly listen: VoiceConversationListen;
+  } | null;
+  readonly acceptCloudNotice: () => void;
+  readonly dismissCloudNotice: () => void;
   /** Call inside the gesture: speech must be primed while the page has activation. */
   readonly start: () => void;
   readonly end: () => void;
@@ -486,6 +555,8 @@ export interface VoiceConversation {
   readonly mute: (on: boolean) => void;
   /** Taps on our audio; none of them dispatches a command. */
   readonly audio: ConversationController["speech"];
+  /** Push-to-talk and interrupt-and-talk: a hold stops our audio and opens an utterance. */
+  readonly hold: ConversationController["hold"];
   /** Raw microphone RMS per capture frame, for a meter drawn outside React. */
   readonly subscribeLevel: (listener: (rms: number) => void) => () => void;
   readonly timing: typeof voiceTiming;
@@ -529,6 +600,10 @@ export function useVoiceConversation(input: {
   const sentCount = useSyncExternalStore(ledger.subscribe, () => ledger.sent(threadId));
   const [state, setState] = useState<ConversationState | null>(null);
   const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
+  const [listen, setListen] = useState<VoiceConversationListen | null>(null);
+  const [cloudNoticeOpen, setCloudNoticeOpen] = useState(false);
+  const listenSetting = useClientSettings((settings) => settings.voiceConversationListen);
+  const noticedGrant = useCloudNoticeGrant();
   const sessionRef = useRef<VoiceSession | null>(null);
   const transcriber: ConversationTranscriber | null = destination.device
     ? destination.onDevice
@@ -579,6 +654,12 @@ export function useVoiceConversation(input: {
                   ? gt("Choose where speech is transcribed in Settings → Voice.")
                   : resumeBlocked)));
   const active = state !== null && state.status.kind !== "ended";
+  const cloudProvider = destination.cloudProvider;
+  // Disclosed once per audio grant, before its first capture.
+  const cloudNoticeProvider =
+    cloudProvider !== undefined && noticedGrant !== destination.grantId
+      ? CLOUD_SPEECH_LABELS[cloudProvider]
+      : null;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- confirms an unknown send from any live view, with or without a conversation
   useEffect(() => {
@@ -641,6 +722,42 @@ export function useVoiceConversation(input: {
     };
   }, [active]);
 
+  // Inside the gesture that started it: speech must be primed while the page has activation.
+  function open() {
+    const grantId = destination.grantId;
+    if (availability !== null || syncedSession === null || grantId === null) return;
+    sessionRef.current?.end("user");
+    let session: VoiceSession | undefined; // set before any callback fires
+    const current = () => sessionRef.current === session;
+    session = openSession({
+      ref: threadRef,
+      listen: listenSetting,
+      bound: syncedSession,
+      grantId,
+      transcriber: () => latest.current.transcriber,
+      sendBlocked: () => latest.current.input.sendBlocked ?? latest.current.input.unavailable,
+      editing: latest.current.input.readEditing,
+      suspended: new Set<ConversationSuspension>(input.editing ? ["editing"] : []),
+      onState: (next) => {
+        if (current()) setState(next);
+      },
+      onEnd: () => {
+        if (!current()) return;
+        sessionRef.current = null;
+        setState(null);
+        setCaptionsNotice(null);
+        setListen(null);
+      },
+    });
+    sessionRef.current = session;
+    setListen(listenSetting);
+    // Captions only is the user's choice, shown by the strip's Voice off.
+    if (getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY) return;
+    void loadCaptionsOnlyNotice(agentVoice(), new AbortController().signal).then((notice) => {
+      if (current()) setCaptionsNotice(notice);
+    });
+  }
+
   const conversation: VoiceConversation = {
     availability,
     state,
@@ -649,35 +766,25 @@ export function useVoiceConversation(input: {
     sending: sends.some(unresolved),
     resumeBlocked,
     captionsNotice,
+    listen,
+    cloudNotice:
+      cloudNoticeOpen && cloudNoticeProvider !== null && availability === null
+        ? { provider: cloudNoticeProvider, listen: listenSetting }
+        : null,
     start() {
-      const grantId = destination.grantId;
-      if (availability !== null || syncedSession === null || grantId === null) return;
-      sessionRef.current?.end("user");
-      let session: VoiceSession | undefined; // set before any callback fires
-      const current = () => sessionRef.current === session;
-      session = openSession({
-        ref: threadRef,
-        bound: syncedSession,
-        grantId,
-        transcriber: () => latest.current.transcriber,
-        sendBlocked: () => latest.current.input.sendBlocked ?? latest.current.input.unavailable,
-        editing: latest.current.input.readEditing,
-        suspended: new Set<ConversationSuspension>(input.editing ? ["editing"] : []),
-        onState: (next) => {
-          if (current()) setState(next);
-        },
-        onEnd: () => {
-          if (!current()) return;
-          sessionRef.current = null;
-          setState(null);
-          setCaptionsNotice(null);
-        },
-      });
-      sessionRef.current = session;
-      void loadCaptionsOnlyNotice(agentVoice(), new AbortController().signal).then((notice) => {
-        if (current()) setCaptionsNotice(notice);
-      });
+      if (availability !== null) {
+        toastManager.add({ type: "info", title: availability });
+        return;
+      }
+      if (cloudNoticeProvider !== null) setCloudNoticeOpen(true);
+      else open();
     },
+    acceptCloudNotice() {
+      if (destination.grantId !== null) markCloudNoticeShown(destination.grantId);
+      setCloudNoticeOpen(false);
+      open();
+    },
+    dismissCloudNotice: () => setCloudNoticeOpen(false),
     end: () => sessionRef.current?.end("user"),
     resume: () => {
       if (resumeBlocked === null) sessionRef.current?.resume(syncedSession);
@@ -691,6 +798,11 @@ export function useVoiceConversation(input: {
       readMore: () => sessionRef.current?.controller?.speech.readMore(),
       voiceOff: (off) => sessionRef.current?.controller?.speech.voiceOff(off),
     },
+    hold: {
+      start: () => sessionRef.current?.controller?.hold.start() ?? false,
+      release: () => sessionRef.current?.controller?.hold.release(),
+      cancel: () => sessionRef.current?.controller?.hold.cancel(),
+    },
     subscribeLevel,
     timing: voiceTiming,
     dismiss: (id) => ledger.dismiss(id),
@@ -701,15 +813,22 @@ export function useVoiceConversation(input: {
   useLayoutEffect(() => {
     latest.current = { input, transcriber, conversation };
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the open thread's conversation for the dev console API
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hosts this thread's conversation for the command palette and the dev console API
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
-    const read = () => latest.current.conversation;
-    devConversation = read;
-    return () => {
-      if (devConversation === read) devConversation = null;
+    const entry: Hosted = {
+      ref: { environmentId, threadId },
+      read: () => latest.current.conversation,
     };
-  }, []);
+    hosted.add(entry);
+    return () => {
+      hosted.delete(entry);
+      publishActive();
+    };
+  }, [environmentId, threadId]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells palette subscribers when a conversation starts or ends
+  useEffect(() => {
+    publishActive();
+  }, [state === null]);
 
   return conversation;
 }

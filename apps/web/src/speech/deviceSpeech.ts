@@ -127,6 +127,21 @@ async function loadDeviceVoice(wanted: SpeechVoice, signal: AbortSignal) {
   };
 }
 
+/** Calls `onChange` with the installed voices now and on each engine change; returns unsubscribe. */
+export function subscribeInstalledVoices(
+  onChange: (voices: ReadonlyArray<SpeechSynthesisVoice>) => void,
+): () => void {
+  const speech = synthesis();
+  if (speech === null) {
+    onChange([]);
+    return () => {};
+  }
+  const refresh = () => onChange(installedVoices(speech.getVoices()));
+  speech.addEventListener("voiceschanged", refresh);
+  refresh();
+  return () => speech.removeEventListener("voiceschanged", refresh);
+}
+
 /** Returns null when an installed voice speaks `voice`, else the captions-only notice saying why. */
 export async function loadCaptionsOnlyNotice(
   voice: SpeechVoice,

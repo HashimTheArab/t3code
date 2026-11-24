@@ -1,7 +1,11 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { type OrchestrationV2Command, ThreadId } from "@t3tools/contracts";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { type ClientSettings, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  compileResolvedKeybindingsConfig,
+  DEFAULT_RESOLVED_KEYBINDINGS,
+} from "@t3tools/shared/keybindings";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -9,10 +13,11 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform takes seconds; see ChatView tests.
 import "~/components/ChatView";
+import { openCommandPalette } from "~/commandPaletteBus";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { environmentCatalog } from "~/connection/catalog";
-import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { getRouter } from "~/router";
 import {
@@ -39,7 +44,7 @@ import {
   type VoiceDevices,
 } from "../../test/fakeVoiceDevices";
 import { render } from "../../test/render";
-import { devVoiceConversation } from "./useVoiceConversation";
+import { devVoiceConversation, useVoiceConversationActive } from "./useVoiceConversation";
 import { chooseAudioDestination } from "./voiceConsent";
 
 // The socket and the devices are the only fake layers; see test/appScenarios.renders.tsx.
@@ -92,12 +97,16 @@ const THREADS = {
   queued: withQueuedRun(QUEUED_BASE),
   aside: threadWithHistory("aside", 1),
   strip: withQueuedRun(threadWithHistory("strip", 1)),
+  hold: threadWithHistory("hold", 1),
+  cloud: threadWithHistory("cloud", 1),
+  palette: threadWithHistory("palette", 1),
 } satisfies Record<string, FakeThread>;
 
 /** The app on `open`, with voice consent for its environment and faked devices. */
 async function openApp(
   open: FakeThread,
   options: Parameters<typeof installFakeEnvironment>[1] = {},
+  settings: Partial<ClientSettings> = {},
 ) {
   const threads = [open, ...Object.values(THREADS).filter((thread) => thread.id !== open.id)];
   const resources = new AsyncDisposableStack();
@@ -111,9 +120,11 @@ async function openApp(
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    ...settings,
   });
   chooseAudioDestination({ kind: "environment", environmentId: ENVIRONMENT_ID });
   resources.defer(() => localStorage.removeItem("t3code:voice-audio-grant:v1"));
+  resources.defer(() => localStorage.removeItem("t3code:voice-cloud-notice:v1"));
   const devices = resources.use(installVoiceDevices());
   const router = getRouter(
     createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${open.id}`] }),
@@ -515,4 +526,144 @@ it("the composer's voice button runs a conversation the strip follows, and End g
   await vi.waitFor(() => expect(app.devices.stopTrack).toHaveBeenCalledOnce());
   await expect.element(editor).toHaveTextContent("typed draft refactor the parser");
   expect(spokenSends().map((send) => send.text)).toEqual(["refactor the parser"]);
+});
+
+const TALK_KEYS = [
+  ...DEFAULT_RESOLVED_KEYBINDINGS,
+  ...compileResolvedKeybindingsConfig([
+    { key: "f8", command: "composer.voiceConversation" },
+    { key: "f9", command: "composer.dictation" },
+  ]),
+];
+
+it("push-to-talk opens utterances only from a hold; the dictation keys stop audio on press and send on release", async () => {
+  const thread = THREADS.hold;
+  await using app = await openApp(
+    thread,
+    { keybindings: TALK_KEYS },
+    { voiceConversationListen: "push-to-talk" },
+  );
+  const activeRenders: boolean[] = [];
+  function ActiveProbe() {
+    activeRenders.push(useVoiceConversationActive());
+    return null;
+  }
+  await using _probe = await render(<ActiveProbe />, { router: false });
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  await userEvent.keyboard("{F8}");
+  await vi.waitFor(() => expect(app.devices.listening).toBe(true));
+  await expect.element(page.getByText("Hold to talk", { exact: true })).toBeVisible();
+
+  // Speech without a hold opens nothing.
+  app.devices.play(1_000, "silence");
+  app.devices.play(800, "speech");
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
+  // A key that finishes an IME composition is typing, not a hold.
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "F9", code: "F9", isComposing: true, bubbles: true }),
+  );
+  expect(voice()?.state?.utterance).toBeNull();
+  const holdAndSay = async (text: string) => {
+    await userEvent.keyboard("{F9>}");
+    expect(voice()?.state?.utterance?.mode).toBe("held");
+    expect(voice()?.state?.speech.speaking).toBe(false);
+    app.devices.play(800, "speech");
+    const uploaded = app.devices.uploads.length;
+    await userEvent.keyboard("{/F9}");
+    await vi.waitFor(() => expect(app.devices.uploads).toHaveLength(uploaded + 1));
+    app.devices.uploads.at(-1)!.respond(text);
+  };
+  await holdAndSay("run the tests");
+  await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
+
+  const run = runningRun(
+    thread.id,
+    `${thread.id}-voice-run`,
+    2,
+    String(spokenSends()[0]!.messageId),
+  );
+  await emitThreadEvent(thread.id, { type: "run.created", payload: run });
+  await emitThreadEvent(thread.id, {
+    type: "turn-item.updated",
+    payload: assistantItem(thread.id, run.id, `${run.id}-answer`, 3, "All tests pass."),
+  });
+  await emitThreadEvent(thread.id, {
+    type: "run.updated",
+    payload: { ...run, status: "completed", completedAt: run.startedAt },
+  });
+  await vi.waitFor(() => expect(voice()?.state?.speech.speaking).toBe(true));
+
+  // Pressing interrupts our audio and opens an utterance; releasing sends it.
+  await holdAndSay("and the linter");
+  await vi.waitFor(() => expect(spokenSends()).toHaveLength(2));
+  expect(app.devices.sockets).toEqual([]);
+
+  await userEvent.keyboard("{F8}");
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+  // Palette entries follow this flag; nothing in between re-rendered them.
+  await vi.waitFor(() => expect(activeRenders).toEqual([false, true, false]));
+});
+
+it("a cloud destination shows its notice once per choice, before any capture, in either listening mode", async () => {
+  await using app = await openApp(
+    THREADS.cloud,
+    { capabilities: { cloudVoiceTranscription: true } },
+    { voiceConversationListen: "push-to-talk" },
+  );
+  const talk = page.getByRole("button", { name: "Voice conversation" });
+  const chooseCloud = () =>
+    chooseAudioDestination({ kind: "cloud", environmentId: ENVIRONMENT_ID, provider: "openai" });
+  chooseCloud();
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  await talk.click();
+  await expect
+    .element(page.getByText("Each utterance you hold to talk is sent to OpenAI, which bills it."))
+    .toBeVisible();
+  expect(app.devices.microphone).not.toHaveBeenCalled();
+  await page.getByRole("button", { name: "Start" }).click();
+  await vi.waitFor(() => expect(app.devices.listening).toBe(true));
+  await page.getByRole("button", { name: "End voice conversation" }).click();
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+
+  // Shown once for this choice: the next start opens the microphone at once.
+  await talk.click();
+  await vi.waitFor(() => expect(app.devices.microphone).toHaveBeenCalledTimes(2));
+  await page.getByRole("button", { name: "End voice conversation" }).click();
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+
+  // A new choice of vendor is told again, hands-free included.
+  __setClientSettingsForTests({ ...getClientSettings(), voiceConversationListen: "hands-free" });
+  chooseCloud();
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  await talk.click();
+  await expect.element(page.getByText("nearby voices included", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect
+    .element(page.getByText("nearby voices included", { exact: false }))
+    .not.toBeInTheDocument();
+  expect(app.devices.microphone).toHaveBeenCalledTimes(2);
+});
+
+it("the command palette starts, mutes and ends the open thread's conversation", async () => {
+  await using app = await openApp(THREADS.palette);
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  const choose = async (name: string) => {
+    openCommandPalette({ query: "voice" });
+    await page.getByRole("option", { name }).click();
+  };
+  await choose("Start voice conversation");
+  await vi.waitFor(() => expect(app.devices.listening).toBe(true));
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
+
+  openCommandPalette({ query: "voice" });
+  await expect
+    .element(page.getByRole("option", { name: "Start voice conversation" }))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByRole("option", { name: "Stop audio" })).toBeVisible();
+  await page.getByRole("option", { name: "Mute or unmute voice conversation" }).click();
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "muted" }));
+  await choose("End voice conversation");
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+  await vi.waitFor(() => expect(app.devices.stopTrack).toHaveBeenCalledOnce());
 });

@@ -37,6 +37,10 @@ function fakeVoice(patch: Partial<VoiceConversation> = {}) {
     sending: false,
     resumeBlocked: null,
     captionsNotice: null,
+    listen: "hands-free",
+    cloudNotice: null,
+    acceptCloudNotice: vi.fn(),
+    dismissCloudNotice: vi.fn(),
     start: vi.fn(),
     end: vi.fn(),
     resume: vi.fn(),
@@ -44,6 +48,7 @@ function fakeVoice(patch: Partial<VoiceConversation> = {}) {
     headphones: vi.fn(),
     mute: vi.fn(),
     audio: { stop: vi.fn(), repeat: vi.fn(), readMore: vi.fn(), voiceOff: vi.fn() },
+    hold: { start: vi.fn(() => true), release: vi.fn(), cancel: vi.fn() },
     subscribeLevel: (listener) => {
       levels.add(listener);
       return () => {
@@ -91,6 +96,7 @@ function strip(
         runs={options.runs ?? []}
         onMoveToComposer={options.onMove ?? (() => {})}
         moveBlocked={options.moveBlocked ?? null}
+        holdShortcut={null}
       />
     </>
   );
@@ -224,6 +230,51 @@ it("names each state, and each action reaches the conversation", async () => {
   await expect.element(page.getByText("endpoint (server)")).toBeVisible();
   await expect.element(page.getByText("+850 ms")).toBeVisible();
   await expect.element(page.getByText("2 onsets heard no speech")).toBeVisible();
+});
+
+it("push-to-talk holds from its button, and a cloud notice opens nothing until Start", async () => {
+  const { voice } = fakeVoice({ listen: "push-to-talk" });
+  await using screen = await render(strip(voice), { router: false });
+  await expect.element(screen.getByText("Hold to talk", { exact: true })).toBeVisible();
+  const talk = screen.getByRole("button", { name: "Hold to talk" });
+  const button = talk.element() as HTMLElement;
+  // Synthetic pointers have no active pointer id to capture.
+  button.setPointerCapture = () => undefined;
+  const pointer = (type: string) =>
+    button.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1 }));
+  pointer("pointerdown");
+  expect(voice.hold.start).toHaveBeenCalledOnce();
+  pointer("pointerup");
+  expect(voice.hold.release).toHaveBeenCalledOnce();
+  pointer("pointerdown");
+  pointer("pointercancel");
+  expect(voice.hold.cancel).toHaveBeenCalledOnce();
+  // A refused hold has nothing to send on release.
+  vi.mocked(voice.hold.start).mockReturnValueOnce(false);
+  pointer("pointerdown");
+  pointer("pointerup");
+  expect(voice.hold.release).toHaveBeenCalledOnce();
+  button.focus();
+  await userEvent.keyboard("{ >}");
+  expect(voice.hold.start).toHaveBeenCalledTimes(4);
+  await userEvent.keyboard("{/ }");
+  expect(voice.hold.release).toHaveBeenCalledTimes(2);
+
+  await screen.rerender(
+    strip({
+      ...voice,
+      state: null,
+      listen: null,
+      cloudNotice: { provider: "OpenAI", listen: "push-to-talk" },
+    }),
+  );
+  await expect
+    .element(screen.getByText("Each utterance you hold to talk is sent to OpenAI, which bills it."))
+    .toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(voice.dismissCloudNotice).toHaveBeenCalledOnce();
+  await userEvent.click(screen.getByRole("button", { name: "Start" }));
+  expect(voice.acceptCloudNotice).toHaveBeenCalledOnce();
 });
 
 it("shows each voice message's status, with a way out for one that was not sent", async () => {
