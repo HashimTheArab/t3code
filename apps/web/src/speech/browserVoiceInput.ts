@@ -275,10 +275,7 @@ export type ConversationTranscriber =
     }
   | { readonly kind: "device" };
 
-/**
- * Resolves one utterance's destination when it is admitted. Hands-free speech to the environment
- * model always streams, whatever the dictation streaming setting; a hold is always one batch call.
- */
+/** Hands-free speech to the environment model always streams; a hold is always one batch call. */
 export function createConversationDestination(input: {
   readonly transcriber: ConversationTranscriber;
   readonly getTranscriptionOptions: () => SpeechTranscriptionOptions;

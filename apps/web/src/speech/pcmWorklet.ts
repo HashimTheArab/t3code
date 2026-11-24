@@ -34,11 +34,8 @@ export type ListenMessage =
   // Everything below `through` was posted before this; -1 when `id` was not the utterance.
   | { readonly t: "ended"; readonly id: number; readonly through: number };
 
-/**
- * Conversation capture: ticks always, a pre-roll ring while armed, delivery to one utterance at a
- * time. After an utterance ends nothing is kept until a `cut`, whatever the gate does meanwhile.
- * Allocates nothing per quantum unless an utterance takes audio.
- */
+// Ticks always, keeps a pre-roll while armed, delivers to one utterance; after its end nothing is
+// kept until a `cut`. Allocates nothing per quantum unless an utterance takes audio.
 class ListenCapture extends AudioWorkletProcessor {
   private readonly resampler = new PcmResampler(sampleRate);
   private mono = new Float32Array(128);

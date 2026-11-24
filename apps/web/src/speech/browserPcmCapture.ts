@@ -268,10 +268,7 @@ const CLOCK_WINDOW_MS = 2_000;
 const UPLOAD_BUSY_RETRY_MS = 250;
 const UPLOAD_BUSY_RETRIES = 8;
 
-/**
- * Local energy endpoint over the same ticks, used where no server endpointer runs. It keeps running
- * after an end: `speech` after it withdraws that end, and a later end replaces it.
- */
+/** Energy endpoint where no server endpointer runs; later `speech` withdraws an end it reported. */
 export interface FallbackEndpoint {
   push(
     frame: EnergyFrame,
@@ -354,11 +351,7 @@ const cancelled = () =>
     message: m(msg("Voice transcription was cancelled.")),
   });
 
-/**
- * Conversation capture: listening runs the onset gate over worklet ticks and sends nothing; each
- * admitted utterance takes its audio from the pre-roll to its end, and only then reaches a
- * transcriber.
- */
+/** Listening runs the onset gate and sends nothing; only an admitted utterance's audio leaves. */
 export function createBrowserConversationCapture(input: {
   readonly getMicrophoneId: () => string | Promise<string>;
   readonly hasAudioConsent: () => boolean; // the grant bound when the conversation started

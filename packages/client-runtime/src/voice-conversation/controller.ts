@@ -177,10 +177,7 @@ export interface ConversationController {
   /** Leaves standby or a pause; settles once capture reopened or could not. */
   resume(): Promise<void>;
   readonly hold: {
-    /**
-     * False while an utterance is open, capture is gated, closed or has not delivered its first
-     * frame, or the user muted it.
-     */
+    /** False while an utterance is open, capture is gated, closed or has no frame yet, or muted. */
     start(): boolean;
     release(): void;
     cancel(): void;
