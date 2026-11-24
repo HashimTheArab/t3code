@@ -3086,6 +3086,8 @@
   "4094c385ce0a6493": "Kunde inte starta röstinmatning",
   "47e93194d837912b": "Apple Speech stöder inte det här språket.",
   "f9bebb0ec6c93680": "Apple Speech är inte tillgängligt på den här Macen.",
+  "4abe84fc6a824422": "Ingen röst är installerad på enheten, så svaren visas som textning. Installera speech-dispatcher och espeak-ng och starta om för att höra dem.",
+  "9b3e93113e7a1fec": "Ingen röst är installerad på enheten, så svaren visas som textning. Lägg till en röst i systemets talinställningar för att höra dem.",
   "14ff185a0153700e": "Ingen modell matchar ditt språk. Välj en modell eller ändra språket i röstinställningarna.",
   "ff4cf071e91f7617": "Kunde inte läsa in transkriberingsmodeller. Kontrollera anslutningen och försök igen.",
   "8fc9dbbfebef2a39": "Röstinmatning är inte tillgänglig",

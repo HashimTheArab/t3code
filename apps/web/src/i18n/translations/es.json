@@ -3086,6 +3086,8 @@
   "4094c385ce0a6493": "No se pudo iniciar la entrada de voz",
   "47e93194d837912b": "Apple Speech no admite este idioma.",
   "f9bebb0ec6c93680": "Apple Speech no está disponible en este Mac.",
+  "4abe84fc6a824422": "No hay ninguna voz instalada en el dispositivo, así que las respuestas se muestran como subtítulos. Instala speech-dispatcher y espeak-ng y reinicia para oírlas.",
+  "9b3e93113e7a1fec": "No hay ninguna voz instalada en el dispositivo, así que las respuestas se muestran como subtítulos. Añade una voz en los ajustes de voz del sistema para oírlas.",
   "14ff185a0153700e": "Ningún modelo coincide con tu idioma. Elige un modelo o cambia el idioma en los ajustes de Voz.",
   "ff4cf071e91f7617": "No se pudieron cargar los modelos de transcripción. Comprueba la conexión y vuelve a intentarlo.",
   "8fc9dbbfebef2a39": "La entrada de voz no está disponible",

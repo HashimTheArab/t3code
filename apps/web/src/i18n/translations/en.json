@@ -3086,6 +3086,8 @@
   "4094c385ce0a6493": "Could not start voice input",
   "47e93194d837912b": "Apple Speech does not support this language.",
   "f9bebb0ec6c93680": "Apple Speech is not available on this Mac.",
+  "4abe84fc6a824422": "No on-device voice is installed, so replies show as captions. Install speech-dispatcher and espeak-ng, then restart to hear them.",
+  "9b3e93113e7a1fec": "No on-device voice is installed, so replies show as captions. Add a voice in your system's speech settings to hear them.",
   "14ff185a0153700e": "No model matches your language. Choose a model or change the language in Voice settings.",
   "ff4cf071e91f7617": "Could not load transcription models. Check the connection and try again.",
   "8fc9dbbfebef2a39": "Voice input is not available",
