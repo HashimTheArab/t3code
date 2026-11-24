@@ -537,14 +537,15 @@ function ActiveStrip(props: {
 /** Press opens an utterance and stops our audio; release sends it; a cancelled pointer drops it. */
 function HoldToTalkButton(props: { readonly hold: VoiceConversation["hold"] }) {
   const gt = useGT();
-  const holding = useRef(false);
+  const holder = useRef<number | "key" | null>(null); // the pointer id or key that opened the hold
   const { hold } = props;
-  const press = () => {
-    if (!holding.current) holding.current = hold.start();
+  const press = (by: number | "key") => {
+    if (holder.current === null && hold.start()) holder.current = by;
   };
-  const finish = (send: boolean) => {
-    if (!holding.current) return;
-    holding.current = false;
+  // `by` null ends any hold; otherwise only the pointer or key that opened it.
+  const finish = (by: number | "key" | null, send: boolean) => {
+    if (holder.current === null || (by !== null && by !== holder.current)) return;
+    holder.current = null;
     if (send) hold.release();
     else hold.cancel();
   };
@@ -558,21 +559,23 @@ function HoldToTalkButton(props: { readonly hold: VoiceConversation["hold"] }) {
           variant="ghost"
           aria-label={gt("Hold to talk")}
           onPointerDown={(event) => {
+            if (!event.isPrimary || event.button !== 0 || holder.current !== null) return;
             event.preventDefault();
             event.currentTarget.setPointerCapture(event.pointerId);
-            press();
+            press(event.pointerId);
           }}
-          onPointerUp={() => finish(true)}
-          onPointerCancel={() => finish(false)}
+          onPointerUp={(event) => finish(event.pointerId, true)}
+          onPointerCancel={(event) => finish(event.pointerId, false)}
+          onLostPointerCapture={(event) => finish(event.pointerId, false)}
           onKeyDown={(event) => {
             if (!isTalkKey(event.key) || event.repeat) return;
             event.preventDefault();
-            press();
+            press("key");
           }}
           onKeyUp={(event) => {
-            if (isTalkKey(event.key)) finish(true);
+            if (isTalkKey(event.key)) finish("key", true);
           }}
-          onBlur={() => finish(false)}
+          onBlur={() => finish(null, false)}
         />
       }
     >

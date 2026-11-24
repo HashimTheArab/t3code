@@ -240,15 +240,27 @@ it("push-to-talk holds from its button, and a cloud notice opens nothing until S
   const button = talk.element() as HTMLElement;
   // Synthetic pointers have no active pointer id to capture.
   button.setPointerCapture = () => undefined;
-  const pointer = (type: string) =>
-    button.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1 }));
+  const pointer = (type: string, init: PointerEventInit = {}) =>
+    button.dispatchEvent(
+      new PointerEvent(type, { bubbles: true, pointerId: 1, isPrimary: true, ...init }),
+    );
+  pointer("pointerdown", { button: 2 });
+  expect(voice.hold.start).not.toHaveBeenCalled();
   pointer("pointerdown");
   expect(voice.hold.start).toHaveBeenCalledOnce();
+  // A second finger neither opens nor sends the first finger's hold.
+  pointer("pointerdown", { pointerId: 2, isPrimary: false });
+  pointer("pointerup", { pointerId: 2, isPrimary: false });
+  expect(voice.hold.start).toHaveBeenCalledOnce();
+  expect(voice.hold.release).not.toHaveBeenCalled();
   pointer("pointerup");
   expect(voice.hold.release).toHaveBeenCalledOnce();
   pointer("pointerdown");
   pointer("pointercancel");
   expect(voice.hold.cancel).toHaveBeenCalledOnce();
+  pointer("pointerdown");
+  pointer("lostpointercapture");
+  expect(voice.hold.cancel).toHaveBeenCalledTimes(2);
   // A refused hold has nothing to send on release.
   vi.mocked(voice.hold.start).mockReturnValueOnce(false);
   pointer("pointerdown");
@@ -256,7 +268,7 @@ it("push-to-talk holds from its button, and a cloud notice opens nothing until S
   expect(voice.hold.release).toHaveBeenCalledOnce();
   button.focus();
   await userEvent.keyboard("{ >}");
-  expect(voice.hold.start).toHaveBeenCalledTimes(4);
+  expect(voice.hold.start).toHaveBeenCalledTimes(5);
   await userEvent.keyboard("{/ }");
   expect(voice.hold.release).toHaveBeenCalledTimes(2);
 

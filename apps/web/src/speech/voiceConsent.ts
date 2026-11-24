@@ -1,4 +1,4 @@
-import { VoiceTranscriptionDestination } from "@t3tools/contracts";
+import { VoiceConversationListen, VoiceTranscriptionDestination } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { useSyncExternalStore } from "react";
 import { randomUUID } from "../lib/utils";
@@ -13,7 +13,7 @@ import {
 // Separate keys: a stale window saving ordinary preferences must not restore either grant.
 const AUDIO_KEY = "t3code:voice-audio-grant:v1";
 const CLEANUP_KEY = "t3code:voice-cleanup-grant:v1";
-// The audio grant whose cloud vendor a voice conversation already disclosed.
+// The audio grant and listening mode a voice conversation's cloud notice disclosed.
 const CLOUD_NOTICE_KEY = "t3code:voice-cloud-notice:v1";
 // "device" is Apple Speech in the macOS desktop app. Audio stays on this device, so it stays out of the shared contract.
 const AudioDestination = Schema.Union([
@@ -133,9 +133,19 @@ export function chooseTranscriptCleanup(enabled: boolean) {
   writeLocalStorageValue(CLEANUP_KEY, enabled ? randomUUID() : null, null, GrantId);
 }
 
-export function useCloudNoticeGrant() {
-  return useLocalStorage(CLOUD_NOTICE_KEY, null, GrantId)[0];
+const CloudNotice = Schema.NullOr(
+  Schema.Struct({ grantId: Schema.String, listen: VoiceConversationListen }),
+);
+
+/** Whether `grantId`'s cloud vendor was disclosed for `listen`; a hands-free notice covers both. */
+export function useCloudNoticeShown(grantId: string | null, listen: VoiceConversationListen) {
+  const shown = useLocalStorage(CLOUD_NOTICE_KEY, null, CloudNotice)[0];
+  return (
+    shown !== null &&
+    shown.grantId === grantId &&
+    (shown.listen === "hands-free" || shown.listen === listen)
+  );
 }
-export function markCloudNoticeShown(grantId: string) {
-  writeLocalStorageValue(CLOUD_NOTICE_KEY, grantId, null, GrantId);
+export function markCloudNoticeShown(grantId: string, listen: VoiceConversationListen) {
+  writeLocalStorageValue(CLOUD_NOTICE_KEY, { grantId, listen }, null, CloudNotice);
 }

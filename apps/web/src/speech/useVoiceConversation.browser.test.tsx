@@ -17,7 +17,7 @@ import { openCommandPalette } from "~/commandPaletteBus";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { environmentCatalog } from "~/connection/catalog";
-import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
+import { __setClientSettingsForTests, updateClientSettings } from "~/hooks/useSettings";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { getRouter } from "~/router";
 import {
@@ -100,6 +100,7 @@ const THREADS = {
   hold: threadWithHistory("hold", 1),
   cloud: threadWithHistory("cloud", 1),
   palette: threadWithHistory("palette", 1),
+  captions: threadWithHistory("captions", 1),
 } satisfies Record<string, FakeThread>;
 
 /** The app on `open`, with voice consent for its environment and faked devices. */
@@ -632,16 +633,21 @@ it("a cloud destination shows its notice once per choice, before any capture, in
   await page.getByRole("button", { name: "End voice conversation" }).click();
   await vi.waitFor(() => expect(voice()?.state).toBeNull());
 
-  // A new choice of vendor is told again, hands-free included.
-  __setClientSettingsForTests({ ...getClientSettings(), voiceConversationListen: "hands-free" });
-  chooseCloud();
-  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  // Hold-to-talk consent does not cover hands-free: the same choice is told again.
+  await updateClientSettings({ voiceConversationListen: "hands-free" });
   await talk.click();
   await expect.element(page.getByText("nearby voices included", { exact: false })).toBeVisible();
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect
     .element(page.getByText("nearby voices included", { exact: false }))
     .not.toBeInTheDocument();
+  expect(app.devices.microphone).toHaveBeenCalledTimes(2);
+
+  // A new choice of vendor is told again.
+  chooseCloud();
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  await talk.click();
+  await expect.element(page.getByText("nearby voices included", { exact: false })).toBeVisible();
   expect(app.devices.microphone).toHaveBeenCalledTimes(2);
 });
 
@@ -666,4 +672,17 @@ it("the command palette starts, mutes and ends the open thread's conversation", 
   await choose("End voice conversation");
   await vi.waitFor(() => expect(voice()?.state).toBeNull());
   await vi.waitFor(() => expect(app.devices.stopTrack).toHaveBeenCalledOnce());
+});
+
+it("choosing or leaving Captions only in Settings applies to the open conversation", async () => {
+  await using _app = await openApp(THREADS.captions);
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  await page.getByRole("button", { name: "Voice conversation" }).click();
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
+  expect(voice()?.state?.speech.voiceOff).toBe(false);
+
+  await updateClientSettings({ voiceConversationVoice: "none" });
+  await vi.waitFor(() => expect(voice()?.state?.speech.voiceOff).toBe(true));
+  await updateClientSettings({ voiceConversationVoice: "" });
+  await vi.waitFor(() => expect(voice()?.state?.speech.voiceOff).toBe(false));
 });

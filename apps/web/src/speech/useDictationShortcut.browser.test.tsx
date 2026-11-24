@@ -13,10 +13,12 @@ function Probe({
   speech,
   targetRef,
   subscribeKeys,
+  conversation,
 }: {
   speech: ShortcutInput["speech"];
   targetRef?: RefObject<HTMLElement | null>;
   subscribeKeys?: ShortcutInput["subscribeKeys"];
+  conversation?: ShortcutInput["conversation"];
 }) {
   useDictationShortcut({
     keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
@@ -26,6 +28,7 @@ function Probe({
     modelPickerOpen: false,
     ...(targetRef ? { targetRef } : {}),
     ...(subscribeKeys ? { subscribeKeys, ownsFocus: () => true } : {}),
+    ...(conversation ? { conversation } : {}),
   });
   return null;
 }
@@ -94,6 +97,19 @@ it("finishes a released hold after startup even if the chord was pressed again w
   await startup;
   expect(speech.start).toHaveBeenCalledOnce();
   expect(speech.stop).toHaveBeenCalledOnce();
+});
+
+it("cancels a conversation hold when the shortcut mode changes mid-hold, since its keyup is lost", async () => {
+  const speech = actions(true);
+  const hold = { start: vi.fn(() => true), release: vi.fn(), cancel: vi.fn() };
+  await using screen = await render(<Probe speech={speech} conversation={hold} />);
+  press();
+  expect(hold.start).toHaveBeenCalledOnce();
+  settings.mode = "toggle";
+  await screen.rerender(<Probe speech={speech} conversation={hold} />);
+  expect(hold.cancel).toHaveBeenCalledOnce();
+  window.dispatchEvent(new KeyboardEvent("keyup", { code: "KeyD" }));
+  expect(hold.release).not.toHaveBeenCalled();
 });
 
 it.each([

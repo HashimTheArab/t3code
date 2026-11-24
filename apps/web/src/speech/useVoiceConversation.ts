@@ -46,7 +46,11 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 
 import { toastManager } from "../components/ui/toast";
 import { connectionAtomRuntime } from "../connection/runtime";
-import { getClientSettings, useClientSettings } from "../hooks/useSettings";
+import {
+  getClientSettings,
+  subscribeClientSettings,
+  useClientSettings,
+} from "../hooks/useSettings";
 import { getActiveLocale, m } from "../i18n/messages";
 import { newMessageId, randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -72,7 +76,7 @@ import {
   bindAudioGrant,
   markCloudNoticeShown,
   subscribeAudioGrant,
-  useCloudNoticeGrant,
+  useCloudNoticeShown,
 } from "./voiceConsent";
 
 /** The monotonic clock capture stamps audio with; tests drive it with the audio they play. */
@@ -381,7 +385,16 @@ function openSession(input: SessionInput) {
     return submitOutcome(result, admitted, refusal);
   };
 
+  const captionsOnly = () =>
+    getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY;
+  let wasCaptionsOnly = captionsOnly();
   const unsubscribers = [
+    // Choosing or leaving Captions only in Settings applies to the open conversation.
+    subscribeClientSettings(() => {
+      if (captionsOnly() === wasCaptionsOnly) return;
+      wasCaptionsOnly = !wasCaptionsOnly;
+      controller?.speech.voiceOff(wasCaptionsOnly);
+    }),
     registry.subscribe(quiet, onThread),
     registry.subscribe(status, onThread),
     registry.subscribe(synced, onThread),
@@ -447,9 +460,7 @@ function openSession(input: SessionInput) {
     // End may have run while the previous conversation released the microphone.
     if (ended) return void started.end("left");
     controller = started;
-    if (getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY) {
-      started.speech.voiceOff(true);
-    }
+    if (wasCaptionsOnly) started.speech.voiceOff(true);
     for (const reason of suspended) started.suspend(reason, true);
     started.threadEvents(initial);
     initial = [];
@@ -607,7 +618,7 @@ export function useVoiceConversation(input: {
   const [listen, setListen] = useState<VoiceConversationListen | null>(null);
   const [cloudNoticeFor, setCloudNoticeFor] = useState<string | null>(null); // its audio grant
   const listenSetting = useClientSettings((settings) => settings.voiceConversationListen);
-  const noticedGrant = useCloudNoticeGrant();
+  const noticed = useCloudNoticeShown(destination.grantId, listenSetting);
   const sessionRef = useRef<VoiceSession | null>(null);
   const transcriber: ConversationTranscriber | null = destination.device
     ? destination.onDevice
@@ -659,11 +670,9 @@ export function useVoiceConversation(input: {
                   : resumeBlocked)));
   const active = state !== null && state.status.kind !== "ended";
   const cloudProvider = destination.cloudProvider;
-  // Disclosed once per audio grant, before its first capture.
+  // Disclosed once per audio grant and listening mode, before its first capture.
   const cloudNoticeProvider =
-    cloudProvider !== undefined && noticedGrant !== destination.grantId
-      ? CLOUD_SPEECH_LABELS[cloudProvider]
-      : null;
+    cloudProvider !== undefined && !noticed ? CLOUD_SPEECH_LABELS[cloudProvider] : null;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- confirms an unknown send from any live view, with or without a conversation
   useEffect(() => {
@@ -786,7 +795,7 @@ export function useVoiceConversation(input: {
       else open();
     },
     acceptCloudNotice() {
-      if (destination.grantId !== null) markCloudNoticeShown(destination.grantId);
+      if (destination.grantId !== null) markCloudNoticeShown(destination.grantId, listenSetting);
       setCloudNoticeFor(null);
       open();
     },

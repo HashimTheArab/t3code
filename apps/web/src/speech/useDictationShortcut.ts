@@ -213,6 +213,7 @@ export function useDictationShortcut(input: ShortcutInput) {
     window.addEventListener("blur", onBlur);
     return () => {
       disposed = true;
+      pressed.current?.hold?.cancel(); // its keyup reaches only the reinstalled listeners
       pressed.current = null;
       shortcutTargets.delete(id.current);
       unsubscribe?.();
