@@ -1,4 +1,5 @@
 import type {
+  OrchestrationV2ExecutionNode,
   OrchestrationV2Run,
   OrchestrationV2RunAttempt,
   OrchestrationV2TurnItem,
@@ -120,4 +121,65 @@ export function createOrchestrationV2TurnItemVisibility(input: {
       !interruptRuns.has(item.runId)
     );
   };
+}
+
+/**
+ * Top-level replies the timelines keep from superseded attempts: an attempt's last output when it
+ * is an untagged reply that finished before a steer restarted the attempt.
+ */
+export function orchestrationV2CutShortReplies<
+  Item extends Pick<
+    OrchestrationV2TurnItem,
+    "type" | "runId" | "nodeId" | "parentItemId" | "status" | "completedAt"
+  > & { readonly phase?: string | undefined },
+>(input: {
+  readonly items: ReadonlyArray<Item>;
+  readonly attempts: ReadonlyArray<
+    Pick<OrchestrationV2RunAttempt, "runId" | "rootNodeId" | "status" | "completedAt">
+  >;
+  readonly nodes: ReadonlyArray<
+    Pick<OrchestrationV2ExecutionNode, "id" | "parentNodeId" | "rootNodeId">
+  >;
+}): ReadonlySet<Item> {
+  const byRoot = new Map<string, (typeof input.attempts)[number]>();
+  for (const attempt of input.attempts) {
+    if (attempt.status === "superseded") byRoot.set(attempt.rootNodeId, attempt);
+  }
+  const replies = new Set<Item>();
+  if (byRoot.size === 0) return replies;
+  const nodes = new Map(input.nodes.map((node) => [node.id as string, node]));
+  const outputs = new Map<(typeof input.attempts)[number], Item>();
+  for (const item of input.items) {
+    if (
+      item.parentItemId !== null ||
+      item.type === "user_message" ||
+      item.type === "notification" ||
+      item.type === "system_notice"
+    )
+      continue;
+    const visited = new Set<string>();
+    // An item belongs to the attempt whose root its execution node chain reaches.
+    for (let nodeId: string | null = item.nodeId; nodeId !== null && !visited.has(nodeId);) {
+      visited.add(nodeId);
+      const node = nodes.get(nodeId);
+      const attempt = byRoot.get(nodeId) ?? (node && byRoot.get(node.rootNodeId));
+      if (attempt !== undefined) {
+        if (attempt.runId === item.runId) outputs.set(attempt, item);
+        break;
+      }
+      nodeId = node?.parentNodeId ?? null;
+    }
+  }
+  for (const [attempt, item] of outputs) {
+    if (
+      item.type === "assistant_message" &&
+      item.phase === undefined &&
+      item.status === "completed" &&
+      item.completedAt !== null &&
+      attempt.completedAt !== null &&
+      item.completedAt.epochMilliseconds < attempt.completedAt.epochMilliseconds
+    )
+      replies.add(item);
+  }
+  return replies;
 }

@@ -207,6 +207,10 @@
       "types": "./src/voice-conversation/index.ts",
       "default": "./src/voice-conversation/index.ts"
     },
+    "./voice-conversation/test-fixtures": {
+      "types": "./src/voice-conversation/events.testFixtures.ts",
+      "default": "./src/voice-conversation/events.testFixtures.ts"
+    },
     "./t3ToolSummary": {
       "types": "./src/t3ToolSummary.ts",
       "default": "./src/t3ToolSummary.ts"

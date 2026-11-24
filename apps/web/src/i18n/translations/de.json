@@ -922,6 +922,8 @@
   "ade1c07a7b86bc75": "Versionskontrollaktion wird ausgeführt",
   "bd89398fa7d11169": "Die Versionskontrollaktion ist fehlgeschlagen.",
   "fac0a7eeb4021001": "{hook} wird ausgeführt...",
+  "4fc181a2cfbdb0f5": "Der Agent braucht dich am Bildschirm.",
+  "d594b5b27bdec61c": "Der Agent braucht dich am Bildschirm: {summary}",
   "8822e2c36699fc5d": "Für die Spracheingabe ist Mikrofonzugriff erforderlich. Erlaube den Zugriff in den Browser- oder Systemeinstellungen und versuche es erneut.",
   "124a9122bc3ecf5c": "Die Sprachtranskription wird noch abgeschlossen. Versuche es gleich noch einmal.",
   "a4727d05b33fe336": "Die Sprachtranskription ist für diese Sprache nicht verfügbar.",

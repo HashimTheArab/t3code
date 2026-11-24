@@ -62,11 +62,31 @@ import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
 import { makeThreadRequestsResolvedAnnouncer } from "./threadRequests.ts";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
+  type AppliedThreadEvent,
   type EnvironmentThreadState,
   type EnvironmentThreadStatus,
 } from "./threadState.ts";
 
 const THREAD_SUBSCRIPTION_RETRY_DELAY = "250 millis";
+
+const threadEventObservers = new Map<string, Set<(applied: AppliedThreadEvent) => void>>();
+
+/** Calls `observer` per applied event before its batch publishes; snapshots are not events. */
+export function observeThreadEvents(
+  ref: { readonly environmentId: EnvironmentIdType; readonly threadId: ThreadIdType },
+  observer: (applied: AppliedThreadEvent) => void,
+): () => void {
+  const key = threadKey(ref);
+  const observers = threadEventObservers.get(key) ?? new Set();
+  threadEventObservers.set(key, observers);
+  observers.add(observer);
+  return () => {
+    observers.delete(observer);
+    if (observers.size === 0 && threadEventObservers.get(key) === observers) {
+      threadEventObservers.delete(key);
+    }
+  };
+}
 
 function statusWithoutLiveData(
   data: Option.Option<OrchestrationV2ThreadProjection>,
@@ -646,21 +666,49 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       return [{ _tag: "applied", projection: next, history: updated.history }, updated];
     };
 
+    // Inside the update, so an observer sees an event before any reader sees its batch.
+    const observers =
+      resumeCache === undefined || resumeCache.owner === owner
+        ? threadEventObservers.get(threadKey({ environmentId, threadId }))
+        : undefined;
+    let observerFailure: unknown;
     const result = yield* SubscriptionRef.modify(
       state,
       (current): readonly [EventApplyResult, EnvironmentThreadState] => {
         let result: EventApplyResult = { _tag: "noop" };
         for (const item of fresh) {
+          const before = current.data;
           const [applied, next] = applyEvent(current, item);
           current = next;
           if (applied._tag !== "noop") result = applied;
           if (applied._tag === "delete") break;
+          if (applied._tag !== "applied" || observers === undefined || Option.isNone(before)) {
+            continue;
+          }
+          const event = {
+            previous: before.value,
+            projection: applied.projection,
+            sequence: item.sequence,
+            live,
+          };
+          for (const observer of observers) {
+            try {
+              observer(event);
+            } catch (error) {
+              observerFailure ??= error;
+            }
+          }
         }
         // A batch that changed nothing keeps its state object, so readers do not re-render.
         return [result, result._tag === "noop" ? current : { ...current, sequence }];
       },
     );
 
+    if (observerFailure !== undefined) {
+      yield* Effect.logWarning("A thread event observer failed.").pipe(
+        Effect.annotateLogs({ environmentId, threadId, error: String(observerFailure) }),
+      );
+    }
     if (result._tag === "delete") {
       yield* setDeleted();
       return;

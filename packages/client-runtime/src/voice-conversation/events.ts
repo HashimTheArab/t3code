@@ -1,0 +1,250 @@
+import type { RunId, TurnItemId } from "@t3tools/contracts";
+import { orchestrationV2CutShortReplies } from "@t3tools/shared/orchestrationV2Timeline";
+import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
+import { mFallback, msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
+
+import { threadKey } from "../state/entities.ts";
+import type { ThreadStructure, ThreadStructureTurnItem } from "../state/models.ts";
+import { getProjectionArrayReplacementIndex } from "../state/orchestrationV2Projection.ts";
+import { derivePendingThreadRequests, type ChildThreadApproval } from "../state/threadRequests.ts";
+import type { AppliedThreadEvent } from "../state/threadState.ts";
+
+export type VoiceThreadEvent =
+  | {
+      readonly kind: "answer";
+      readonly runId: RunId;
+      readonly itemId: TurnItemId;
+      readonly text: string;
+    }
+  | {
+      readonly kind: "run-ended";
+      readonly runId: RunId;
+      readonly status: "failed" | "interrupted" | "cancelled";
+    }
+  | { readonly kind: "screen"; readonly itemId: TurnItemId } // send_to_user: a cue only
+  | { readonly kind: "request"; readonly key: string }
+  | { readonly kind: "request-cleared"; readonly key: string };
+
+export interface ThreadEventReducer {
+  /** Each applied event, from `observeThreadEvents`: the only path that speaks or ends a run. */
+  event(applied: AppliedThreadEvent): ReadonlyArray<VoiceThreadEvent>;
+  /** A live view and its sequence (never a cached one): the first view or a snapshot. */
+  view(view: ThreadStructure, sequence: number): ReadonlyArray<VoiceThreadEvent>;
+  childApprovals(approvals: ReadonlyArray<ChildThreadApproval>): ReadonlyArray<VoiceThreadEvent>;
+  /** Read when the announcement plays: an approval's card can land after its request. */
+  requestSummary(key: string): string | null | undefined;
+}
+
+type Run = ThreadStructure["runs"][number];
+type AssistantItem<View extends ThreadStructure> = Extract<
+  View["visibleTurnItems"][number]["item"],
+  { readonly type: "assistant_message" }
+>;
+
+const ACTIVE: ReadonlySet<Run["status"]> = new Set(["preparing", "starting", "running", "waiting"]);
+const ENDED: ReadonlySet<Run["status"]> = new Set([
+  "completed",
+  "interrupted",
+  "failed",
+  "cancelled",
+  "rolled_back",
+]);
+const SUMMARY_MAX = 80;
+
+const isSteer = (item: ThreadStructureTurnItem) =>
+  item.type === "user_message" &&
+  (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer");
+
+/**
+ * Entries of `next` that `previous` did not hold at the same index, newest first. Scans from the
+ * tail and stops at the first kept entry, so a replace must carry the projection's hint.
+ */
+function changed<T>(previous: ReadonlyArray<T>, next: ReadonlyArray<T>): T[] {
+  if (previous === next) return [];
+  const replaced = getProjectionArrayReplacementIndex(previous, next);
+  if (replaced !== undefined) return [next[replaced]!];
+  const entries: T[] = [];
+  for (let index = next.length - 1; index >= 0 && previous[index] !== next[index]; index -= 1) {
+    entries.push(next[index]!);
+  }
+  return entries;
+}
+
+/** The run's answers as a folded timeline keeps them, oldest first. */
+export function runAnswerItems<View extends ThreadStructure>(
+  view: View,
+  runId: RunId,
+): Array<AssistantItem<View>> {
+  const items: ThreadStructureTurnItem[] = [];
+  for (let index = view.visibleTurnItems.length - 1; index >= 0; index -= 1) {
+    const row = view.visibleTurnItems[index]!;
+    if (row.item.runId !== runId || row.sourceThreadId !== view.thread.id) continue;
+    if (row.item.type === "user_message" && !isSteer(row.item)) break; // the run's prompt
+    if (row.item.parentItemId === null) items.push(row.item);
+  }
+  items.reverse();
+  const picked = new Set<ThreadStructureTurnItem>(
+    orchestrationV2CutShortReplies({ items, attempts: view.attempts, nodes: view.nodes }),
+  );
+  for (const item of items) {
+    if (item.type === "assistant_message" && item.phase === "final_answer") picked.add(item);
+  }
+  const terminal = items.findLast(
+    (item) =>
+      item.type === "assistant_message" && item.status === "completed" && item.delivery !== "async",
+  );
+  if (terminal !== undefined) picked.add(terminal);
+  return items.filter((item) => picked.has(item)) as Array<AssistantItem<View>>;
+}
+
+function summarize(text: string | undefined): string | null {
+  const flat = text?.replace(/\s+/gu, " ").trim();
+  if (!flat) return null;
+  const chars = Array.from(flat);
+  if (chars.length <= SUMMARY_MAX) return flat;
+  const cut = chars.slice(0, SUMMARY_MAX).join("");
+  const space = cut.lastIndexOf(" ");
+  return `${(space > SUMMARY_MAX / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+/** What voice says when a request needs the user; `summary` is the agent's own words. */
+export function requestAnnouncement(
+  summary: string | null,
+  resolve: MFunctionType = mFallback,
+): string {
+  return summary === null
+    ? resolve(msg("The agent needs you on screen."))
+    : resolve(msg("The agent needs you on screen: {summary}", { summary }));
+}
+
+const isRequestItem = (item: ThreadStructureTurnItem) =>
+  item.type === "approval_request" ||
+  item.type === "user_input_request" ||
+  item.type === "secret_request";
+
+/**
+ * Turns one thread's updates into what a voice conversation says. A run is spoken only when an
+ * applied event completes it after live data showed it active; requests are diffed by key.
+ */
+export function createThreadEventReducer(): ThreadEventReducer {
+  const active = new Set<RunId>(); // seen active in a live event or view
+  const screened = new Set<TurnItemId>();
+  let own = new Map<string, string | null>();
+  let children = new Map<string, string | null>();
+  let announced = new Map<string, string | null>();
+  let applied = -Infinity; // the last event's sequence
+  let covered = -Infinity; // the last sequence whose requests were reconciled
+
+  // Runs this event moved from active to ended; a replayed end counts only if live data saw it.
+  function endedRuns(previous: ThreadStructure, next: ThreadStructure, live: boolean): Run[] {
+    const finished: Run[] = [];
+    if (previous.runs === next.runs) return finished;
+    // Run updates replace in place without a hint, often ahead of queued runs.
+    for (const [index, run] of next.runs.entries()) {
+      if (previous.runs[index] === run) continue;
+      if (ACTIVE.has(run.status)) {
+        if (live) active.add(run.id);
+      } else if (ENDED.has(run.status) && (active.delete(run.id) || live)) {
+        const old = previous.runs.find((entry) => entry.id === run.id);
+        if (old !== undefined && ACTIVE.has(old.status)) finished.push(run);
+      }
+    }
+    return finished;
+  }
+
+  function setOwnRequests(view: ThreadStructure) {
+    const pending = derivePendingThreadRequests(view);
+    own = new Map<string, string | null>([
+      ...pending.approvals.map(
+        (approval) =>
+          [`request:${approval.requestId}`, summarize(approval.reason ?? approval.detail)] as const,
+      ),
+      ...pending.userInputs.map(
+        (input) => [`request:${input.requestId}`, summarize(input.questions[0]?.question)] as const,
+      ),
+      ...view.turnItems.flatMap((item) =>
+        item.type === "secret_request" && item.secretStatus === "pending"
+          ? [[`secret:${item.id}`, summarize(item.label)] as const]
+          : [],
+      ),
+    ]);
+  }
+
+  function diffRequests(): VoiceThreadEvent[] {
+    const next = new Map([...own, ...children]);
+    const events: VoiceThreadEvent[] = [];
+    for (const key of announced.keys()) {
+      if (!next.has(key)) events.push({ kind: "request-cleared", key });
+    }
+    for (const key of next.keys()) {
+      if (!announced.has(key)) events.push({ kind: "request", key });
+    }
+    announced = next;
+    return events;
+  }
+
+  function answers(view: AppliedThreadEvent["projection"], runId: RunId): VoiceThreadEvent[] {
+    return runAnswerItems(view, runId).flatMap((item) => {
+      // The projection restored deduped bodies; one still marked has no text to read.
+      if (item.textOmitted === true || item.text.trim() === "") return [];
+      return [{ kind: "answer" as const, runId, itemId: item.id, text: item.text }];
+    });
+  }
+
+  return {
+    event({ previous, projection, sequence, live }) {
+      applied = Math.max(applied, sequence);
+      const events: VoiceThreadEvent[] = [];
+      const items = changed(previous.turnItems, projection.turnItems).reverse();
+      for (const item of items) {
+        if (
+          item.type === "dynamic_tool" &&
+          item.status === "completed" &&
+          !screened.has(item.id) &&
+          (live || (item.runId !== null && active.has(item.runId))) &&
+          sentMessageFromToolItem(item) !== undefined
+        ) {
+          screened.add(item.id);
+          events.push({ kind: "screen", itemId: item.id });
+        }
+      }
+      if (previous.runtimeRequests !== projection.runtimeRequests || items.some(isRequestItem)) {
+        covered = Math.max(covered, sequence);
+        setOwnRequests(projection);
+        events.push(...diffRequests());
+      }
+      for (const run of endedRuns(previous, projection, live)) {
+        const { status } = run;
+        if (status === "completed") events.push(...answers(projection, run.id));
+        else if (status === "failed" || status === "interrupted" || status === "cancelled") {
+          events.push({ kind: "run-ended", runId: run.id, status });
+        }
+      }
+      return events;
+    },
+    view(view, sequence) {
+      // A view older than an applied event would revive runs that event ended.
+      if (sequence >= applied) {
+        for (const run of view.runs) {
+          if (ACTIVE.has(run.status)) active.add(run.id);
+          else active.delete(run.id);
+        }
+      }
+      if (sequence <= covered) return [];
+      covered = sequence;
+      setOwnRequests(view);
+      return diffRequests();
+    },
+    childApprovals(approvals) {
+      children = new Map(
+        approvals.map(
+          ({ thread, title, approval }) =>
+            [`child:${threadKey(thread)}:${approval.requestId}`, summarize(title)] as const,
+        ),
+      );
+      return diffRequests();
+    },
+    requestSummary: (key) => announced.get(key),
+  };
+}

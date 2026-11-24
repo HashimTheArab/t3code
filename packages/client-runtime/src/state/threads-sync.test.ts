@@ -51,14 +51,17 @@ import {
 import * as RpcSession from "../rpc/session.ts";
 import { v2Now, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
 import { onThreadRequestsResolved, type ThreadRequestsResolved } from "./threadRequests.ts";
+import type { AppliedThreadEvent } from "./threadState.ts";
 import { EMPTY_THREAD_HISTORY_META } from "./threadHistoryMerge.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   makeEnvironmentThreadState,
+  observeThreadEvents,
   type EnvironmentThreadState,
   type ThreadSnapshotLoadResult,
 } from "./threads.ts";
+import { applyFixtureEvents, fixtureThread } from "../voice-conversation/events.testFixtures.ts";
 import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
 
 const TARGET = new PrimaryConnectionTarget({
@@ -423,6 +426,58 @@ const deleted = (sequence = 3): OrchestrationV2ThreadStreamItem => {
 };
 
 describe("EnvironmentThreads", () => {
+  it.effect("reports each applied event to observers before its batch publishes once", () =>
+    Effect.gen(function* () {
+      const t = fixtureThread();
+      const [created, prompt, completed] = [
+        ...t.run("run-1", "running"),
+        ...t.run("run-1", "completed"),
+      ];
+      const started = applyFixtureEvents([created!, prompt!], BASE_PROJECTION).projection;
+      const seen: AppliedThreadEvent[] = [];
+      const stop = observeThreadEvents(
+        { environmentId: TARGET.environmentId, threadId: THREAD_ID },
+        (applied) => seen.push(applied),
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(stop));
+      const event = (sequence: number, value: typeof created) =>
+        ({ kind: "event", sequence, event: value! }) as const;
+      const harness = yield* makeHarness({
+        cached: BASE_PROJECTION,
+        streamFor: (subscription) =>
+          subscription === 1
+            ? Stream.make(
+                event(CACHED_SNAPSHOT_SEQUENCE + 1, created),
+                synchronized(),
+                event(CACHED_SNAPSHOT_SEQUENCE + 2, prompt),
+                event(CACHED_SNAPSHOT_SEQUENCE + 3, completed),
+              )
+            : Stream.make(synchronized(), snapshot(started, 20)),
+      });
+      const published: EnvironmentThreadState[] = [];
+      const done = yield* awaitThreadState(harness.observed, (value) => {
+        published.push(value);
+        return value.sequence === CACHED_SNAPSHOT_SEQUENCE + 3;
+      });
+      expect(published.map((value) => value.sequence)).not.toContain(CACHED_SNAPSHOT_SEQUENCE + 2);
+
+      expect(
+        seen.map(({ projection, sequence, live }) => [projection.runs[0]?.status, sequence, live]),
+      ).toEqual([
+        ["running", CACHED_SNAPSHOT_SEQUENCE + 1, false],
+        ["running", CACHED_SNAPSHOT_SEQUENCE + 2, true],
+        ["completed", CACHED_SNAPSHOT_SEQUENCE + 3, true],
+      ]);
+      expect(seen[0]!.previous).toBe(BASE_PROJECTION);
+      expect(seen[2]!.projection).toBe(Option.getOrNull(done.data));
+
+      // A snapshot replaces the data without being an event.
+      yield* harness.replaceSession;
+      yield* awaitThreadState(harness.observed, (value) => value.sequence === 20);
+      expect(seen).toHaveLength(3);
+    }),
+  );
+
   it.effect.each([
     ["disk", false],
     ["retained", false],
