@@ -1,0 +1,62 @@
+import { expect, it } from "vite-plus/test";
+import { createEndpointer } from "./endpointer.ts";
+
+const frames = (count: number, probability: number) => Array<number>(count).fill(probability);
+const run = (probabilities: readonly number[]) => createEndpointer().push(probabilities);
+
+it("starts at the first speech frame and ends inside the hangover with voiced time from positive frames only", () => {
+  const sequence = [
+    ...frames(5, 0),
+    ...frames(10, 0.9),
+    ...frames(4, 0.4), // held speech, not voiced
+    ...frames(6, 0.6),
+    ...frames(22, 0.1),
+    ...frames(10, 0.9), // the next utterance is never scored
+  ];
+  expect(run(sequence)).toEqual([
+    { type: "speech-start", startSample: 5 * 512 },
+    { type: "endpoint", endSample: 25 * 512 + 3200, voicedMs: 16 * 32 },
+  ]);
+});
+
+it("keeps one utterance across a 400 ms pause", () => {
+  expect(run([...frames(10, 0.9), ...frames(12, 0), ...frames(10, 0.9), ...frames(21, 0)])).toEqual(
+    [{ type: "speech-start", startSample: 0 }],
+  );
+});
+
+it("reports no speech after 1.5 s of low probabilities, and never confirms a weak run", () => {
+  expect(run(frames(46, 0.1))).toEqual([]);
+  expect(run(frames(47, 0.1))).toEqual([{ type: "no-speech" }]);
+  expect(run([0.6, ...frames(7, 0.4), ...frames(60, 0.1)])).toEqual([{ type: "no-speech" }]);
+});
+
+it("resolves a candidate that opened before the no-speech deadline within its window", () => {
+  expect(run([...frames(46, 0), ...frames(8, 0.9)])).toEqual([
+    { type: "speech-start", startSample: 46 * 512 },
+  ]);
+  expect(run([...frames(46, 0), ...frames(3, 0.9), 0.1])).toEqual([{ type: "no-speech" }]);
+  expect(run([...frames(46, 0), ...frames(3, 0.9)])).toEqual([]);
+});
+
+it("gives every confirmed utterance at least 256 ms of voiced time", () => {
+  const sparse = Array.from({ length: 16 }, (_, index) => (index % 2 ? 0.4 : 0.9));
+  expect(run([...sparse, ...frames(22, 0)])).toEqual([
+    { type: "speech-start", startSample: 0 },
+    { type: "endpoint", endSample: 16 * 512 + 3200, voicedMs: 256 },
+  ]);
+});
+
+it("emits the same events for every split of the same frames", () => {
+  const sequence = [...frames(3, 0), ...frames(12, 0.8), ...frames(5, 0.2), ...frames(30, 0)];
+  const whole = run(sequence);
+  expect(whole.map((event) => event.type)).toEqual(["speech-start", "endpoint"]);
+  for (const size of [1, 2, 5, 7, 13]) {
+    const endpointer = createEndpointer();
+    const events = [];
+    for (let offset = 0; offset < sequence.length; offset += size)
+      events.push(...endpointer.push(sequence.slice(offset, offset + size)));
+    expect(events).toEqual(whole);
+    expect(endpointer.done).toBe(true);
+  }
+});

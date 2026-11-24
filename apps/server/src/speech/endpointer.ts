@@ -1,0 +1,78 @@
+import type { SpeechStreamEvent } from "@t3tools/contracts";
+
+export type EndpointerEvent = Extract<
+  SpeechStreamEvent,
+  { readonly type: "speech-start" | "endpoint" | "no-speech" }
+>;
+
+const VAD_FRAME_SAMPLES = 512;
+const FRAME_MS = 32;
+const POSITIVE = 0.5;
+const NEGATIVE = 0.35;
+// 8 positive frames (256 ms) keep every confirmed utterance above the client's minimum voiced time.
+const CONFIRM_POSITIVE_FRAMES = 8;
+const CONFIRM_WINDOW_FRAMES = 16;
+const HANGOVER_FRAMES = 22;
+const END_PAD_SAMPLES = 3200;
+const NO_SPEECH_FRAMES = 47;
+
+/** Turns in-order Silero frame probabilities into utterance events; emits nothing after endpoint or no-speech. */
+export function createEndpointer() {
+  let frame = 0;
+  let done = false;
+  let candidate: { start: number; positives: number } | undefined;
+  let speech: { positives: number; silentFrom: number | undefined } | undefined;
+
+  const score = (probability: number): EndpointerEvent | undefined => {
+    const index = frame++;
+    if (speech) {
+      if (probability >= NEGATIVE) {
+        speech.silentFrom = undefined;
+        if (probability >= POSITIVE) speech.positives += 1;
+        return;
+      }
+      speech.silentFrom ??= index;
+      if (index - speech.silentFrom + 1 < HANGOVER_FRAMES) return;
+      done = true;
+      return {
+        type: "endpoint",
+        endSample: speech.silentFrom * VAD_FRAME_SAMPLES + END_PAD_SAMPLES,
+        voicedMs: speech.positives * FRAME_MS,
+      };
+    }
+    if (candidate) {
+      if (probability < NEGATIVE) candidate = undefined;
+      else {
+        if (probability >= POSITIVE) candidate.positives += 1;
+        if (candidate.positives >= CONFIRM_POSITIVE_FRAMES) {
+          speech = { positives: candidate.positives, silentFrom: undefined };
+          const startSample = candidate.start * VAD_FRAME_SAMPLES;
+          candidate = undefined;
+          return { type: "speech-start", startSample };
+        }
+        if (index - candidate.start + 1 >= CONFIRM_WINDOW_FRAMES) candidate = undefined;
+      }
+    } else if (probability >= POSITIVE && index < NO_SPEECH_FRAMES) {
+      candidate = { start: index, positives: 1 };
+    }
+    if (!candidate && index + 1 >= NO_SPEECH_FRAMES) {
+      done = true;
+      return { type: "no-speech" };
+    }
+  };
+
+  return {
+    get done() {
+      return done;
+    },
+    push(probabilities: readonly number[]): EndpointerEvent[] {
+      const events: EndpointerEvent[] = [];
+      for (const probability of probabilities) {
+        if (done) break;
+        const event = score(probability);
+        if (event) events.push(event);
+      }
+      return events;
+    },
+  };
+}
