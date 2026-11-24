@@ -66,6 +66,22 @@ function environmentLanguages(
   return { language, batchLocale };
 }
 
+// An OpenRouter destination names its model, and the environment holds the provider's key.
+async function requireCloudSpeech(
+  prepared: PreparedConnection,
+  provider: CloudSpeechProvider,
+  model: CloudSpeechModelId | undefined,
+  signal: AbortSignal,
+) {
+  if (provider === "openrouter" && !model)
+    throw new VoiceTranscriptionError({
+      code: "unavailable",
+      message: m(msg("Choose an OpenRouter model in Settings → Voice.")),
+    });
+  await runEnvironmentSpeech(requireCloudSpeechKey(prepared, provider), { signal });
+  throwIfVoiceTranscriptionAborted(signal);
+}
+
 export function createBrowserVoiceInputPlatform(input: {
   readonly prepared: PreparedConnection;
   readonly cloudProvider?: CloudSpeechProvider | undefined;
@@ -123,16 +139,12 @@ export function createBrowserVoiceInputPlatform(input: {
       }
     };
     if (input.cloudProvider) {
-      if (input.cloudProvider === "openrouter" && !input.cloudModel)
-        throw new VoiceTranscriptionError({
-          code: "unavailable",
-          message: m(msg("Choose an OpenRouter model in Settings → Voice.")),
-        });
-      await runEnvironmentSpeech(
-        requireCloudSpeechKey(input.prepared, input.cloudProvider),
-        options,
+      await requireCloudSpeech(
+        input.prepared,
+        input.cloudProvider,
+        input.cloudModel,
+        options.signal,
       );
-      throwIfVoiceTranscriptionAborted(options.signal);
       return {
         locale: effectiveSpeechLanguage(cloudSpeechLanguages, recordingOptions.speechLanguage),
         transcribe: transcribeRecording,
@@ -181,7 +193,7 @@ async function waitForAppleSpeech<T>(request: Promise<T>, signal: AbortSignal): 
   }
 }
 
-// Resolves the locale and readies its on-device assets.
+// Resolves the locale and readies its on-device assets; `transcribe` takes 16 kHz PCM bytes.
 async function prepareAppleSpeech(speechLanguage: string, signal: AbortSignal) {
   const appleSpeech = window.desktopBridge?.appleSpeech;
   // The packaged app pins `navigator.language` to en-US, so "auto" asks the OS.
@@ -206,7 +218,19 @@ async function prepareAppleSpeech(speechLanguage: string, signal: AbortSignal) {
           : m(msg("Apple Speech is not available on this Mac.")),
     });
   }
-  return { appleSpeech, locale: prepared.value };
+  const locale = prepared.value;
+  return {
+    locale,
+    async transcribe(pcm: Uint8Array, transcriptionSignal: AbortSignal) {
+      const result = await waitForAppleSpeech(
+        appleSpeech.transcribe({ locale, pcm }),
+        transcriptionSignal,
+      );
+      throwIfVoiceTranscriptionAborted(transcriptionSignal);
+      if (!result.ok) throw new Error("Apple Speech could not transcribe.");
+      return result.value;
+    },
+  };
 }
 
 /** Records like the environment path, then transcribes in the desktop main process; audio stays on this Mac. */
@@ -219,12 +243,12 @@ export function createAppleSpeechVoiceInputPlatform(input: {
   readonly onError: (message: string, code?: VoiceInputErrorCode) => void;
 }) {
   return createBrowserPcmCapture(input, async ({ signal }) => {
-    const { appleSpeech, locale } = await prepareAppleSpeech(
+    const appleSpeech = await prepareAppleSpeech(
       input.getTranscriptionOptions().speechLanguage,
       signal,
     );
     return {
-      locale,
+      locale: appleSpeech.locale,
       transcribe: async (uri, { signal: transcriptionSignal }) => {
         const response = await fetch(uri, { signal: transcriptionSignal });
         const pcm = new Uint8Array(await response.arrayBuffer());
@@ -234,13 +258,7 @@ export function createAppleSpeechVoiceInputPlatform(input: {
             code: "cancelled",
             message: m(msg("Voice transcription was cancelled.")),
           });
-        const result = await waitForAppleSpeech(
-          appleSpeech.transcribe({ locale, pcm }),
-          transcriptionSignal,
-        );
-        throwIfVoiceTranscriptionAborted(transcriptionSignal);
-        if (!result.ok) throw new Error("Apple Speech could not transcribe.");
-        return result.value;
+        return appleSpeech.transcribe(pcm, transcriptionSignal);
       },
     };
   });
@@ -257,13 +275,7 @@ export type ConversationTranscriber =
     }
   | { readonly kind: "device" };
 
-const pcmBytes = (pcm: Float32Array<ArrayBuffer>) =>
-  new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-
-/**
- * Resolves one utterance's destination when it is admitted. Hands-free speech to the environment
- * model always streams, whatever the dictation streaming setting; a hold is always one batch call.
- */
+/** Hands-free speech to the environment model always streams; a hold is always one batch call. */
 export function createConversationDestination(input: {
   readonly transcriber: ConversationTranscriber;
   readonly getTranscriptionOptions: () => SpeechTranscriptionOptions;
@@ -276,62 +288,41 @@ export function createConversationDestination(input: {
     const { speechCorrectionWord: _cue, ...preferences } = input.getTranscriptionOptions();
     const options: SpeechTranscriptionOptions = { ...preferences, speechSilenceFiltering: true };
     const { transcriber } = input;
-    if (transcriber.kind === "device") {
-      const { appleSpeech, locale } = await prepareAppleSpeech(options.speechLanguage, signal);
-      return {
-        locale,
-        async transcribe(pcm, transcriptionSignal) {
-          const result = await waitForAppleSpeech(
-            appleSpeech.transcribe({ locale, pcm: pcmBytes(pcm) }),
-            transcriptionSignal,
-          );
-          throwIfVoiceTranscriptionAborted(transcriptionSignal);
-          if (!result.ok) throw new Error("Apple Speech could not transcribe.");
-          return result.value;
-        },
-      };
-    }
+    if (transcriber.kind === "device") return prepareAppleSpeech(options.speechLanguage, signal);
     const { prepared } = transcriber;
     const stream =
       (
         cloud?: SpeechStreamEndpointing["cloud"],
       ): NonNullable<ConversationDestination["openStream"]> =>
-      async ({ signal: streamSignal, canSend, onError, endpointing }) =>
+      async ({ endpointing, ...rest }) =>
         openSpeechStream({
           url: await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(prepared), {
-            signal: streamSignal,
+            signal: rest.signal,
           }),
           options,
-          signal: streamSignal,
-          canSend,
           onText: () => {},
-          onError,
+          ...rest,
           endpointing: cloud ? { ...endpointing, cloud } : endpointing,
         });
     if (transcriber.kind === "cloud") {
       const { provider, model } = transcriber;
-      if (provider === "openrouter" && !model)
-        throw new VoiceTranscriptionError({
-          code: "unavailable",
-          message: m(msg("Choose an OpenRouter model in Settings → Voice.")),
-        });
-      await runEnvironmentSpeech(requireCloudSpeechKey(prepared, provider), { signal });
+      await requireCloudSpeech(prepared, provider, model, signal);
       // Only an environment that says it streams cloud audio is sent `start.cloud`.
       const status =
-        mode === "hands-free"
-          ? await runEnvironmentSpeech(getEnvironmentSpeechStatus(prepared), { signal })
-          : null;
-      const streams = status?.supported === true && status.supportsCloudStreaming === true;
+        mode === "hands-free" &&
+        (await runEnvironmentSpeech(getEnvironmentSpeechStatus(prepared), { signal }));
       return {
         locale: effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage),
         transcribe: async (pcm, transcriptionSignal, canSend) =>
           (
             await runEnvironmentSpeech(
-              transcribeCloudPcm(prepared, provider, pcmBytes(pcm), options, canSend, model),
+              transcribeCloudPcm(prepared, provider, pcm, options, canSend, model),
               { signal: transcriptionSignal },
             )
           ).text,
-        ...(streams ? { openStream: stream(model ? { provider, model } : { provider }) } : {}),
+        ...(status && status.supported && status.supportsCloudStreaming
+          ? { openStream: stream(model ? { provider, model } : { provider }) }
+          : {}),
       };
     }
     const status = await runEnvironmentSpeech(getEnvironmentSpeechStatus(prepared), { signal });
@@ -341,10 +332,9 @@ export function createConversationDestination(input: {
       async transcribe(pcm, transcriptionSignal, canSend) {
         try {
           return (
-            await runEnvironmentSpeech(
-              transcribeEnvironmentPcm(prepared, pcmBytes(pcm), options, canSend),
-              { signal: transcriptionSignal },
-            )
+            await runEnvironmentSpeech(transcribeEnvironmentPcm(prepared, pcm, options, canSend), {
+              signal: transcriptionSignal,
+            })
           ).text;
         } catch (cause) {
           if (!isEnvironmentRequestInvalidError(cause) || cause.reason !== "speech_busy")

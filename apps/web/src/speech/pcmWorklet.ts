@@ -34,11 +34,8 @@ export type ListenMessage =
   // Everything below `through` was posted before this; -1 when `id` was not the utterance.
   | { readonly t: "ended"; readonly id: number; readonly through: number };
 
-/**
- * Conversation capture: ticks always, a pre-roll ring while armed, delivery to one utterance at a
- * time. After an utterance ends nothing is kept until a `cut`, whatever the gate does meanwhile.
- * Allocates nothing per quantum unless an utterance takes audio.
- */
+// Ticks always, keeps a pre-roll while armed, delivers to one utterance; after its end nothing is
+// kept until a `cut`. Allocates nothing per quantum unless an utterance takes audio.
 class ListenCapture extends AudioWorkletProcessor {
   private readonly resampler = new PcmResampler(sampleRate);
   private mono = new Float32Array(128);
@@ -56,7 +53,6 @@ class ListenCapture extends AudioWorkletProcessor {
   private deliverFrom = 0;
   private endAt: number | null = null; // a pending `end` waits for this sample
   private deliveredEnd = 0;
-  private frameStart = 0;
   private frameLength = 0;
   private frameEnergy = 0;
   private originSent = false;
@@ -71,19 +67,20 @@ class ListenCapture extends AudioWorkletProcessor {
   }
 
   private command(command: ListenCommand) {
+    if ("gen" in command) {
+      this.tick();
+      this.gen = command.gen;
+    }
     switch (command.t) {
       case "gate":
-        this.tick();
-        this.gen = command.gen;
         if (!command.open) {
           this.ringLength = 0;
-          if (this.mode === "delivering") this.stopDelivery();
+          // What was staged goes, and so does a pending end's acknowledgement.
+          if (this.mode === "delivering") this.seal(this.count, this.endAt !== null);
         } else if (!this.gateOpen) this.resampler.clearHistory();
         this.gateOpen = command.open;
         break;
       case "cut":
-        this.tick();
-        this.gen = command.gen;
         this.ringLength = 0;
         this.staged = 0;
         this.endAt = null;
@@ -120,28 +117,18 @@ class ListenCapture extends AudioWorkletProcessor {
       case "cancel":
         if (command.id === this.id && this.mode === "delivering") {
           this.staged = 0;
-          this.endAt = null;
-          this.stopDelivery();
+          this.seal(this.count, false);
         }
     }
   }
 
-  // Posts the staged samples below `through`, then the acknowledgement.
-  private seal(through: number) {
+  // Posts the staged samples below `through`, then the acknowledgement when `ack`.
+  private seal(through: number, ack = true) {
     this.publish(Math.max(0, Math.min(this.staged, through - this.stagedFrom)));
     this.mode = "sealed";
     this.deliveredEnd = through;
     this.endAt = null;
-    this.post({ t: "ended", id: this.id, through });
-  }
-
-  // The gate closed under an utterance: what was staged goes, and so does a pending end's ack.
-  private stopDelivery() {
-    this.publish(this.staged);
-    this.mode = "sealed";
-    this.deliveredEnd = this.count;
-    if (this.endAt !== null) this.post({ t: "ended", id: this.id, through: this.count });
-    this.endAt = null;
+    if (ack) this.post({ t: "ended", id: this.id, through });
   }
 
   private publish(length: number) {
@@ -157,13 +144,12 @@ class ListenCapture extends AudioWorkletProcessor {
     if (this.frameLength === 0) return;
     this.post({
       t: "tick",
-      sample: this.frameStart,
+      sample: this.count - this.frameLength,
       samples: this.frameLength,
       rms: Math.sqrt(this.frameEnergy / this.frameLength),
       gen: this.gen,
       live: this.gateOpen && this.mode !== "sealed",
     });
-    this.frameStart = this.count;
     this.frameLength = 0;
     this.frameEnergy = 0;
   }

@@ -18,7 +18,7 @@ import {
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
 import * as Schema from "effect/Schema";
-import { type MicrophoneProcessing, requestMicrophone } from "./requestMicrophone";
+import { requestMicrophone } from "./requestMicrophone";
 import type { ListenCommand, ListenMessage } from "./pcmWorklet";
 import workletUrl from "./pcmWorklet.ts?worker&url";
 import { msg } from "gt-react";
@@ -30,7 +30,7 @@ const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
 function awaitMicrophone(
   microphoneId: string,
   signal: AbortSignal,
-  processing?: MicrophoneProcessing,
+  processing?: MediaTrackConstraints,
 ): Promise<MediaStream> {
   return new Promise<MediaStream>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
@@ -257,21 +257,19 @@ export function createBrowserPcmCapture(
 }
 
 const LISTEN_RATE = 16_000;
-const PROCESSING: MicrophoneProcessing = {
+// Stated explicitly: browser defaults differ, and so would the onset gate's levels.
+const PROCESSING = {
   echoCancellation: true,
   noiseSuppression: true,
   autoGainControl: true,
-};
+} satisfies MediaTrackConstraints;
 const ENERGY_FRAMES = 64; // ~1.3 s of ticks: covers the worklet's PCM pre-roll
 const CLOCK_WINDOW_MS = 2_000;
 // The environment frees its speech slot just after a refused socket closes.
 const UPLOAD_BUSY_RETRY_MS = 250;
 const UPLOAD_BUSY_RETRIES = 8;
 
-/**
- * Local energy endpoint over the same ticks, used where no server endpointer runs. It keeps running
- * after an end: `speech` after it withdraws that end, and a later end replaces it.
- */
+/** Energy endpoint where no server endpointer runs; later `speech` withdraws an end it reported. */
 export interface FallbackEndpoint {
   push(
     frame: EnergyFrame,
@@ -287,14 +285,14 @@ type ConversationStream = ReturnType<typeof openSpeechStream>;
 export interface ConversationDestination {
   readonly locale: string;
   /** Hands-free only: an endpointing `/ws/voice` stream on a fresh ticket. */
-  readonly openStream?: (input: {
-    readonly signal: AbortSignal;
-    readonly canSend: () => boolean;
-    readonly onError: (error: Error) => void;
-    readonly endpointing: Omit<SpeechStreamEndpointing, "cloud">;
-  }) => Promise<ConversationStream>;
+  readonly openStream?: (
+    input: Pick<Parameters<typeof openSpeechStream>[0], "signal" | "canSend" | "onError"> & {
+      readonly endpointing: Omit<SpeechStreamEndpointing, "cloud">;
+    },
+  ) => Promise<ConversationStream>;
+  /** `pcm`: 16 kHz float samples as bytes. */
   readonly transcribe: (
-    pcm: Float32Array<ArrayBuffer>,
+    pcm: Uint8Array,
     signal: AbortSignal,
     canSend: () => boolean,
   ) => Promise<string>;
@@ -302,31 +300,48 @@ export interface ConversationDestination {
 
 type Tick = Extract<ListenMessage, { t: "tick" }>;
 
-interface OpenCapture {
-  readonly abort: AbortController;
-  readonly listener: Parameters<ConversationCapture["open"]>[0];
-  readonly onset: ReturnType<typeof createOnsetGate>;
+/** One open microphone and audio graph, with the clock that maps its samples to controller time. */
+class OpenCapture {
+  readonly abort = new AbortController();
+  readonly onset = createOnsetGate(LISTEN_RATE);
   media?: MediaStream;
   context?: AudioContext;
   node?: AudioWorkletNode;
-  origin: number; // graph seconds of capture sample 0
-  latency: number; // seconds from the microphone to the graph
-  offset: number; // controller-clock seconds minus graph seconds, windowed minimum
-  windowMin: number;
-  previousMin: number;
-  windowStart: number;
-  fedGen: number;
-  floor: number; // audio before this sample was captured while gated or before a cut
-  readonly onDeviceChange: () => void; // this capture's own registration
+  origin = 0; // graph seconds of capture sample 0
+  latency = 0; // seconds from the microphone to the graph
+  private offset = 0; // controller-clock seconds minus graph seconds: the minimum of `mins`
+  private mins = [Infinity, Infinity]; // per CLOCK_WINDOW_MS window: previous, current
+  private windowStart = -Infinity;
+  floor = 0; // audio before this sample was captured while gated or before a cut
+
+  constructor(
+    readonly listener: Parameters<ConversationCapture["open"]>[0],
+    readonly onDeviceChange: () => void, // this capture's own registration
+  ) {}
+
+  // A late delivery only raises `now - currentTime`, so the windowed minimum tracks capture time.
+  observe(at: number) {
+    if (at - this.windowStart > CLOCK_WINDOW_MS) {
+      this.mins = [this.mins[1]!, Infinity];
+      this.windowStart = at;
+    }
+    this.mins[1] = Math.min(this.mins[1]!, at / 1000 - this.context!.currentTime);
+    this.offset = Math.min(...this.mins);
+  }
+  atOf(sample: number) {
+    return (this.origin + sample / LISTEN_RATE + this.offset - this.latency) * 1000;
+  }
+  sampleOf(at: number) {
+    return Math.round((at / 1000 - this.offset + this.latency - this.origin) * LISTEN_RATE);
+  }
 }
 
-interface ActiveUtterance {
+interface ActiveUtterance extends Utterance {
   readonly id: number;
   readonly owner: OpenCapture | null;
   pcm(sample: number, pcm: Float32Array<ArrayBuffer>): void;
   ended(through: number): void;
   tick(tick: Tick, live: boolean): void;
-  cancel(): void;
 }
 
 const cancelled = () =>
@@ -335,11 +350,7 @@ const cancelled = () =>
     message: m(msg("Voice transcription was cancelled.")),
   });
 
-/**
- * Conversation capture: listening runs the onset gate over worklet ticks and sends nothing; each
- * admitted utterance takes its audio from the pre-roll to its end, and only then reaches a
- * transcriber.
- */
+/** Listening runs the onset gate and sends nothing; only an admitted utterance's audio leaves. */
 export function createBrowserConversationCapture(input: {
   readonly getMicrophoneId: () => string | Promise<string>;
   readonly hasAudioConsent: () => boolean; // the grant bound when the conversation started
@@ -353,48 +364,26 @@ export function createBrowserConversationCapture(input: {
   readonly fallbackEndpoint: (fromSample: number) => FallbackEndpoint;
   /** The controller's monotonic clock in milliseconds; ticks and onsets are stamped on it. */
   readonly now?: () => number;
-}): {
-  readonly capture: ConversationCapture;
-  readonly utterances: {
-    open(start: UtteranceStart, listener: UtteranceListener): Utterance;
-  };
-} {
+}) {
   const now = input.now ?? (() => performance.now());
   let session: OpenCapture | null = null;
   let gateOpen = false;
   let gen = 0;
   let nextId = 0;
   let active: ActiveUtterance | null = null; // the controller admits one utterance at a time
-  // Ticks the onset gate saw since the last gen change: the energy of the PCM pre-roll.
-  const energy = Array.from({ length: ENERGY_FRAMES }, () => ({ sample: 0, samples: 0, rms: 0 }));
-  let energyCount = 0;
+  const energy: Tick[] = []; // ticks the onset gate saw since the last gen change: the pre-roll's
 
   const post = (command: ListenCommand) =>
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
     session?.node?.port.postMessage(command);
   const bump = () => {
     gen++;
-    energyCount = 0;
+    energy.length = 0;
+    session?.onset.reset();
   };
 
-  function observe(open: OpenCapture) {
-    const at = now();
-    const offset = at / 1000 - open.context!.currentTime;
-    if (at - open.windowStart > CLOCK_WINDOW_MS) {
-      open.previousMin = open.windowMin;
-      open.windowMin = Infinity;
-      open.windowStart = at;
-    }
-    open.windowMin = Math.min(open.windowMin, offset);
-    open.offset = Math.min(open.previousMin, open.windowMin);
-  }
-  const atOf = (open: OpenCapture, sample: number) =>
-    (open.origin + sample / LISTEN_RATE + open.offset - open.latency) * 1000;
-  const sampleOf = (open: OpenCapture | null, at: number) =>
-    open ? Math.round((at / 1000 - open.offset + open.latency - open.origin) * LISTEN_RATE) : 0;
-
   function receive(open: OpenCapture, message: ListenMessage) {
-    observe(open);
+    open.observe(now());
     switch (message.t) {
       case "origin":
         open.origin = message.frame / open.context!.sampleRate;
@@ -407,19 +396,12 @@ export function createBrowserConversationCapture(input: {
         if (active?.id === message.id) active.ended(message.through);
         return;
       case "tick": {
-        open.listener.frame(atOf(open, message.sample + message.samples));
+        open.listener.frame(open.atOf(message.sample + message.samples));
         const live = message.live && message.gen === gen;
         if (live) {
-          if (open.fedGen !== gen) {
-            open.fedGen = gen;
-            open.onset.reset();
-          }
-          const slot = energy[energyCount++ % ENERGY_FRAMES]!;
-          slot.sample = message.sample;
-          slot.samples = message.samples;
-          slot.rms = message.rms;
+          if (energy.push(message) > ENERGY_FRAMES) energy.shift();
           const onset = open.onset.push(message);
-          if (onset) open.listener.onset({ ...onset, at: atOf(open, onset.onsetSample) });
+          if (onset) open.listener.onset({ ...onset, at: open.atOf(onset.onsetSample) });
         }
         active?.tick(message, live);
       }
@@ -465,26 +447,13 @@ export function createBrowserConversationCapture(input: {
 
   // Samples reach the graph `latency` after capture, so those just after now were heard before it.
   const markFloor = () => {
-    if (session) session.floor = sampleOf(session, now());
+    if (session) session.floor = session.sampleOf(now());
   };
 
   const capture: ConversationCapture = {
     async open(listener, { gated }) {
       if (session) teardown(session);
-      const open: OpenCapture = {
-        abort: new AbortController(),
-        listener,
-        onset: createOnsetGate(LISTEN_RATE),
-        origin: 0,
-        latency: 0,
-        offset: 0,
-        windowMin: Infinity,
-        previousMin: Infinity,
-        windowStart: -Infinity,
-        fedGen: -1,
-        floor: 0,
-        onDeviceChange: () => input.onDeviceChange(),
-      };
+      const open = new OpenCapture(listener, () => input.onDeviceChange());
       session = open;
       gateOpen = !gated;
       bump();
@@ -527,7 +496,7 @@ export function createBrowserConversationCapture(input: {
     const handsFree = start.kind === "onset";
     const from = handsFree
       ? Math.max(start.preRollStart, owner?.floor ?? 0)
-      : sampleOf(owner, start.at);
+      : (owner?.sampleOf(start.at) ?? 0);
     const abort = new AbortController();
     const delivered = Promise.withResolvers<number>();
     void delivered.promise.catch(() => undefined);
@@ -535,13 +504,10 @@ export function createBrowserConversationCapture(input: {
     let base: number | null = null; // the first delivered sample; server positions count from it
     let chunks: Array<{ readonly sample: number; pcm: Float32Array<ArrayBuffer> }> = [];
     let limit = from + (start.maxMs * LISTEN_RATE) / 1000; // nothing at or past it is kept
-    let capped = false;
     let sealed: number | null = null;
     let destination: Promise<ConversationDestination> | null = null;
     let socket: ConversationStream | null = null;
-    let accepted = false;
-    let batch = !handsFree; // records locally and uploads once
-    let endpointed = false;
+    let isReady = false; // the stream accepted endpointing; audio may leave
     let fallback = false;
     let uploading = false;
     const endpointer = handsFree ? input.fallbackEndpoint(from) : null;
@@ -556,7 +522,8 @@ export function createBrowserConversationCapture(input: {
     const send = (command: ListenCommand) => {
       if (session === owner) post(command);
     };
-    const trim = () => {
+    const clip = (end: number) => {
+      limit = Math.min(limit, end);
       chunks = chunks.flatMap((chunk) =>
         chunk.sample >= limit
           ? []
@@ -564,7 +531,7 @@ export function createBrowserConversationCapture(input: {
       );
     };
     const feed = () => {
-      if (!socket || !accepted || endpointed || batch) return;
+      if (!socket || !isReady) return;
       for (const chunk of chunks) socket.feed(chunk.pcm);
       chunks = [];
     };
@@ -588,23 +555,21 @@ export function createBrowserConversationCapture(input: {
       cancel();
       listener.failed();
     };
-    const checkConsent = () => {
-      if (!done && !input.hasAudioConsent()) fail();
-    };
-    const unsubscribe = input.onConsentChange(checkConsent);
+    const unsubscribe = input.onConsentChange(() => input.hasAudioConsent() || fail());
 
     // Ends a stream that lost its endpointer, or a batch recording, at the fallback's end.
-    const fallbackEnd = () => {
-      if (!energyEnd || sealed !== null || done) return;
-      limit = Math.min(limit, energyEnd.endSample);
-      trim();
-      listener.endpoint(energyEnd);
-    };
+    const fallbackEnd = () => energyEnd && listener.endpoint(energyEnd);
     const enterFallback = () => {
       if (fallback) return;
       fallback = true;
       if (heardSpeech) listener.speechStart("fallback");
       fallbackEnd();
+    };
+    // Records locally from here on; a refused socket's speech slot frees once it has closed.
+    const toBatch = (refusedBy: ConversationStream | null) => {
+      if (refusedBy) refused = refusedBy.closed;
+      socket = null;
+      enterFallback();
     };
     const pushEnergy = (frame: EnergyFrame) => {
       if (!endpointer || frame.sample < fedThrough) return;
@@ -620,10 +585,34 @@ export function createBrowserConversationCapture(input: {
       }
     };
     // Voiced evidence from before admission, so a late fallback still sees the whole phrase.
-    for (let i = Math.max(0, energyCount - ENERGY_FRAMES); i < energyCount; i++) {
-      const frame = energy[i % ENERGY_FRAMES]!;
-      if (frame.sample + frame.samples > from) pushEnergy(frame);
-    }
+    for (const frame of energy) pushEnergy(frame);
+
+    const seal = (cut: UtteranceCut) => {
+      if (sealed !== null || done) return;
+      sealed = "sample" in cut ? cut.sample : (owner?.sampleOf(cut.at) ?? 0);
+      clip(sealed);
+      // Queued audio past the cut never leaves; the finish's end bounds what already left.
+      socket?.trim(sealed - (base ?? from));
+      send({ t: "end", id, through: sealed });
+    };
+
+    // Retries a transient busy slot on capture time, which runs in hidden tabs too.
+    const upload = async (target: ConversationDestination, pcm: Uint8Array) => {
+      for (let retry = 0; ; retry++) {
+        try {
+          return await target.transcribe(pcm, abort.signal, canSend);
+        } catch (error) {
+          const busy = isVoiceTranscriptionError(error) && error.code === "busy";
+          if (!busy || retry >= UPLOAD_BUSY_RETRIES) throw error;
+          wake = Object.assign(Promise.withResolvers<void>(), {
+            at: heardThrough + (UPLOAD_BUSY_RETRY_MS * LISTEN_RATE) / 1000,
+          });
+          await wake.promise;
+          wake = null;
+          if (!canSend()) throw cancelled();
+        }
+      }
+    };
 
     const utterance: ActiveUtterance = {
       id,
@@ -643,61 +632,23 @@ export function createBrowserConversationCapture(input: {
         if (!input.hasAudioConsent()) return fail();
         heardThrough = tick.sample + tick.samples;
         if (wake && heardThrough >= wake.at) wake.resolve();
-        if (sealed === null && !capped && tick.sample + tick.samples >= limit) {
-          capped = true;
+        if (sealed === null && heardThrough >= limit) {
           listener.capped({ endSample: limit });
           return;
         }
         if (live) pushEnergy(tick);
       },
-      cancel,
-    };
-    active = utterance;
-    send({ t: "begin", id, from });
-
-    const seal = (cut: UtteranceCut) => {
-      if (sealed !== null || done) return;
-      sealed = "sample" in cut ? cut.sample : sampleOf(owner, cut.at);
-      limit = Math.min(limit, sealed);
-      trim();
-      // Queued audio past the cut never leaves; what already left the environment discards.
-      if (socket && accepted && !endpointed && base !== null) socket.trim(sealed - base);
-      send({ t: "end", id, through: sealed });
-    };
-
-    // Retries a transient busy slot on capture time, which runs in hidden tabs too.
-    const upload = async (target: ConversationDestination, pcm: Float32Array<ArrayBuffer>) => {
-      for (let retry = 0; ; retry++) {
-        try {
-          return await target.transcribe(pcm, abort.signal, canSend);
-        } catch (error) {
-          const busy = isVoiceTranscriptionError(error) && error.code === "busy";
-          if (!busy || retry >= UPLOAD_BUSY_RETRIES) throw error;
-          wake = Object.assign(Promise.withResolvers<void>(), {
-            at: heardThrough + (UPLOAD_BUSY_RETRY_MS * LISTEN_RATE) / 1000,
-          });
-          await wake.promise;
-          wake = null;
-          if (!canSend()) throw cancelled();
-        }
-      }
-    };
-
-    return {
       async stream() {
         if (done) throw cancelled();
         destination ??= input.destination(handsFree ? "hands-free" : "held", abort.signal);
         const resolved = await destination;
         if (done) throw cancelled();
-        if (batch || !resolved.openStream) {
-          batch = true;
-          if (handsFree) enterFallback();
+        // Holds record locally and upload once.
+        if (!handsFree || !resolved.openStream) {
+          toBatch(null);
           return "ok";
         }
-        socket?.cancel();
-        socket = null;
         const ready = Promise.withResolvers<"ok" | "busy">();
-        let isReady = false;
         const attempt = await resolved.openStream({
           signal: abort.signal,
           canSend,
@@ -706,37 +657,19 @@ export function createBrowserConversationCapture(input: {
             const code = isVoiceTranscriptionError(error) ? error.code : null;
             if (code === "busy") return ready.resolve("busy");
             // An environment that cannot endpoint this stream: no audio has left, so batch it.
-            if (code === "unavailable") {
-              refused = socket?.closed ?? null;
-              socket = null;
-              batch = true;
-              enterFallback();
-              return ready.resolve("ok");
-            }
-            ready.reject(error);
+            if (code !== "unavailable") return ready.reject(error);
+            toBatch(socket);
+            ready.resolve("ok");
           },
           endpointing: {
-            onReady(enabled) {
+            onReady() {
               isReady = true;
-              // Without Silero no audio is sent: the fallback ends a local recording instead.
-              if (!enabled) {
-                socket?.cancel();
-                refused = socket?.closed ?? null;
-                socket = null;
-                batch = true;
-                enterFallback();
-              } else {
-                accepted = true;
-                feed();
-              }
+              feed();
               ready.resolve("ok");
             },
             onSpeechStart: () => listener.speechStart("server"),
-            onEndpoint({ endSample, voicedMs }) {
-              endpointed = true;
-              chunks = [];
-              listener.endpoint({ endSample: (base ?? from) + endSample, voicedMs });
-            },
+            onEndpoint: ({ endSample, voicedMs }) =>
+              listener.endpoint({ endSample: (base ?? from) + endSample, voicedMs }),
             onNoSpeech: () => listener.noSpeech(),
             onEndpointingLost: enterFallback,
           },
@@ -755,8 +688,7 @@ export function createBrowserConversationCapture(input: {
           const target = destination && (await destination);
           if (done || !target) throw cancelled();
           let text = "";
-          if (socket && !batch) {
-            feed();
+          if (socket) {
             if (base === null) socket.cancel();
             // The environment holds no endpoint of its own after losing Silero.
             else text = await socket.finishThrough(through - base);
@@ -769,7 +701,7 @@ export function createBrowserConversationCapture(input: {
             await refused;
             if (!canSend()) throw cancelled();
             uploading = true;
-            text = await upload(target, pcm);
+            text = await upload(target, new Uint8Array(pcm.buffer));
           }
           // The grant may have changed while the transcriber worked with no tick in between.
           if (!canSend()) throw cancelled();
@@ -786,6 +718,9 @@ export function createBrowserConversationCapture(input: {
       },
       cancel,
     };
+    active = utterance;
+    send({ t: "begin", id, from });
+    return utterance;
   }
 
   return { capture, utterances: { open } };

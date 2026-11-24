@@ -141,20 +141,17 @@ function converse(
   return { socket, calls, onText, stream };
 }
 
-it("sends no audio to a server that predates endpointing, and drains for one without Silero", async () => {
-  const legacy = converse(new Float32Array([0.1]));
-  legacy.socket.receive({ type: "ready" });
-  expect(legacy.socket.sent).toEqual([]);
-  expect(legacy.calls).toEqual([]);
-  await expect(legacy.stream.finish()).rejects.toMatchObject({
-    code: "unavailable",
-    message: "This environment cannot transcribe conversations.",
-  });
-
-  const { socket, calls } = converse(new Float32Array([0.1]));
-  socket.receive({ type: "ready", endpointing: false });
-  expect(calls).toEqual([["ready", false, 0]]);
-  expect(socket.sent).toHaveLength(1);
+it("sends no audio to a server that predates endpointing or lacks Silero", async () => {
+  for (const ready of [{ type: "ready" }, { type: "ready", endpointing: false }] as const) {
+    const { socket, calls, stream } = converse(new Float32Array([0.1]));
+    socket.receive(ready);
+    expect(socket.sent).toEqual([]);
+    expect(calls).toEqual([]);
+    await expect(stream.finish()).rejects.toMatchObject({
+      code: "unavailable",
+      message: "This environment cannot transcribe conversations.",
+    });
+  }
 });
 
 it("sends conversation audio in 100 ms chunks; dictation still merges a second", () => {
@@ -179,7 +176,7 @@ it("checks consent before each send, so a grant lost mid-pump stops the next chu
 
 it("trimming drops queued audio past a sample but keeps what was sent", async () => {
   const { socket, stream } = converse(new Float32Array(1_600 * 4).map((_, i) => i));
-  socket.receive({ type: "ready", endpointing: false });
+  socket.receive({ type: "ready", endpointing: true });
   expect(socket.sent).toHaveLength(2);
   stream.trim(1_600 * 2 + 100);
   const final = stream.finish();
@@ -217,7 +214,7 @@ it("delivers endpointing events and drops unsent audio before the endpoint callb
   await expect(final).resolves.toBe("hello");
   expect(onText).not.toHaveBeenCalled();
   expect(calls).toEqual([
-    ["ready", true, 0],
+    ["ready", 0],
     ["speech-start", 512, 2],
     ["endpointing-lost", 2],
     ["endpoint", { endSample: 9600, voicedMs: 288 }, 3],

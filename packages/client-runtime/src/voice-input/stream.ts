@@ -20,8 +20,8 @@ const ENDPOINTING_CHUNK_BYTES = (SPEECH_SAMPLE_RATE * 4) / 10;
 
 /** Conversation mode: the environment finds the end of the utterance and transcribes it once. */
 export interface SpeechStreamEndpointing {
-  /** Runs before buffered audio is sent; false means the client must decide when to finish. */
-  readonly onReady: (enabled: boolean) => void;
+  /** Runs before buffered audio is sent. */
+  readonly onReady: () => void;
   readonly onSpeechStart: (startSample: number) => void;
   /** Unsent audio is already dropped; the final transcript resolves `finish()`. */
   readonly onEndpoint: (endpoint: {
@@ -153,8 +153,8 @@ export function openSpeechStream(input: {
                 ...translatableMessage(msg("This environment cannot stream cloud transcription.")),
               }),
             );
-          // A server that predates endpointing omits the field and would transcribe as dictation.
-          if (endpointing && message.endpointing === undefined)
+          // An older server omits the field and would transcribe as dictation; false lacks Silero.
+          if (endpointing && message.endpointing !== true)
             return fail(
               new VoiceTranscriptionError({
                 code: "unavailable",
@@ -163,7 +163,7 @@ export function openSpeechStream(input: {
             );
           isReady = true;
           clearTimeout(timer);
-          endpointing?.onReady(message.endpointing === true);
+          endpointing?.onReady();
           pump();
           break;
         case "update":
