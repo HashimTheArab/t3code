@@ -5,13 +5,16 @@ import remarkGfm from "remark-gfm";
 
 const parser = unified().use(remarkParse).use(remarkGfm);
 
-// Already ends a sentence, allowing closing quotes or brackets after the punctuation.
-const SENTENCE_END = /[.!?…:;。！？：；]["'”’)\]]*$/u;
+// Closing quotes or brackets that may follow a sentence's punctuation.
+const CLOSERS = "[\"'”’)\\]」』）】]*";
+const SENTENCE_END = new RegExp(`[.!?…:;。！？：；]${CLOSERS}$`, "u");
 const CLAUSE_END = /[,;:—](?=\s)|[、，；：](?!\p{M})/u;
 // Hermes has no Intl.Segmenter (lint enforces it), so boundaries are portable approximations of
 // UAX #29: a terminator before whitespace and a non-lowercase start, a CJK terminator, or a newline.
-const SENTENCE_BREAK =
-  /[.!?…‼⁇⁈⁉]+["'”’)\]」』）】]*\s+(?![\s\p{Ll}])|[。！？]+["'”’)\]」』）】]*\s*|\n\s*/gu;
+const SENTENCE_BREAK = new RegExp(
+  `[.!?…‼⁇⁈⁉]+${CLOSERS}\\s+(?![\\s\\p{Ll}])|[。！？]+${CLOSERS}\\s*|\\n\\s*`,
+  "gu",
+);
 // One grapheme: a regional-indicator pair, or a code point with its marks (variation selectors
 // included), ZWNJ, Hangul jamo, emoji modifiers, tags and ZWJ-joined code points.
 const GRAPHEME =
@@ -27,15 +30,11 @@ export interface ReadAloudPhrases {
   readonly hash: string;
 }
 
-export interface ReadAloudLeadOptions {
-  readonly maxSentences?: number;
-  readonly maxCodePoints?: number;
-}
-
-type BlockKind = "prose" | "heading" | "other";
+const LEAD_SENTENCES = 3;
+const LEAD_CODE_POINTS = 600;
 
 interface SpeakableBlock {
-  readonly kind: BlockKind;
+  readonly heading: boolean;
   readonly text: string;
 }
 
@@ -116,9 +115,7 @@ function speakableBlocks(markdown: string, phrases: ReadAloudPhrases) {
   for (const child of parser.parse(markdown).children) {
     block(child);
     if (lines.length === 0) continue;
-    const kind =
-      child.type === "paragraph" ? "prose" : child.type === "heading" ? "heading" : "other";
-    blocks.push({ kind, text: lines.join("\n") });
+    blocks.push({ heading: child.type === "heading", text: lines.join("\n") });
     lines = [];
   }
   return blocks;
@@ -151,44 +148,29 @@ function cutIndex(text: string, limit: number) {
 
 /**
  * Splits speakable text into the opening of what is spoken and the rest for Read more. The lead is
- * the first prose blocks within both bounds; leading headings are titles, so neither part has them.
+ * the start of the first block within both bounds; leading headings are titles, so neither has them.
  */
-export function readAloudLead(
-  markdown: string,
-  phrases: ReadAloudPhrases,
-  { maxSentences = 3, maxCodePoints = 600 }: ReadAloudLeadOptions = {},
-) {
-  const all = speakableBlocks(markdown, phrases);
-  const firstBody = all.findIndex((block) => block.kind !== "heading");
-  const blocks = firstBody === -1 ? all : all.slice(firstBody);
-  const lead: string[] = [];
-  let sentences = 0;
-  let points = 0;
-  for (const { kind, text } of blocks) {
-    if (lead.length > 0 && kind !== "prose") break;
-    const count = splitSentences(text).length;
-    const size = codePoints(text) + (lead.length > 0 ? 1 : 0);
-    if (sentences + count > maxSentences || points + size > maxCodePoints) break;
-    lead.push(text);
-    sentences += count;
-    points += size;
+export function readAloudLead(markdown: string, phrases: ReadAloudPhrases) {
+  const blocks = speakableBlocks(markdown, phrases);
+  const start = Math.max(
+    0,
+    blocks.findIndex((block) => !block.heading),
+  );
+  const [first = "", ...rest] = blocks.slice(start).map((block) => block.text);
+  let at = 0;
+  let taken = 0;
+  for (const segment of splitSentences(first)) {
+    const end = at + segment.length;
+    if (taken === LEAD_SENTENCES || codePoints(first.slice(0, end).trim()) > LEAD_CODE_POINTS)
+      break;
+    at = end;
+    taken++;
   }
-  const remainder = blocks.slice(lead.length).map((block) => block.text);
-  const [first] = remainder;
-  if (lead.length === 0 && first !== undefined) {
-    let at = 0;
-    let taken = 0;
-    for (const segment of splitSentences(first)) {
-      const end = at + segment.length;
-      if (taken === maxSentences || codePoints(first.slice(0, end).trim()) > maxCodePoints) break;
-      at = end;
-      taken++;
-    }
-    if (at === 0) at = cutIndex(first, maxCodePoints);
-    lead.push(first.slice(0, at).trim());
-    remainder[0] = first.slice(at).trim();
-  }
-  return { lead: lead.join("\n"), remainder: remainder.filter(Boolean).join("\n") };
+  if (at === 0) at = cutIndex(first, LEAD_CODE_POINTS);
+  return {
+    lead: first.slice(0, at).trim(),
+    remainder: [first.slice(at).trim(), ...rest].filter(Boolean).join("\n"),
+  };
 }
 
 /**
@@ -200,9 +182,9 @@ export function splitReadAloudText(text: string, limit = 3500) {
     throw new RangeError(`limit must be a positive integer, got ${limit}`);
   }
   const units = splitSentences(text.trim());
-  const first = units[0];
-  const clause = first === undefined ? null : CLAUSE_END.exec(first);
-  if (first !== undefined && clause) {
+  const [first = ""] = units;
+  const clause = CLAUSE_END.exec(first);
+  if (clause) {
     const end = clause.index + clause[0].length;
     if (end < first.trimEnd().length) units.splice(0, 1, first.slice(0, end), first.slice(end));
   }

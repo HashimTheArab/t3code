@@ -58,6 +58,10 @@ describe("readAloudText", () => {
     );
   });
 
+  it("adds no full stop after a sentence closed by a CJK bracket", () => {
+    expect(readAloudText("「はい。」", phrases)).toBe("「はい。」");
+  });
+
   it("never lets embedded speech commands through", () => {
     const output = readAloudText(
       "Say [[slnc 4000]] now, `[[rate 400]]`, \\[\\[volm 0]] and [[[inpt PHON]]].",
@@ -69,14 +73,15 @@ describe("readAloudText", () => {
 });
 
 describe("readAloudLead", () => {
-  it("takes the first prose blocks within the sentence bound and leaves the rest", () => {
+  it("takes the start of the first block within the sentence bound and leaves the rest", () => {
     expect(readAloudLead("# Title\n\nShort answer. Done.", phrases)).toEqual({
       lead: "Short answer. Done.",
       remainder: "",
     });
-    expect(
-      readAloudLead("One. Two.\n\nThree.\n\nFour.\n\n- item", phrases, { maxSentences: 3 }),
-    ).toEqual({ lead: "One. Two.\nThree.", remainder: "Four.\nitem." });
+    expect(readAloudLead("One. Two.\n\nThree.\n\n- item", phrases)).toEqual({
+      lead: "One. Two.",
+      remainder: "Three.\nitem.",
+    });
     expect(readAloudLead("Intro.\n\n- a\n- b\n\nAfter.", phrases)).toEqual({
       lead: "Intro.",
       remainder: "a.\nb.\nAfter.",
@@ -91,10 +96,13 @@ describe("readAloudLead", () => {
     expect(bySentences.lead).toBe(sentence.repeat(3).trim());
     expect(bySentences.remainder).toBe(sentence.repeat(15).trim());
 
-    const { lead, remainder } = readAloudLead(paragraph, phrases, { maxSentences: 100 });
+    const long = `${"Long words ".repeat(26)}and it ended. `;
+    const longParagraph = long.repeat(3).trim();
+    expect(codePoints(longParagraph)).toBeGreaterThanOrEqual(899);
+    const { lead, remainder } = readAloudLead(longParagraph, phrases);
     expect(codePoints(lead)).toBeLessThanOrEqual(600);
-    expect(lead).toBe(sentence.repeat(11).trim());
-    expect(`${lead} ${remainder}`).toBe(paragraph);
+    expect(lead).toBe(long.repeat(2).trim());
+    expect(`${lead} ${remainder}`).toBe(longParagraph);
 
     const run = "word ".repeat(180).trim();
     const words = readAloudLead(run, phrases);
