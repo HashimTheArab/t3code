@@ -504,11 +504,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   // Standby, a lost microphone or End: closes capture and sends nothing still open.
   function shut(next: Phase) {
     phase = next;
-    const entry = current;
-    current = null;
     closeMic();
-    if (entry?.transcript === null) entry.utterance?.cancel();
-    entry?.slot.drop();
+    dropCurrent();
     emit();
   }
 
@@ -546,7 +543,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   if (view.live) ledger.confirmSent(threadId, view.hasMessage);
   sync();
 
-  const controller: ConversationController = {
+  return {
     updateThread(next) {
       if (ended()) return;
       view = next;
@@ -566,12 +563,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       sync();
     },
     mute(next) {
-      if (ended()) return;
       muted = next;
       sync();
     },
     playing(next) {
-      if (ended()) return;
       isPlaying = next;
       sync();
     },
@@ -590,7 +585,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
     hold: {
       start() {
-        if (ended()) return false;
         touch();
         if (!holdable()) return false;
         begin("held", { kind: "held", at: deps.now(), maxMs: HELD_CAP_MS });
@@ -612,9 +606,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       unsubscribe();
       shut({ kind: "ended", reason });
       ledger.discard(threadId);
-      if (active === controller) active = null;
       return closing;
     },
   };
-  return controller;
 }

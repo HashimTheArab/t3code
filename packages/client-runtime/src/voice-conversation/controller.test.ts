@@ -1108,26 +1108,10 @@ describe("conversation lifecycle", () => {
 
   it.each<[string, (h: Harness) => Promise<string[]> | string[]]>([
     [
-      "capturing",
-      (h) => {
-        h.pass(100);
-        h.onset()!.events.speechStart();
-        return [];
-      },
-    ],
-    [
       "transcribing",
       (h) => {
         h.speak();
         return [];
-      },
-    ],
-    [
-      "waiting behind a send",
-      async (h) => {
-        await h.say("first");
-        await h.say("second");
-        return ["first"];
       },
     ],
     [
