@@ -2,8 +2,9 @@ import type { Root, RootContent } from "mdast";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
+import { remarkEndAutolinksAtScriptPunctuation } from "./markdownScriptPunctuation.ts";
 
-const parser = unified().use(remarkParse).use(remarkGfm);
+const parser = unified().use(remarkParse).use(remarkGfm).use(remarkEndAutolinksAtScriptPunctuation);
 
 // Closing quotes or brackets that may follow a sentence's punctuation.
 const CLOSERS = "[\"'”’)\\]」』）】]*";
@@ -11,15 +12,18 @@ const SENTENCE_END = new RegExp(`[.!?…:;。！？：；]${CLOSERS}$`, "u");
 const CLAUSE_END = /[,;:—](?=\s)|[、，；：](?!\p{M})/u;
 // Hermes has no Intl.Segmenter (lint enforces it), so boundaries are portable approximations of
 // UAX #29: a terminator before whitespace and a non-lowercase start, a CJK terminator, or a newline.
+// A run of terminators is only tried from its start, which keeps long runs linear.
 const SENTENCE_BREAK = new RegExp(
-  `[.!?…‼⁇⁈⁉]+${CLOSERS}\\s+(?![\\s\\p{Ll}])|[。！？]+${CLOSERS}\\s*|\\n\\s*`,
+  `(?<![.!?…‼⁇⁈⁉])[.!?…‼⁇⁈⁉]+${CLOSERS}\\s+(?![\\s\\p{Ll}])|[。！？]+${CLOSERS}\\s*|\\n\\s*`,
   "gu",
 );
 // One grapheme: a regional-indicator pair, or a code point with its marks (variation selectors
-// included), ZWNJ, Hangul jamo, emoji modifiers, tags and ZWJ-joined code points.
+// included), ZWNJ, Hangul jamo, emoji modifiers, tags, ZWJ-joined code points and the consonants a
+// virama joins in Devanagari, Bengali, Gujarati, Oriya, Telugu and Malayalam (UAX #29 GB9c).
 const GRAPHEME =
-  /\r\n|[\u{1F1E6}-\u{1F1FF}]{2}|[^](?:\p{M}|\u200C|[\u1160-\u11FF]|[\u{1F3FB}-\u{1F3FF}]|[\u{E0020}-\u{E007F}]|\u200D[^])*/gu;
-const TOKEN_PARTS = /^([("'“‘[<]*)(.*?)([)"'”’\]>.,;:!?…]*)$/su;
+  /\r\n|[\u{1F1E6}-\u{1F1FF}]{2}|[^](?:[\u094D\u09CD\u0ACD\u0B4D\u0C4D\u0D4D][\p{M}\u200D]*[\u0915-\u0939\u0958-\u095F\u0978-\u097F\u0995-\u09B9\u09DC-\u09DF\u09F0\u09F1\u0A95-\u0AB9\u0AF9\u0B15-\u0B39\u0B5C-\u0B5F\u0B71\u0C15-\u0C39\u0C58-\u0C5A\u0D15-\u0D3A]|\p{M}|\u200C|[\u1160-\u11FF]|[\u{1F3FB}-\u{1F3FF}]|[\u{E0020}-\u{E007F}]|\u200D[^])*/gu;
+const TOKEN_OPEN = /^[("'“‘[<]*/u;
+const TOKEN_CLOSE = new Set(")\"'”’]>.,;:!?…");
 const URL_HOST = /^(?:https?:\/\/(?:[^@/?#\s]*@)?|www\.)([^/:?#\s]+)/i;
 const HASH = /^(?=.*\d)(?=.*[a-f])[0-9a-f]{7,}$/i;
 const ROOTED_PATH = /^(?:~|\.{1,2}|[a-z]:)?[\\/]/i;
@@ -35,6 +39,7 @@ const LEAD_CODE_POINTS = 600;
 
 interface SpeakableBlock {
   readonly heading: boolean;
+  readonly prose: boolean;
   readonly text: string;
 }
 
@@ -57,7 +62,11 @@ function splitSentences(text: string) {
 }
 
 function shortenToken(token: string, phrases: ReadAloudPhrases) {
-  const [, open = "", core = "", close = ""] = TOKEN_PARTS.exec(token) ?? [];
+  const open = TOKEN_OPEN.exec(token)?.[0] ?? "";
+  let end = token.length;
+  while (end > open.length && TOKEN_CLOSE.has(token.charAt(end - 1))) end--;
+  const core = token.slice(open.length, end);
+  const close = token.slice(end);
   const host = URL_HOST.exec(core)?.[1];
   if (host) return `${open}${host.replace(/^www\./i, "")}${close}`;
   if (HASH.test(core)) return `${open}${phrases.hash}${close}`;
@@ -94,6 +103,13 @@ function speakableBlocks(markdown: string, phrases: ReadAloudPhrases) {
   const inline = (node: RootContent): string => {
     if (node.type === "break") return "\n";
     if (node.type === "html" || node.type === "image" || node.type === "imageReference") return "";
+    // A bare URL is shortened before it joins its neighbours, which may follow it without a space.
+    if (node.type === "link" && node.children.length === 1) {
+      const [label] = node.children;
+      if (label?.type === "text" && [label.value, `http://${label.value}`].includes(node.url)) {
+        return shortenToken(label.value, phrases);
+      }
+    }
     if ("children" in node) return node.children.map(inline).join("");
     return "value" in node ? node.value : "";
   };
@@ -112,10 +128,15 @@ function speakableBlocks(markdown: string, phrases: ReadAloudPhrases) {
     } else if (node.type !== "html" && node.type !== "definition" && "children" in node)
       for (const child of node.children) block(child);
   };
-  for (const child of parser.parse(markdown).children) {
+  const tree = parser.runSync(parser.parse(markdown), markdown);
+  for (const child of tree.children) {
     block(child);
     if (lines.length === 0) continue;
-    blocks.push({ heading: child.type === "heading", text: lines.join("\n") });
+    blocks.push({
+      heading: child.type === "heading",
+      prose: child.type === "paragraph" || child.type === "blockquote",
+      text: lines.join("\n"),
+    });
     lines = [];
   }
   return blocks;
@@ -148,15 +169,19 @@ function cutIndex(text: string, limit: number) {
 
 /**
  * Splits speakable text into the opening of what is spoken and the rest for Read more. The lead is
- * the start of the first block within both bounds; leading headings are titles, so neither has them.
+ * the start of the first prose block within both bounds, else of the first block that is not a
+ * heading. Earlier blocks, such as an opening command, go to the remainder; earlier headings are
+ * titles, so neither has them.
  */
 export function readAloudLead(markdown: string, phrases: ReadAloudPhrases) {
   const blocks = speakableBlocks(markdown, phrases);
-  const start = Math.max(
-    0,
-    blocks.findIndex((block) => !block.heading),
-  );
-  const [first = "", ...rest] = blocks.slice(start).map((block) => block.text);
+  const prose = blocks.findIndex((block) => block.prose);
+  const start = Math.max(0, prose >= 0 ? prose : blocks.findIndex((block) => !block.heading));
+  const [first = "", ...rest] = [
+    ...blocks.slice(start, start + 1),
+    ...blocks.slice(0, start).filter((block) => !block.heading),
+    ...blocks.slice(start + 1),
+  ].map((block) => block.text);
   let at = 0;
   let taken = 0;
   for (const segment of splitSentences(first)) {

@@ -47,6 +47,7 @@ describe("readAloudText", () => {
       "Edit apps/web/src/components/ChatView.tsx:42 and C:\\Users\\me\\notes.txt, not src/a.ts.",
       "Commit 5ea1ef221748 (from `9659435d69c8d639f2400ce81903aa070e478ca0`) fixed it, not 1234567.",
       "Read and/or write to /usr/local/bin.",
+      "詳細は https://example.com/docs。設定は変更しないでください。",
     ].join("\n\n");
     expect(readAloudText(text, phrases)).toBe(
       [
@@ -54,6 +55,7 @@ describe("readAloudText", () => {
         "Edit ChatView.tsx and notes.txt, not src/a.ts.",
         "Commit a hash (from a hash) fixed it, not 1234567.",
         "Read and/or write to bin.",
+        "詳細は example.com。設定は変更しないでください。",
       ].join("\n"),
     );
   });
@@ -85,6 +87,20 @@ describe("readAloudLead", () => {
     expect(readAloudLead("Intro.\n\n- a\n- b\n\nAfter.", phrases)).toEqual({
       lead: "Intro.",
       remainder: "a.\nb.\nAfter.",
+    });
+    expect(readAloudLead("```sh\nnpm i\n```\n\nRun that, then restart.\n\nDone.", phrases)).toEqual(
+      {
+        lead: "Run that, then restart.",
+        remainder: "Code omitted.\nDone.",
+      },
+    );
+    expect(readAloudLead("| a | b |\n| - | - |\n| 1 | 2 |\n\n> Summary.", phrases)).toEqual({
+      lead: "Summary.",
+      remainder: "a, b.\n1, 2.",
+    });
+    expect(readAloudLead("## Steps\n\n- a\n- b", phrases)).toEqual({
+      lead: "a.\nb.",
+      remainder: "",
     });
   });
 
@@ -157,7 +173,8 @@ describe("splitReadAloudText", () => {
   it("keeps a grapheme longer than the limit whole", () => {
     expect(splitReadAloudText("🙂", 1)).toEqual(["🙂"]);
     expect(splitReadAloudText("👩🏽‍💻a", 2)).toEqual(["👩🏽‍💻", "a"]);
-    // Flag, keycap, combining accent, Hangul jamo, ZWJ family, tag flag and text-style emoji.
+    // Flag, keycap, combining accent, Hangul jamo, ZWJ family, tag flag, text-style emoji and
+    // Devanagari conjuncts.
     for (const cluster of [
       "🇯🇵",
       "1\uFE0F\u20E3",
@@ -166,10 +183,18 @@ describe("splitReadAloudText", () => {
       "👨‍👩‍👧",
       "🏴󠁧󠁢󠁳󠁣󠁴󠁿",
       "\u263A\uFE0E",
+      "\u0915\u094D\u0937",
+      "\u0938\u094D\u0924\u094D\u0930",
     ]) {
       expect(graphemes(cluster)).toEqual([cluster]);
       expect(splitReadAloudText(cluster.repeat(5), 1)).toEqual(Array(5).fill(cluster));
     }
+  });
+
+  it("scans a long run of terminators once instead of from each of its marks", () => {
+    const run = `${"!".repeat(100_000)}x`;
+    expect(splitReadAloudText(run).join("")).toBe(run);
+    expect(readAloudText(run, phrases)).toBe(`${run}.`);
   });
 
   it("rejects limits that are not positive integers", () => {
