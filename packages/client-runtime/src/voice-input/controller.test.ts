@@ -9,7 +9,6 @@ import {
   type VoiceInputControllerDependencies,
   type VoiceRecorder,
 } from "./controller.ts";
-import { SpeechStreamBusyError } from "@t3tools/client-runtime/voice-input";
 import { msg, mFallback } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 import { translatableMessage } from "../errors/translatable.ts";
@@ -626,11 +625,12 @@ describe("VoiceInputController", () => {
       getTranscriber: () => ({
         prepare: async () =>
           preparedStreamingTranscription(async () => {
-            throw new SpeechStreamBusyError(
-              translatableMessage(
+            throw new VoiceTranscriptionError({
+              code: "busy",
+              ...translatableMessage(
                 msg("Live transcription is busy with another recording. Try again in a moment."),
               ),
-            );
+            });
           }),
       }),
     });

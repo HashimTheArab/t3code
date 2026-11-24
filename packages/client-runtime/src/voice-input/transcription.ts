@@ -34,6 +34,7 @@ const VoiceTranscriptionErrorCode = Schema.Literals([
   "preparation-failed",
   "transcription-failed",
   "cancelled",
+  "busy",
 ]);
 export type VoiceTranscriptionErrorCode = typeof VoiceTranscriptionErrorCode.Type;
 

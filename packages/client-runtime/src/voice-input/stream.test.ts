@@ -1,7 +1,7 @@
 import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { SPEECH_STREAM_MAX_QUEUED_BYTES, type SpeechStreamEvent } from "@t3tools/contracts";
-import { SpeechStreamBusyError } from "@t3tools/client-runtime/voice-input";
+import { VoiceTranscriptionError } from "./transcription.ts";
 import { openSpeechStream } from "./stream.ts";
 
 class TestSocket extends EventTarget {
@@ -129,8 +129,9 @@ it("fails a busy environment's refusal with a typed, translatable error", async 
   const refused = refuse({ type: "error", code: "busy", message: "Speech is busy." });
   const error = await refused.error;
   expect(refused.onError).toHaveBeenCalledExactlyOnceWith(error);
-  expect(error).toBeInstanceOf(SpeechStreamBusyError);
+  expect(error).toBeInstanceOf(VoiceTranscriptionError);
   expect(error).toMatchObject({
+    code: "busy",
     message: "Live transcription is busy with another recording. Try again in a moment.",
     i18nMessage: [expect.any(String)],
   });
@@ -140,6 +141,6 @@ it("keeps an uncoded stream error as the server's plain message", async () => {
   const refused = refuse({ type: "error", message: "Live transcription failed." });
   const error = await refused.error;
   expect(refused.onError).toHaveBeenCalledExactlyOnceWith(error);
-  expect(error).not.toBeInstanceOf(SpeechStreamBusyError);
+  expect(error).not.toBeInstanceOf(VoiceTranscriptionError);
   expect(error).toMatchObject({ message: "Live transcription failed." });
 });
