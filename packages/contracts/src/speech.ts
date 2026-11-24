@@ -229,6 +229,8 @@ const SupportedSpeechStatus = Schema.Struct({
   supportsStreaming: Schema.Boolean,
   supportsBufferedStreaming: Schema.optionalKey(Schema.Boolean),
   supportsModelLinking: Schema.optionalKey(Schema.Boolean),
+  /** Accepts `start.cloud`; absent means clients use batch cloud transcription. */
+  supportsCloudStreaming: Schema.optionalKey(Schema.Boolean),
   supportsTranslation: Schema.Boolean,
   languages: Schema.optionalKey(Schema.Array(Schema.String)),
   supportsLanguageDetection: Schema.optionalKey(Schema.Boolean),
@@ -348,7 +350,18 @@ export const SpeechStreamCommand = Schema.Union([
     options: SpeechTranscriptionOptions,
     // Conversation mode: the server decides the end of the utterance and transcribes it once.
     endpointing: Schema.optionalKey(Schema.Literal(true)),
-  }),
+    // That transcription goes to this vendor, uploaded only on the client's `finish`.
+    cloud: Schema.optionalKey(
+      Schema.Struct({
+        provider: CloudSpeechProvider,
+        model: Schema.optionalKey(CloudSpeechModelId),
+      }),
+    ),
+  }).check(
+    Schema.makeFilter((start) =>
+      start.cloud && !start.endpointing ? "Cloud streaming requires endpointing." : true,
+    ),
+  ),
   Schema.Struct({ type: Schema.Literal("finish") }),
 ]);
 
@@ -359,11 +372,16 @@ export const SpeechStreamText = Schema.Struct({
 export type SpeechStreamText = typeof SpeechStreamText.Type;
 
 export const SpeechStreamEvent = Schema.Union([
-  // `endpointing` answers a start that asked for it; absent means off.
-  Schema.Struct({ type: Schema.Literal("ready"), endpointing: Schema.optionalKey(Schema.Boolean) }),
+  // `endpointing` and `cloud` answer a start that asked for them; absent means off.
+  Schema.Struct({
+    type: Schema.Literal("ready"),
+    endpointing: Schema.optionalKey(Schema.Boolean),
+    cloud: Schema.optionalKey(Schema.Literal(true)),
+  }),
   // Sample positions count from the stream's first received sample.
   Schema.Struct({ type: Schema.Literal("speech-start"), startSample: Schema.Int }),
   Schema.Struct({ type: Schema.Literal("endpoint"), endSample: Schema.Int, voicedMs: Schema.Int }),
+  // Terminal: later audio is discarded and a `finish` returns empty text.
   Schema.Struct({ type: Schema.Literal("no-speech") }),
   // Endpointing stopped for this stream; audio keeps buffering until finish.
   Schema.Struct({ type: Schema.Literal("endpointing-lost") }),

@@ -1,7 +1,12 @@
 import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
 
-import { EnvironmentSpeechModel, EnvironmentSpeechStatus } from "./speech.ts";
+import {
+  DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+  EnvironmentSpeechModel,
+  EnvironmentSpeechStatus,
+  SpeechStreamCommand,
+} from "./speech.ts";
 
 const decodeStatus = Schema.decodeUnknownSync(EnvironmentSpeechStatus);
 const encodeStatus = Schema.encodeSync(EnvironmentSpeechStatus);
@@ -94,4 +99,15 @@ it.each([
       }),
     ).toThrow();
   }
+});
+
+it("accepts a cloud stream start only with endpointing", () => {
+  const decodeCommand = Schema.decodeUnknownSync(SpeechStreamCommand);
+  const start = {
+    type: "start",
+    options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    cloud: { provider: "openrouter", model: "openai/whisper-1" },
+  };
+  expect(decodeCommand({ ...start, endpointing: true })).toEqual({ ...start, endpointing: true });
+  expect(() => decodeCommand(start)).toThrow("Cloud streaming requires endpointing.");
 });
