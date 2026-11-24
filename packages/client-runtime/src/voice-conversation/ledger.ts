@@ -134,10 +134,6 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
   const notify = () => {
     for (const listener of listeners) listener();
   };
-  const settled = (change: () => void) => {
-    change();
-    notify();
-  };
   const onThread = (threadId: ThreadId) =>
     [...records.values()].filter((record) => record.threadId === threadId);
   const live = (record: LedgerRecord) => records.get(record.id) === record;
@@ -180,26 +176,30 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
     };
     const unknown = () => {
       if (!live(record) || record.status !== "sending") return;
-      if (record.seen) return settled(() => release(record));
+      if (record.seen) {
+        release(record);
+        return notify();
+      }
       record.status = "unknown";
       notify();
       deps.reconcile(input).then(
         (result) => {
           if (!live(record) || record.status !== "unknown") return;
-          settled(() =>
-            result === "committed" ? release(record) : unsend(record, { kind: "absent" }),
-          );
+          if (result === "committed") release(record);
+          else unsend(record, { kind: "absent" });
+          notify();
         },
         () => undefined,
       );
     };
     deps.submit(input).then((outcome) => {
       if (!live(record) || record.status !== "sending") return;
-      if (outcome.kind === "sent") settled(() => release(record));
-      else if (outcome.kind === "refused") {
-        settled(() => unsend(record, { kind: "refused", refusal: outcome.reason }));
-      } else if (outcome.committed === "no") settled(() => unsend(record, { kind: "failed" }));
-      else unknown();
+      if (outcome.kind === "sent") release(record);
+      else if (outcome.kind === "refused")
+        unsend(record, { kind: "refused", refusal: outcome.reason });
+      else if (outcome.committed === "no") unsend(record, { kind: "failed" });
+      else return unknown();
+      notify();
     }, unknown);
   }
 
@@ -224,7 +224,8 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
         },
         drop() {
           if (!live(record) || record.send !== null) return;
-          settled(() => release(record));
+          release(record);
+          notify();
         },
       };
     },
@@ -264,15 +265,16 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
           changed = true;
         } else if (record.status === "sending") record.seen = true;
       }
-      if (changed) settled(() => pump(threadId));
+      if (!changed) return;
+      pump(threadId);
+      notify();
     },
     dismiss(id) {
       const record = records.get(id);
       if (record?.status === "unknown") {
-        settled(() => {
-          unsend(record, { kind: "absent" });
-          records.delete(id);
-        });
+        unsend(record, { kind: "absent" });
+        records.delete(id);
+        notify();
       } else if (record?.status === "unsent") {
         records.delete(id);
         notify();

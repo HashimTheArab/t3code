@@ -92,7 +92,7 @@ export interface ConversationControllerDeps {
   readonly ledger: SpokenSendLedger;
   ids(): { readonly messageId: MessageId; readonly commandId: CommandId };
   now(): number; // monotonic, the clock capture stamps `at` with
-  delay(ms: number, signal: AbortSignal): Promise<void>;
+  delay(ms: number): Promise<void>;
   uiLocale(): string;
   onStateChange(state: ConversationState): void;
 }
@@ -133,7 +133,6 @@ export function createConversationController(
   deps: ConversationControllerDeps,
 ): ConversationController {
   const { threadId, capture, ledger } = deps;
-  const abort = new AbortController();
   let view = deps.view;
   let requestOpen = view.pendingRequest;
   let current: Current | null = null;
@@ -187,17 +186,16 @@ export function createConversationController(
     emit();
   }
 
-  function close(entry: Current, options: { cancel: boolean; notice?: "didnt-catch-that" | null }) {
+  function close(entry: Current, cancel: boolean, didntCatch = false) {
     if (current !== entry) return;
     current = null;
-    if (options.cancel) entry.utterance?.cancel();
-    if (options.notice) show(options.notice);
+    if (cancel) entry.utterance?.cancel();
+    if (didntCatch) show("didnt-catch-that");
     entry.slot.drop();
     sync();
   }
 
-  const failed = (entry: Current) =>
-    close(entry, { cancel: false, notice: entry.heard ? "didnt-catch-that" : null });
+  const failed = (entry: Current) => close(entry, false, entry.heard);
 
   function finish(entry: Current, cut: UtteranceCut) {
     if (entry.stage !== "hearing" || entry.utterance === null) return;
@@ -242,14 +240,10 @@ export function createConversationController(
     entry.utterance!.stream().then(
       (result) => {
         if (current !== entry || result === "ok") return;
-        if (retries >= BUSY_RETRIES)
-          return close(entry, { cancel: true, notice: "didnt-catch-that" });
-        deps.delay(BUSY_RETRY_MS, abort.signal).then(
-          () => {
-            if (current === entry) stream(entry, retries + 1);
-          },
-          () => undefined,
-        );
+        if (retries >= BUSY_RETRIES) return close(entry, true, true);
+        deps.delay(BUSY_RETRY_MS).then(() => {
+          if (current === entry) stream(entry, retries + 1);
+        });
       },
       () => failed(entry),
     );
@@ -286,11 +280,11 @@ export function createConversationController(
         }
         cutoff = Math.max(cutoff, endSample);
         show("too-short");
-        close(entry, { cancel: true });
+        close(entry, true);
       },
       noSpeech() {
         if (current !== entry || mode === "held" || entry.stage !== "hearing") return;
-        close(entry, { cancel: true });
+        close(entry, true);
       },
       capped({ endSample }) {
         if (current !== entry) return;
@@ -308,7 +302,7 @@ export function createConversationController(
     const entry = current;
     floorAt = deps.now();
     capture.cut();
-    if (entry) close(entry, { cancel: entry.transcript === null });
+    if (entry) close(entry, entry.transcript === null);
   }
 
   function setRequest(open: boolean) {
@@ -377,7 +371,6 @@ export function createConversationController(
     end() {
       if (ended) return;
       ended = true;
-      abort.abort();
       unsubscribe();
       dropCurrent();
       ledger.discard(threadId);

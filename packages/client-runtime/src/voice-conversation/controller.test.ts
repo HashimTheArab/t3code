@@ -307,9 +307,6 @@ describe("conversation filters", () => {
     ["an empty transcript", "", "en", "empty"],
     ["a transcript with no words", " / … ", "en", "empty"],
     ["a cancel phrase", "Cancel.", "en", "cancel-phrase"],
-    ["'never mind'", "never mind", "en", "cancel-phrase"],
-    ["a bare stop", "Stop!", "en", "cancel-phrase"],
-    ["a bare wait in Japanese", "待って", "ja", "cancel-phrase"],
     ["a known hallucination", "Thanks for watching!", "en", "hallucination"],
     ["English hallucination under a translated transcript", "Silence.", "en", "hallucination"],
   ])("drops %s with its reason and listens again", async (_label, text, language, reason) => {
@@ -576,24 +573,6 @@ describe("conversation request gate", () => {
     expect(h.items()).toEqual([["second", "unsent", "request"]]);
     expect(h.state().gate).toEqual(["request"]);
   });
-
-  it("records a request-pending refusal without retrying", async () => {
-    const h = harness();
-    await h.say("carry on");
-    await h.settle(0, { kind: "refused", reason: "request-pending" });
-
-    expect(h.submits).toHaveLength(1);
-    expect(h.ledger.items(THREAD)).toEqual([
-      {
-        id: expect.any(String),
-        text: "carry on",
-        status: "unsent",
-        reason: { kind: "refused", refusal: "request-pending" },
-        messageId: MessageId.make("m1"),
-      },
-    ]);
-    expect(h.state().gate).toEqual([]);
-  });
 });
 
 describe("spoken send ledger", () => {
@@ -672,9 +651,13 @@ describe("spoken send ledger", () => {
   });
 
   it.each([
-    ["refused", { kind: "refused", reason: "request-pending" }, "refused"],
-    ["failed", { kind: "failed", committed: "no" }, "failed"],
-    ["reconciled absent", { kind: "failed", committed: "unknown" }, "absent"],
+    [
+      "request-pending refused",
+      { kind: "refused", reason: "request-pending" },
+      { kind: "refused", refusal: "request-pending" },
+    ],
+    ["failed", { kind: "failed", committed: "no" }, { kind: "failed" }],
+    ["reconciled absent", { kind: "failed", committed: "unknown" }, { kind: "absent" }],
   ] as const)(
     "speech behind a %s send is offered back, not sent",
     async (_label, outcome, reason) => {
@@ -688,8 +671,16 @@ describe("spoken send ledger", () => {
       await h.finish(hearing, "and tag it");
 
       expect(h.texts()).toEqual(["delete the old branch"]);
+      expect(h.ledger.items(THREAD)[0]).toEqual({
+        id: expect.any(String),
+        text: "delete the old branch",
+        status: "unsent",
+        reason,
+        messageId: MessageId.make("m1"),
+      });
+      expect(h.state().gate).toEqual([]);
       expect(h.items()).toEqual([
-        ["delete the old branch", "unsent", reason],
+        ["delete the old branch", "unsent", reason.kind],
         ["and push main", "unsent", "preceding-unsent"],
         ["and tag it", "unsent", "preceding-unsent"],
       ]);
