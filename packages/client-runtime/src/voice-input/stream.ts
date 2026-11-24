@@ -13,6 +13,20 @@ import * as Schema from "effect/Schema";
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
 
+/** Conversation mode: the environment finds the end of the utterance and transcribes it once. */
+export interface SpeechStreamEndpointing {
+  /** Runs before buffered audio is sent; false means the client must decide when to finish. */
+  readonly onReady: (enabled: boolean) => void;
+  readonly onSpeechStart: (startSample: number) => void;
+  /** Unsent audio is already dropped; the final transcript resolves `finish()`. */
+  readonly onEndpoint: (endpoint: {
+    readonly endSample: number;
+    readonly voicedMs: number;
+  }) => void;
+  readonly onNoSpeech: () => void;
+  readonly onEndpointingLost: () => void;
+}
+
 /** Audio stays bounded while the environment acknowledges a small send window. */
 export function openSpeechStream(input: {
   readonly url: string;
@@ -21,8 +35,10 @@ export function openSpeechStream(input: {
   readonly canSend: () => boolean;
   readonly onText: (text: SpeechStreamText) => void;
   readonly onError: (error: Error) => void;
+  readonly endpointing?: SpeechStreamEndpointing;
   readonly createSocket?: (url: string) => WebSocket;
 }) {
+  const endpointing = input.endpointing;
   input.signal.throwIfAborted();
   const socket = (input.createSocket ?? ((url) => new WebSocket(url)))(input.url);
   let resolveFinal!: (text: string) => void;
@@ -39,6 +55,7 @@ export function openSpeechStream(input: {
   let inFlightBytes = 0;
   let finishing = false;
   let finishSent = false;
+  let endpointed = false;
   let closed = false;
   let isReady = false;
   let revision = -1;
@@ -66,7 +83,7 @@ export function openSpeechStream(input: {
   };
   const abort = () => fail(translatableError(msg("Voice transcription was cancelled.")), false);
   const pump = () => {
-    if (!isReady || closed || finishSent) return;
+    if (!isReady || closed || finishSent || endpointed) return;
     if (!input.canSend()) return fail(translatableError(msg("Voice consent was revoked.")));
     while (inFlight.length < 2 && queue.length) {
       const chunk = queue.shift()!;
@@ -84,7 +101,14 @@ export function openSpeechStream(input: {
   };
   socket.addEventListener("open", () => {
     if (!input.canSend()) return fail(translatableError(msg("Voice consent was revoked.")));
-    if (!closed) socket.send(JSON.stringify({ type: "start", options: input.options }));
+    if (!closed)
+      socket.send(
+        JSON.stringify({
+          type: "start",
+          options: input.options,
+          ...(endpointing ? { endpointing: true } : {}),
+        }),
+      );
   });
   socket.addEventListener("message", (event) => {
     if (closed) return;
@@ -96,6 +120,8 @@ export function openSpeechStream(input: {
           if (isReady) throw translatableError(msg("Unexpected speech stream response."));
           isReady = true;
           clearTimeout(timer);
+          // An older server omits the field.
+          endpointing?.onReady(message.endpointing === true);
           pump();
           break;
         case "update":
@@ -104,12 +130,35 @@ export function openSpeechStream(input: {
           revision = message.revision;
           inFlightBytes -= inFlight.shift()!;
           clearTimeout(timer);
-          if (message.text) input.onText(message.text);
+          // Conversation mode has no previews, even from an older server that ignored the request.
+          if (message.text && !endpointing) input.onText(message.text);
           pump();
-          if (inFlight.length) armTimeout();
+          if (inFlight.length || endpointed) armTimeout();
+          break;
+        case "speech-start":
+          if (!endpointing) throw translatableError(msg("Unexpected speech stream response."));
+          endpointing.onSpeechStart(message.startSample);
+          break;
+        case "endpoint":
+          if (!endpointing || endpointed)
+            throw translatableError(msg("Unexpected speech stream response."));
+          endpointed = true;
+          queue = [];
+          queuedBytes = 0;
+          armTimeout();
+          endpointing.onEndpoint({ endSample: message.endSample, voicedMs: message.voicedMs });
+          break;
+        case "no-speech":
+          if (!endpointing) throw translatableError(msg("Unexpected speech stream response."));
+          endpointing.onNoSpeech();
+          break;
+        case "endpointing-lost":
+          if (!endpointing) throw translatableError(msg("Unexpected speech stream response."));
+          endpointing.onEndpointingLost();
           break;
         case "finished":
-          if (!finishSent) throw translatableError(msg("Unexpected speech stream response."));
+          if (!finishSent && !endpointed)
+            throw translatableError(msg("Unexpected speech stream response."));
           closed = true;
           cleanup();
           resolveFinal(message.text);
@@ -146,7 +195,7 @@ export function openSpeechStream(input: {
   if (input.signal.aborted) abort();
   return {
     feed: (pcm: Float32Array) => {
-      if (closed || finishing) return;
+      if (closed || finishing || endpointed) return;
       const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
       if (queuedBytes + inFlightBytes + bytes.byteLength > SPEECH_STREAM_MAX_QUEUED_BYTES) {
         fail(translatableError(msg("Voice recordings are limited to five minutes.")));

@@ -32,7 +32,7 @@ export {
   updateEnvironmentSpeechAcceleration,
   updateEnvironmentSpeechModelUnloadTimeout,
 } from "./environment.ts";
-export { openSpeechStream } from "./stream.ts";
+export { openSpeechStream, type SpeechStreamEndpointing } from "./stream.ts";
 export {
   VoiceTranscriptionError,
   throwIfVoiceTranscriptionAborted,

@@ -1,6 +1,10 @@
 import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
-import { SPEECH_STREAM_MAX_QUEUED_BYTES, type SpeechStreamEvent } from "@t3tools/contracts";
+import {
+  SPEECH_STREAM_MAX_CHUNK_BYTES,
+  SPEECH_STREAM_MAX_QUEUED_BYTES,
+  type SpeechStreamEvent,
+} from "@t3tools/contracts";
 import { VoiceTranscriptionError } from "./transcription.ts";
 import { openSpeechStream } from "./stream.ts";
 
@@ -92,6 +96,102 @@ it.each(["cancel", "revoke"])("does not send queued frames after %s", async (act
   await expect(stream.finish()).rejects.toThrow(action === "cancel" ? "cancelled" : "revoked");
 });
 
+function converse(bufferedAudio?: Float32Array) {
+  const socket = new TestSocket();
+  const calls: unknown[][] = [];
+  const onText = vi.fn();
+  const record =
+    (name: string) =>
+    (...args: unknown[]) =>
+      calls.push([name, ...args, socket.sent.length]);
+  const stream = openSpeechStream({
+    url: "wss://environment.test/ws/voice",
+    options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    signal: new AbortController().signal,
+    canSend: () => true,
+    onText,
+    onError: vi.fn(),
+    endpointing: {
+      onReady: record("ready"),
+      onSpeechStart: record("speech-start"),
+      onEndpoint: record("endpoint"),
+      onNoSpeech: record("no-speech"),
+      onEndpointingLost: record("endpointing-lost"),
+    },
+    createSocket: () => socket as unknown as WebSocket,
+  });
+  socket.dispatchEvent(new Event("open"));
+  expect(JSON.parse(socket.sent.shift() as string)).toEqual({
+    type: "start",
+    options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    endpointing: true,
+  });
+  if (bufferedAudio) stream.feed(bufferedAudio);
+  return { socket, calls, onText, stream };
+}
+
+it("reports an older server's ready as no endpointing before sending buffered audio", () => {
+  const { socket, calls } = converse(new Float32Array([0.1]));
+  socket.receive({ type: "ready" });
+  expect(calls).toEqual([["ready", false, 0]]);
+  expect(socket.sent).toHaveLength(1);
+});
+
+it("delivers endpointing events and drops unsent audio before the endpoint callback", async () => {
+  const { socket, calls, onText, stream } = converse();
+  socket.receive({ type: "ready", endpointing: true });
+  for (let chunk = 0; chunk < 4; chunk++)
+    stream.feed(new Float32Array(SPEECH_STREAM_MAX_CHUNK_BYTES / 4));
+  expect(socket.sent).toHaveLength(2);
+  socket.receive({ type: "speech-start", startSample: 512 });
+  socket.receive({ type: "endpointing-lost" });
+  // An older server may still send previews; conversation mode never shows them.
+  socket.receive({ type: "update", revision: 1, text: { committed: "", tentative: "hi" } });
+  expect(socket.sent).toHaveLength(3);
+  socket.receive({ type: "endpoint", endSample: 9600, voicedMs: 288 });
+  socket.receive({ type: "update", revision: 2, text: null });
+  socket.receive({ type: "update", revision: 3, text: null });
+  stream.feed(new Float32Array([0.5]));
+  const final = stream.finish();
+  expect(socket.sent).toHaveLength(3);
+  socket.receive({ type: "finished", text: "hello" });
+  await expect(final).resolves.toBe("hello");
+  expect(onText).not.toHaveBeenCalled();
+  expect(calls).toEqual([
+    ["ready", true, 0],
+    ["speech-start", 512, 2],
+    ["endpointing-lost", 2],
+    ["endpoint", { endSample: 9600, voicedMs: 288 }, 3],
+  ]);
+});
+
+it("finishes an endpointed stream with audio still in flight", async () => {
+  const { socket, stream } = converse(new Float32Array([0.1]));
+  socket.receive({ type: "ready", endpointing: true });
+  socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
+  socket.receive({ type: "finished", text: "done" });
+  await expect(stream.finish()).resolves.toBe("done");
+  expect(socket.sent).toHaveLength(1);
+});
+
+it("sends no finish when cancelled after no speech", async () => {
+  const { socket, calls, stream } = converse(new Float32Array([0.1]));
+  socket.receive({ type: "ready", endpointing: true });
+  socket.receive({ type: "no-speech" });
+  expect(calls.at(-1)).toEqual(["no-speech", 1]);
+  stream.cancel();
+  await expect(stream.finish()).rejects.toThrow("cancelled");
+  expect(socket.sent.filter((frame) => typeof frame === "string")).toEqual([]);
+  expect(socket.closed).toBe(true);
+});
+
+it("rejects endpointing events on a dictation stream", async () => {
+  const refused = refuse({ type: "endpoint", endSample: 0, voicedMs: 0 });
+  await expect(refused.error).resolves.toMatchObject({
+    message: "Unexpected speech stream response.",
+  });
+});
+
 it("fails on disconnect and times out stalled inference", async () => {
   vi.useFakeTimers();
   try {
@@ -103,6 +203,13 @@ it("fails on disconnect and times out stalled inference", async () => {
     await vi.advanceTimersByTimeAsync(120_000);
     await expect(second.stream.finish()).rejects.toThrow("stopped responding");
     expect(second.socket.closed).toBe(true);
+    // After an endpoint the transcript is still owed once every chunk is acknowledged.
+    const third = converse(new Float32Array([0.1]));
+    third.socket.receive({ type: "ready", endpointing: true });
+    third.socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
+    third.socket.receive({ type: "update", revision: 1, text: null });
+    await vi.advanceTimersByTimeAsync(120_000);
+    await expect(third.stream.finish()).rejects.toThrow("stopped responding");
   } finally {
     vi.useRealTimers();
   }
