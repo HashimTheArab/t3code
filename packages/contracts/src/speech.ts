@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
   Schema.isMaxLength(4096),
@@ -358,7 +358,11 @@ export const SpeechStreamCommand = Schema.Union([
       }),
     ),
   }),
-  Schema.Struct({ type: Schema.Literal("finish") }),
+  Schema.Struct({
+    type: Schema.Literal("finish"),
+    // Conversation mode: audio from here on is not transcribed, like audio past an endpoint.
+    endSample: Schema.optionalKey(NonNegativeInt),
+  }),
 ]);
 
 export const SpeechStreamText = Schema.Struct({

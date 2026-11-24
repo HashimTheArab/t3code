@@ -19,7 +19,11 @@ import type {
   SpeechStreamText,
   EnvironmentSpeechStatus,
 } from "@t3tools/contracts";
-import type { CloudSpeechModelId, CloudSpeechProvider } from "@t3tools/contracts";
+import {
+  type CloudSpeechModelId,
+  type CloudSpeechProvider,
+  EnvironmentRequestInvalidError,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { readAppleSpeechLocales, resolveAppleSpeechLocale } from "./appleSpeech";
@@ -29,6 +33,7 @@ import { msg } from "gt-react";
 import { m } from "../i18n/messages";
 
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
+const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidError);
 
 function requireEnvironmentModel(
   status: EnvironmentSpeechStatus,
@@ -333,13 +338,26 @@ export function createConversationDestination(input: {
     requireEnvironmentModel(status);
     return {
       locale: environmentLanguages(status, options).batchLocale,
-      transcribe: async (pcm, transcriptionSignal, canSend) =>
-        (
-          await runEnvironmentSpeech(
-            transcribeEnvironmentPcm(prepared, pcmBytes(pcm), options, canSend),
-            { signal: transcriptionSignal },
-          )
-        ).text,
+      async transcribe(pcm, transcriptionSignal, canSend) {
+        try {
+          return (
+            await runEnvironmentSpeech(
+              transcribeEnvironmentPcm(prepared, pcmBytes(pcm), options, canSend),
+              { signal: transcriptionSignal },
+            )
+          ).text;
+        } catch (cause) {
+          if (!isEnvironmentRequestInvalidError(cause) || cause.reason !== "speech_busy")
+            throw cause;
+          throw new VoiceTranscriptionError({
+            code: "busy",
+            message: m(
+              msg("Live transcription is busy with another recording. Try again in a moment."),
+            ),
+            cause,
+          });
+        }
+      },
       ...(mode === "hands-free" ? { openStream: stream() } : {}),
     };
   };

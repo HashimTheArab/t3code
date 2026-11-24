@@ -244,6 +244,18 @@ it("sends no finish when cancelled after no speech", async () => {
   expect(socket.closed).toBe(true);
 });
 
+it("a finish through a client-chosen end names that sample, and closed settles with the socket", async () => {
+  const { socket, stream } = converse(new Float32Array([0.1, 0.2]));
+  socket.receive({ type: "ready", endpointing: true });
+  socket.receive({ type: "endpointing-lost" });
+  socket.receive({ type: "update", revision: 1, text: null });
+  const final = stream.finishThrough(1);
+  expect(socket.sent.at(-1)).toBe('{"type":"finish","endSample":1}');
+  socket.receive({ type: "finished", text: "first" });
+  await expect(final).resolves.toBe("first");
+  await stream.closed;
+});
+
 const finishes = (socket: TestSocket) =>
   socket.sent.filter((frame) => frame === '{"type":"finish"}').length;
 

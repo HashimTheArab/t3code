@@ -62,12 +62,14 @@ export function openSpeechStream(input: {
   });
   // A capture failure can precede stop(), when nobody is awaiting the final result yet.
   void final.catch(() => undefined);
+  const socketClosed = Promise.withResolvers<void>();
   let queue: Uint8Array<ArrayBuffer>[] = [];
   let queuedBytes = 0;
   let sentBytes = 0;
   const inFlight: number[] = [];
   let inFlightBytes = 0;
   let finishing = false;
+  let finishEnd: number | undefined;
   let finishSent = false;
   let endpointed = false;
   let closed = false;
@@ -114,7 +116,12 @@ export function openSpeechStream(input: {
     if (finishing && !queue.length && !inFlight.length) {
       if (!input.canSend()) return revoked();
       finishSent = true;
-      socket.send(JSON.stringify({ type: "finish" }));
+      socket.send(
+        JSON.stringify({
+          type: "finish",
+          ...(finishEnd === undefined ? {} : { endSample: finishEnd }),
+        }),
+      );
       armTimeout();
     }
   };
@@ -219,12 +226,22 @@ export function openSpeechStream(input: {
       );
     }
   });
-  socket.addEventListener("close", () =>
-    fail(translatableError(msg("The voice connection closed. Please record again."))),
-  );
+  socket.addEventListener("close", () => {
+    socketClosed.resolve();
+    fail(translatableError(msg("The voice connection closed. Please record again.")));
+  });
   socket.addEventListener("error", () =>
     fail(translatableError(msg("Could not connect to live transcription."))),
   );
+  const finish = () => {
+    finishing = true;
+    try {
+      pump();
+    } catch {
+      fail(translatableError(msg("Could not finish live transcription.")));
+    }
+    return final;
+  };
   input.signal.addEventListener("abort", abort, { once: true });
   armTimeout();
   if (input.signal.aborted) abort();
@@ -274,17 +291,16 @@ export function openSpeechStream(input: {
         else queue.pop();
       }
     },
-    finish: () => {
-      finishing = true;
-      try {
-        pump();
-      } catch {
-        fail(translatableError(msg("Could not finish live transcription.")));
-      }
-      return final;
+    finish,
+    /** Conversation mode: like `finish`, but audio from `endSample` of the stream is not transcribed. */
+    finishThrough: (endSample: number) => {
+      finishEnd = endSample;
+      return finish();
     },
     /** True once the environment holds the whole utterance and transcribes it without another send. */
     dispatched: () => finishSent || (endpointed && !cloud),
+    /** Settles once the socket closed; the environment releases its speech slot as it does. */
+    closed: socketClosed.promise,
     cancel: abort,
   };
 }

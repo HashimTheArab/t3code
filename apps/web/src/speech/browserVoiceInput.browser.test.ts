@@ -421,6 +421,7 @@ interface FakeSocket {
   closed: boolean;
   open(): void;
   receive(event: SpeechStreamEvent): void;
+  acknowledgeClose(): void; // the closing handshake completes
 }
 
 const commands = (socket: FakeSocket) =>
@@ -454,6 +455,8 @@ async function conversation(
     readonly fallback?: (from: number) => FallbackEndpoint;
     readonly latency?: number;
     readonly route?: (request: Request) => Promise<Response> | undefined;
+    readonly resume?: () => Promise<void>;
+    readonly closeHandshake?: boolean; // a closed socket reports close only once acknowledged
   } = {},
 ) {
   const resources = new AsyncDisposableStack();
@@ -493,7 +496,7 @@ async function conversation(
         createMediaStreamSource() {
           return { connect() {} };
         }
-        resume = async () => {};
+        resume = options.resume ?? (async () => {});
         close = async () => {};
       },
     ),
@@ -541,6 +544,9 @@ async function conversation(
         close() {
           if (this.closed) return;
           this.closed = true;
+          if (!options.closeHandshake) this.dispatchEvent(new Event("close"));
+        }
+        acknowledgeClose() {
           this.dispatchEvent(new Event("close"));
         }
         open() {
@@ -648,6 +654,9 @@ async function conversation(
     get clock() {
       return clock;
     },
+    get consentListeners() {
+      return consentListeners.size;
+    },
     /** Changes the bound grant; `notify` false is a change no storage event reported. */
     consent(granted: boolean, notify = true) {
       consent = granted;
@@ -659,6 +668,15 @@ async function conversation(
       if (!next) flush();
     },
     flush,
+    /** Time passes with no audio graph running, firing due timers. */
+    advance(ms: number) {
+      graphTime += ms / 1000;
+      clock = CLOCK_START + graphTime * 1000;
+      for (const timer of timers.filter((entry) => entry.live && entry.at <= clock)) {
+        timer.live = false;
+        timer.run();
+      }
+    },
     /** The microphone hears `ms` of `sound`; graph and controller clocks move with it. */
     play(ms: number, sound: Sound, block = QUANTUM) {
       for (let left = ms * MS; left > 0; left -= block) {
@@ -726,6 +744,35 @@ function scriptedFallback(script: {
     },
   };
 }
+
+// A fallback endpoint replaying `events`, each on the first frame at or past its capture sample.
+function fallbackScript(
+  events: ReadonlyArray<{ readonly at: number; readonly event: NonNullable<FallbackEvent> }>,
+) {
+  return (): FallbackEndpoint => {
+    let next = 0;
+    return {
+      push(frame) {
+        const due = events[next];
+        if (!due || frame.sample < due.at) return null;
+        next++;
+        return due.event;
+      },
+    };
+  };
+}
+type FallbackEvent = ReturnType<FallbackEndpoint["push"]>;
+
+const speechBusy = () =>
+  Response.json(
+    {
+      _tag: "EnvironmentRequestInvalidError",
+      code: "invalid_request",
+      reason: "speech_busy",
+      traceId: "trace-busy",
+    },
+    { status: 400 },
+  );
 
 const transcribedPcm = async (request: Request) =>
   new Float32Array(
@@ -866,7 +913,9 @@ describe("conversation capture", () => {
     h.play(200, "speech");
     for (let ack = 1; ack <= 2; ack++)
       socket.receive({ type: "update", revision: ack, text: null });
-    await vi.waitFor(() => expect(commands(socket).at(-1)).toEqual({ type: "finish" }));
+    await vi.waitFor(() =>
+      expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 8_000 + 800 * MS }),
+    );
     expect(audioFrames(socket)).toHaveLength(sent);
     expect(commands(socket).filter((command) => command.type === "finish")).toHaveLength(1);
     socket.receive({ type: "finished", text: "deploy it" });
@@ -914,7 +963,9 @@ describe("conversation capture", () => {
     h.play(40, "silence");
     for (let ack = 1; ack <= 2; ack++)
       socket.receive({ type: "update", revision: ack, text: null });
-    await vi.waitFor(() => expect(commands(socket).at(-1)).toEqual({ type: "finish" }));
+    await vi.waitFor(() =>
+      expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 3_000 }),
+    );
     h.hold(true); // no ticks: the vendor lookup is pending server-side
     h.consent(false);
     expect(socket.closed).toBe(true);
@@ -1013,6 +1064,74 @@ describe("conversation capture", () => {
     const sent = audioFrames(socket).map((frame) => positions(h.heard, 0, samplesOf(frame)));
     expect(sent[0]!.start).toBe(500 * MS);
     expect(Math.max(...sent.map(({ end }) => end))).toBe(1_800 * MS);
+  });
+
+  it("a fallback end the environment never saw bounds the finish, even for audio already sent", async () => {
+    const fallback = scriptedFallback({
+      speechAt: 1_100 * MS,
+      endAt: 3_000 * MS,
+      endSample: 1_800 * MS,
+    });
+    await using h = await conversation({ fallback: fallback.create });
+    h.play(1_000, "silence");
+    h.play(200, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    let acked = 0;
+    const ack = () => {
+      while (acked < audioFrames(socket).length)
+        socket.receive({ type: "update", revision: ++acked, text: null });
+    };
+    socket.receive({ type: "endpointing-lost" });
+    for (const [ms, sound] of [
+      [600, "speech"],
+      [300, "silence"],
+      [400, "speech"], // a second phrase, sent before the fallback ends the first
+      [600, "silence"],
+    ] as const) {
+      h.play(ms, sound);
+      ack();
+    }
+    await vi.waitFor(() =>
+      expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 1_300 * MS }),
+    );
+    const sent = audioFrames(socket).map((frame) => positions(h.heard, 0, samplesOf(frame)));
+    expect(sent[0]!.start).toBe(500 * MS);
+    expect(Math.max(...sent.map(({ end }) => end))).toBeGreaterThan(2_100 * MS);
+  });
+
+  it("endpointing lost after the speaker resumed ignores the fallback's earlier end", async () => {
+    await using h = await conversation({
+      fallback: fallbackScript([
+        { at: 1_100 * MS, event: { kind: "speech" } },
+        { at: 2_000 * MS, event: { kind: "end", endSample: 1_800 * MS, voicedMs: 600 } },
+        { at: 2_600 * MS, event: { kind: "speech" } },
+        { at: 4_500 * MS, event: { kind: "end", endSample: 4_200 * MS, voicedMs: 2_000 } },
+      ]),
+    });
+    h.play(1_000, "silence");
+    h.play(200, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    let acked = 0;
+    const ack = () => {
+      while (acked < audioFrames(socket).length)
+        socket.receive({ type: "update", revision: ++acked, text: null });
+    };
+    h.play(1_600, "speech");
+    ack();
+    socket.receive({ type: "endpointing-lost" });
+    h.play(200, "speech");
+    ack();
+    expect(commands(socket).map((command) => command.type)).toEqual(["start"]);
+    expect(h.state().status).toEqual({ kind: "capturing" });
+    h.play(1_600, "silence");
+    ack();
+    await vi.waitFor(() =>
+      expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 3_700 * MS }),
+    );
   });
 
   it("endpointing lost mid-stream hands the utterance to the fallback, which finishes it once", async () => {
@@ -1124,6 +1243,185 @@ describe("conversation capture", () => {
     expect(first.start).toBeGreaterThanOrEqual(unmuted);
     expect(first.start).toBeLessThan(unmuted + 2 * QUANTUM);
     expect(Math.min(...fallback.pushed)).toBeGreaterThanOrEqual(first.start);
+  });
+
+  it("speech right after unmuting never takes audio the microphone heard before the unmute", async () => {
+    const fallback = scriptedFallback({ endAt: Infinity, endSample: 0 });
+    await using h = await conversation({ fallback: fallback.create, latency: 0.02 });
+    h.play(1_000, "silence");
+    h.controller.mute(true);
+    h.play(1_000, "speech");
+    h.controller.mute(false);
+    const unmuted = h.captured;
+    h.play(100, "silence");
+    h.play(400, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    // 20 ms of input latency: the first 320 samples after the unmute were heard while muted.
+    const first = positions(h.heard, 0, samplesOf(audioFrames(socket)[0]!));
+    expect(first.start).toBe(unmuted + 320);
+    expect(Math.min(...fallback.pushed)).toBeGreaterThanOrEqual(first.start);
+  });
+
+  it("a destination that cannot be resolved releases the utterance's consent subscription", async () => {
+    await using h = await conversation({
+      transcriber: { kind: "cloud", prepared, provider: "openai" },
+      route: (request) =>
+        request.url.endsWith("/api/voice/cloud/keys")
+          ? Promise.resolve(Response.json({ openai: false, xai: false }))
+          : undefined,
+    });
+    h.play(1_000, "silence");
+    h.play(300, "speech");
+    expect(h.consentListeners).toBe(1); // the admitted utterance's
+    await vi.waitFor(() =>
+      expect(h.requests.some((request) => request.url.endsWith("/cloud/keys"))).toBe(true),
+    );
+    await vi.waitFor(() => expect(h.consentListeners).toBe(0));
+    expect(h.sockets).toEqual([]);
+  });
+
+  it("a recording refused by a socket uploads once that socket closed, retrying a busy slot", async () => {
+    const fallback = scriptedFallback({
+      speechAt: 1_100 * MS,
+      endAt: 2_000 * MS,
+      endSample: 1_800 * MS,
+    });
+    let released = false; // the environment holds its speech slot until the socket closes
+    const uploads: Array<{ readonly request: Request; readonly released: boolean }> = [];
+    await using h = await conversation({
+      fallback: fallback.create,
+      closeHandshake: true,
+      route: (request) => {
+        if (!request.url.endsWith("/api/voice/transcribe")) return undefined;
+        uploads.push({ request, released });
+        // Even once closed, the slot frees a moment after the close reaches the client.
+        const busy = !released || uploads.filter((upload) => upload.released).length === 1;
+        return Promise.resolve(busy ? speechBusy() : Response.json({ text: "after the slot" }));
+      },
+    });
+    h.play(1_000, "silence");
+    h.play(800, "speech");
+    const socket = await h.socket(0);
+    h.play(300, "silence"); // the fallback has found the end before the socket is ready
+    socket.open();
+    socket.receive({ type: "ready", endpointing: false });
+    expect(socket.closed).toBe(true);
+    await vi.waitFor(() => expect(h.state().status).toEqual({ kind: "transcribing" }));
+    h.play(100, "silence");
+
+    released = true;
+    socket.acknowledgeClose();
+    await vi.waitFor(() => expect(uploads).toHaveLength(1));
+    h.play(100, "silence");
+    expect(uploads).toHaveLength(1);
+    h.play(200, "silence");
+    await vi.waitFor(() =>
+      expect(h.submits.map((submit) => submit.text)).toEqual(["after the slot"]),
+    );
+    expect(uploads.map((upload) => upload.released)).toEqual([true, true]);
+    const pcm = await transcribedPcm(uploads[1]!.request);
+    expect(positions(h.heard, 0, pcm)).toEqual({ start: 500 * MS, end: 1_800 * MS });
+  });
+
+  it("an older open that fails after a reopen leaves the newer capture's utterance and devicechange alone", async () => {
+    const modules: Array<PromiseWithResolvers<void>> = [];
+    using _context = stubGlobal(
+      "AudioContext",
+      class {
+        readonly sampleRate = RATE;
+        readonly currentTime = 0;
+        audioWorklet = {
+          addModule: () => {
+            const loaded = Promise.withResolvers<void>();
+            modules.push(loaded);
+            return loaded.promise;
+          },
+        };
+        destination = {};
+        createMediaStreamSource() {
+          return { connect() {} };
+        }
+        resume = async () => {};
+        close = async () => {};
+      },
+    );
+    using _node = stubGlobal(
+      "AudioWorkletNode",
+      class {
+        readonly port = new Port();
+        constructor(_context: unknown, name: string, init: unknown) {
+          const worklet = new (processors.get(name)!)(init);
+          this.port.send = (data) => worklet.port.onmessage?.({ data });
+        }
+        connect() {}
+        disconnect() {}
+      },
+    );
+    using _microphone = vi.spyOn(navigator.mediaDevices, "getUserMedia").mockResolvedValue({
+      getTracks: () => [{ stop() {} }],
+      getAudioTracks: () => [{ getSettings: () => ({}) }],
+    } as unknown as MediaStream);
+    const prepare = Promise.withResolvers<{ ok: true; value: string }>();
+    using _bridge = stubGlobal("desktopBridge", {
+      appleSpeech: { prepare: () => prepare.promise, supportedLocales: async () => [] },
+      getPreferredSystemLanguages: () => ["en-US"],
+    });
+    const deviceChanges = vi.fn();
+    const { capture, utterances } = createBrowserConversationCapture({
+      getMicrophoneId: () => "",
+      hasAudioConsent: () => true,
+      onConsentChange: () => () => {},
+      onDeviceChange: deviceChanges,
+      destination: createConversationDestination({
+        transcriber: { kind: "device" },
+        getTranscriptionOptions: () => DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+      }),
+      fallbackEndpoint: () => ({ push: () => null }),
+    });
+    const listener = { onset() {}, frame() {} };
+    const older = capture.open(listener, { gated: false }).catch(() => undefined);
+    await vi.waitFor(() => expect(modules).toHaveLength(1));
+    await capture.close();
+    const newer = capture.open(listener, { gated: false });
+    await vi.waitFor(() => expect(modules).toHaveLength(2));
+    modules[1]!.resolve();
+    await newer;
+    await vi.waitFor(() => {
+      navigator.mediaDevices.dispatchEvent(new Event("devicechange"));
+      expect(deviceChanges).toHaveBeenCalled();
+    });
+    const held = utterances.open(
+      { kind: "held", at: 0, maxMs: 10_000 },
+      {
+        speechStart() {},
+        endpoint() {},
+        noSpeech() {},
+        capped() {},
+        failed() {},
+      },
+    );
+    const streamed = held.stream();
+
+    modules[0]!.resolve(); // the older open now fails: it was closed
+    await older;
+    deviceChanges.mockClear();
+    navigator.mediaDevices.dispatchEvent(new Event("devicechange"));
+    expect(deviceChanges).toHaveBeenCalledOnce();
+    prepare.resolve({ ok: true, value: "en-US" });
+    await expect(streamed).resolves.toBe("ok");
+    held.cancel();
+    await capture.close();
+  });
+
+  it("an audio graph that never starts after the grant reads as a lost microphone", async () => {
+    await using h = await conversation({ resume: () => new Promise(() => {}) });
+    h.advance(9_000);
+    expect(h.state().status).toEqual({ kind: "listening" });
+    h.advance(1_000);
+    expect(h.state().status).toEqual({ kind: "paused", reason: "microphone-lost" });
+    expect(h.stopTrack).toHaveBeenCalledOnce();
   });
 
   it.each([

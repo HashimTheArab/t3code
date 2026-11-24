@@ -264,8 +264,14 @@ const PROCESSING: MicrophoneProcessing = {
 };
 const ENERGY_FRAMES = 64; // ~1.3 s of ticks: covers the worklet's PCM pre-roll
 const CLOCK_WINDOW_MS = 2_000;
+// The environment frees its speech slot just after a refused socket closes.
+const UPLOAD_BUSY_RETRY_MS = 250;
+const UPLOAD_BUSY_RETRIES = 8;
 
-/** Local energy endpoint over the same ticks, used where no server endpointer runs. */
+/**
+ * Local energy endpoint over the same ticks, used where no server endpointer runs. It keeps running
+ * after an end: `speech` after it withdraws that end, and a later end replaces it.
+ */
 export interface FallbackEndpoint {
   push(
     frame: EnergyFrame,
@@ -310,10 +316,13 @@ interface OpenCapture {
   previousMin: number;
   windowStart: number;
   fedGen: number;
+  floor: number; // audio before this sample was captured while gated or before a cut
+  readonly onDeviceChange: () => void; // this capture's own registration
 }
 
 interface ActiveUtterance {
   readonly id: number;
+  readonly owner: OpenCapture | null;
   pcm(sample: number, pcm: Float32Array<ArrayBuffer>): void;
   ended(through: number): void;
   tick(tick: Tick, live: boolean): void;
@@ -418,9 +427,10 @@ export function createBrowserConversationCapture(input: {
   }
 
   function teardown(open: OpenCapture) {
+    if (open.abort.signal.aborted) return;
     open.abort.abort();
-    active?.cancel();
-    navigator.mediaDevices.removeEventListener("devicechange", input.onDeviceChange);
+    if (active?.owner === open) active.cancel();
+    navigator.mediaDevices.removeEventListener("devicechange", open.onDeviceChange);
     if (open.node) {
       open.node.port.onmessage = null;
       open.node.disconnect();
@@ -428,6 +438,35 @@ export function createBrowserConversationCapture(input: {
     open.media?.getTracks().forEach((track) => track.stop());
     void open.context?.close().catch(() => undefined);
   }
+
+  // Frames are due once the microphone is granted; the controller's deadline bounds this.
+  async function startGraph(open: OpenCapture) {
+    const signal = open.abort.signal;
+    const media = open.media!;
+    // Chromium reports input latency; Safari and Firefox do not.
+    const settings: MediaTrackSettings & { latency?: number } =
+      media.getAudioTracks()[0]?.getSettings() ?? {};
+    open.latency = settings.latency ?? 0;
+    const context = new AudioContext();
+    open.context = context;
+    await context.audioWorklet.addModule(workletUrl);
+    signal.throwIfAborted();
+    const node = new AudioWorkletNode(context, "t3-pcm-listen", { channelCount: 1 });
+    open.node = node;
+    node.port.onmessage = ({ data }: MessageEvent<ListenMessage>) => receive(open, data);
+    post({ t: "gate", open: gateOpen, gen });
+    context.createMediaStreamSource(media).connect(node);
+    // The processor emits silence, keeping the graph active without microphone playback.
+    node.connect(context.destination);
+    await context.resume();
+    signal.throwIfAborted();
+    navigator.mediaDevices.addEventListener("devicechange", open.onDeviceChange);
+  }
+
+  // Samples reach the graph `latency` after capture, so those just after now were heard before it.
+  const markFloor = () => {
+    if (session) session.floor = sampleOf(session, now());
+  };
 
   const capture: ConversationCapture = {
     async open(listener, { gated }) {
@@ -443,6 +482,8 @@ export function createBrowserConversationCapture(input: {
         previousMin: Infinity,
         windowStart: -Infinity,
         fedGen: -1,
+        floor: 0,
+        onDeviceChange: () => input.onDeviceChange(),
       };
       session = open;
       gateOpen = !gated;
@@ -452,29 +493,12 @@ export function createBrowserConversationCapture(input: {
         const microphoneId = await input.getMicrophoneId();
         signal.throwIfAborted();
         open.media = await awaitMicrophone(microphoneId, signal, PROCESSING);
-        // Chromium reports input latency; Safari and Firefox do not.
-        const settings: MediaTrackSettings & { latency?: number } =
-          open.media.getAudioTracks()[0]?.getSettings() ?? {};
-        open.latency = settings.latency ?? 0;
-        const context = new AudioContext();
-        open.context = context;
-        await context.audioWorklet.addModule(workletUrl);
-        signal.throwIfAborted();
-        const node = new AudioWorkletNode(context, "t3-pcm-listen", { channelCount: 1 });
-        open.node = node;
-        node.port.onmessage = ({ data }: MessageEvent<ListenMessage>) => receive(open, data);
-        post({ t: "gate", open: gateOpen, gen });
-        context.createMediaStreamSource(open.media).connect(node);
-        // The processor emits silence, keeping the graph active without microphone playback.
-        node.connect(context.destination);
-        await context.resume();
-        signal.throwIfAborted();
-        navigator.mediaDevices.addEventListener("devicechange", input.onDeviceChange);
       } catch (error) {
         teardown(open);
         if (session === open) session = null;
         throw error;
       }
+      void startGraph(open).catch(() => teardown(open));
     },
     async close() {
       const open = session;
@@ -482,11 +506,13 @@ export function createBrowserConversationCapture(input: {
       if (open) teardown(open);
     },
     setGate(open) {
+      if (open && !gateOpen) markFloor();
       gateOpen = open;
       bump();
       post({ t: "gate", open, gen });
     },
     cut() {
+      markFloor();
       bump();
       post({ t: "cut", gen });
     },
@@ -499,7 +525,9 @@ export function createBrowserConversationCapture(input: {
     const owner = session;
     const id = ++nextId;
     const handsFree = start.kind === "onset";
-    const from = handsFree ? start.preRollStart : sampleOf(owner, start.at);
+    const from = handsFree
+      ? Math.max(start.preRollStart, owner?.floor ?? 0)
+      : sampleOf(owner, start.at);
     const abort = new AbortController();
     const delivered = Promise.withResolvers<number>();
     void delivered.promise.catch(() => undefined);
@@ -520,6 +548,9 @@ export function createBrowserConversationCapture(input: {
     let heardSpeech = false;
     let energyEnd: { readonly endSample: number; readonly voicedMs: number } | null = null;
     let fedThrough = from;
+    let refused: Promise<void> | null = null; // a socket closed for batch; its slot frees on close
+    let heardThrough = from; // the end of the last tick, the clock busy retries wait on
+    let wake: (PromiseWithResolvers<void> & { readonly at: number }) | null = null;
 
     const canSend = () => !done && input.hasAudioConsent();
     const send = (command: ListenCommand) => {
@@ -550,6 +581,7 @@ export function createBrowserConversationCapture(input: {
       chunks = [];
       send({ t: "cancel", id });
       delivered.reject(cancelled());
+      wake?.reject(cancelled());
     };
     const fail = () => {
       if (done) return;
@@ -571,17 +603,18 @@ export function createBrowserConversationCapture(input: {
     const enterFallback = () => {
       if (fallback) return;
       fallback = true;
-      if (heardSpeech) listener.speechStart();
+      if (heardSpeech) listener.speechStart("fallback");
       fallbackEnd();
     };
     const pushEnergy = (frame: EnergyFrame) => {
       if (!endpointer || frame.sample < fedThrough) return;
       fedThrough = frame.sample + frame.samples;
       const event = endpointer.push(frame);
-      if (event?.kind === "speech" && !heardSpeech) {
+      if (event?.kind === "speech") {
+        energyEnd = null;
+        if (!heardSpeech && fallback) listener.speechStart("fallback");
         heardSpeech = true;
-        if (fallback) listener.speechStart();
-      } else if (event?.kind === "end" && !energyEnd) {
+      } else if (event?.kind === "end") {
         energyEnd = event;
         if (fallback) fallbackEnd();
       }
@@ -594,6 +627,7 @@ export function createBrowserConversationCapture(input: {
 
     const utterance: ActiveUtterance = {
       id,
+      owner,
       pcm(sample, pcm) {
         if (done) return;
         base ??= sample;
@@ -607,6 +641,8 @@ export function createBrowserConversationCapture(input: {
       tick(tick, live) {
         if (done) return;
         if (!input.hasAudioConsent()) return fail();
+        heardThrough = tick.sample + tick.samples;
+        if (wake && heardThrough >= wake.at) wake.resolve();
         if (sealed === null && !capped && tick.sample + tick.samples >= limit) {
           capped = true;
           listener.capped({ endSample: limit });
@@ -627,6 +663,24 @@ export function createBrowserConversationCapture(input: {
       // Queued audio past the cut never leaves; what already left the environment discards.
       if (socket && accepted && !endpointed && base !== null) socket.trim(sealed - base);
       send({ t: "end", id, through: sealed });
+    };
+
+    // Retries a transient busy slot on capture time, which runs in hidden tabs too.
+    const upload = async (target: ConversationDestination, pcm: Float32Array<ArrayBuffer>) => {
+      for (let retry = 0; ; retry++) {
+        try {
+          return await target.transcribe(pcm, abort.signal, canSend);
+        } catch (error) {
+          const busy = isVoiceTranscriptionError(error) && error.code === "busy";
+          if (!busy || retry >= UPLOAD_BUSY_RETRIES) throw error;
+          wake = Object.assign(Promise.withResolvers<void>(), {
+            at: heardThrough + (UPLOAD_BUSY_RETRY_MS * LISTEN_RATE) / 1000,
+          });
+          await wake.promise;
+          wake = null;
+          if (!canSend()) throw cancelled();
+        }
+      }
     };
 
     return {
@@ -653,6 +707,7 @@ export function createBrowserConversationCapture(input: {
             if (code === "busy") return ready.resolve("busy");
             // An environment that cannot endpoint this stream: no audio has left, so batch it.
             if (code === "unavailable") {
+              refused = socket?.closed ?? null;
               socket = null;
               batch = true;
               enterFallback();
@@ -666,6 +721,7 @@ export function createBrowserConversationCapture(input: {
               // Without Silero no audio is sent: the fallback ends a local recording instead.
               if (!enabled) {
                 socket?.cancel();
+                refused = socket?.closed ?? null;
                 socket = null;
                 batch = true;
                 enterFallback();
@@ -675,7 +731,7 @@ export function createBrowserConversationCapture(input: {
               }
               ready.resolve("ok");
             },
-            onSpeechStart: () => listener.speechStart(),
+            onSpeechStart: () => listener.speechStart("server"),
             onEndpoint({ endSample, voicedMs }) {
               endpointed = true;
               chunks = [];
@@ -702,16 +758,18 @@ export function createBrowserConversationCapture(input: {
           if (socket && !batch) {
             feed();
             if (base === null) socket.cancel();
-            else text = await socket.finish();
+            // The environment holds no endpoint of its own after losing Silero.
+            else text = await socket.finishThrough(through - base);
           } else if (base !== null && through > base) {
             const pcm = new Float32Array(through - base);
             for (const chunk of chunks)
               if (chunk.sample < through)
                 pcm.set(chunk.pcm.subarray(0, through - chunk.sample), chunk.sample - base);
             chunks = [];
+            await refused;
             if (!canSend()) throw cancelled();
             uploading = true;
-            text = await target.transcribe(pcm, abort.signal, canSend);
+            text = await upload(target, pcm);
           }
           // The grant may have changed while the transcriber worked with no tick in between.
           if (!canSend()) throw cancelled();

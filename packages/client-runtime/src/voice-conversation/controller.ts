@@ -78,8 +78,8 @@ export interface UtteranceTranscript {
 }
 
 export interface UtteranceListener {
-  /** Speech confirmed: the server's speech-start, or the fallback endpoint's sustained onset. */
-  speechStart(): void;
+  /** Speech confirmed by the server's Silero, or by the fallback endpoint's sustained onset. */
+  speechStart(by: "server" | "fallback"): void;
   endpoint(endpoint: { readonly endSample: number; readonly voicedMs: number }): void;
   noSpeech(): void;
   capped(at: { readonly endSample: number }): void; // terminal: `maxMs` reached
@@ -195,6 +195,7 @@ interface Current {
   utterance: Utterance | null;
   stage: "hearing" | "transcribing";
   heard: boolean;
+  confirmed: boolean; // by Silero: only its speech-start outweighs a fallback's voiced estimate
   released: boolean; // held only: a sealed hold's text waits for release
   endSample: number | null; // set once an endpoint or cap bounds the audio
   transcript: UtteranceTranscript | null;
@@ -471,7 +472,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
           if (current === entry) stream(entry, retries + 1);
         });
       },
-      () => failed(entry),
+      // A failed attempt may still hold the audio it staged and its consent subscription.
+      () => abandon(entry, true, entry.heard),
     );
   }
 
@@ -486,6 +488,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       utterance: null,
       stage: "hearing",
       heard: mode === "held",
+      confirmed: false,
       released: false,
       endSample: null,
       transcript: null,
@@ -496,9 +499,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     // A hold from a closed gate opens it before its audio is asked for.
     sync();
     entry.utterance = deps.utterances.open(start, {
-      speechStart() {
+      speechStart(by) {
         if (current !== entry) return;
         entry.heard = true;
+        if (by === "server") entry.confirmed = true;
         // Only set in duplex: half-duplex capture is closed while anything plays.
         entry.bargeIn?.();
         emit();
@@ -506,7 +510,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       endpoint({ endSample, voicedMs }) {
         if (current !== entry || mode === "held" || entry.stage !== "hearing") return;
         // Silero's confirmation outlives a fallback that took over after it.
-        if (entry.heard || voicedMs >= MIN_VOICED_MS) {
+        if (entry.confirmed || voicedMs >= MIN_VOICED_MS) {
           entry.heard = true;
           return finish(entry, { sample: endSample });
         }

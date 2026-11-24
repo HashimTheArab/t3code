@@ -155,8 +155,10 @@ export type EndpointingStream = {
     ReadonlyArray<EndpointerEvent | { readonly type: "endpointing-lost" }>,
     SpeechError
   >;
-  /** Transcribes audio up to the endpoint, or everything received without one. */
-  readonly finish: Effect.Effect<string, SpeechError | CloudSpeechError | ServerSettingsError>;
+  /** Transcribes audio up to the endpoint and `endSample`, or everything received without them. */
+  readonly finish: (
+    endSample?: number,
+  ) => Effect.Effect<string, SpeechError | CloudSpeechError | ServerSettingsError>;
 };
 
 export class SpeechService extends Context.Service<
@@ -1059,17 +1061,18 @@ const make = Effect.gen(function* () {
         }
         return events;
       }),
-      finish: Effect.suspend(() => {
-        const total = byteLength / 4;
-        const pcm = new Float32Array(Math.min(cutoff ?? total, total));
-        let offset = 0;
-        for (const chunk of received) {
-          if (offset >= pcm.length) break;
-          pcm.set(chunk.subarray(0, pcm.length - offset), offset);
-          offset += chunk.length;
-        }
-        return pcm.length === 0 ? Effect.succeed("") : utterance(pcm);
-      }),
+      finish: (endSample) =>
+        Effect.suspend(() => {
+          const total = byteLength / 4;
+          const pcm = new Float32Array(Math.min(cutoff ?? total, endSample ?? total, total));
+          let offset = 0;
+          for (const chunk of received) {
+            if (offset >= pcm.length) break;
+            pcm.set(chunk.subarray(0, pcm.length - offset), offset);
+            offset += chunk.length;
+          }
+          return pcm.length === 0 ? Effect.succeed("") : utterance(pcm);
+        }),
     };
     return stream;
   });

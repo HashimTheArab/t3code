@@ -368,7 +368,7 @@ async function harness(
       h.pass(100);
       const utterance = h.onset()!;
       utterance.streams[0]!.resolve("ok");
-      utterance.events.speechStart();
+      utterance.events.speechStart("server");
       utterance.events.endpoint({ endSample: h.pass(voicedMs), voicedMs });
       return utterance;
     },
@@ -559,6 +559,36 @@ describe("conversation filters", () => {
   });
 
   it.each([
+    ["the fallback's own onset", "fallback", false],
+    ["Silero's speech-start", "server", true],
+  ] as const)(
+    "a short fallback endpoint after %s is transcribed only when Silero confirmed",
+    async (_label, by, kept) => {
+      const h = await harness();
+      h.pass(100);
+      const utterance = h.onset()!;
+      utterance.streams[0]!.resolve("ok");
+      utterance.events.speechStart(by);
+      utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200 });
+
+      expect(utterance.cancelled).toBe(!kept);
+      expect(h.state().notice?.kind ?? null).toBe(kept ? null : "too-short");
+      expect(h.state().status).toEqual({ kind: kept ? "transcribing" : "listening" });
+    },
+  );
+
+  it("a stream attempt that rejects cancels its utterance, so nothing it staged outlives it", async () => {
+    const h = await harness();
+    h.pass(100);
+    const utterance = h.onset()!;
+    utterance.streams[0]!.reject(new Error("no ticket"));
+    await utterance.streams[0]!.promise.catch(() => undefined);
+
+    expect(utterance.cancelled).toBe(true);
+    expect(h.capture.log).toEqual(["utterance", "cut", "rearm"]);
+  });
+
+  it.each([
     ["a hallucination-like phrase", "Thank you", ["Thank you"], null],
     ["an empty transcript", "", [], "empty"],
     ["a cancel phrase", "cancel", [], "cancel-phrase"],
@@ -632,7 +662,7 @@ describe("conversation pipeline", () => {
     h.pass(100);
     const third = h.onset()!;
     third.streams[0]!.resolve("ok");
-    third.events.speechStart();
+    third.events.speechStart("server");
     h.pass(100);
     expect(h.onset()).toBeNull(); // still hearing
     expect(third.ends).toEqual([]);
@@ -681,7 +711,7 @@ describe("conversation pipeline", () => {
     h.pass(100);
     const failing = h.onset()!;
     failing.streams[0]!.resolve("ok");
-    failing.events.speechStart();
+    failing.events.speechStart("server");
     h.pass(200);
     const duringFailed = h.clock;
     h.pass(100);
@@ -782,7 +812,7 @@ describe("conversation request gate", () => {
       h.pass(100);
       const utterance = h.onset()!;
       utterance.streams[0]!.resolve("ok");
-      utterance.events.speechStart();
+      utterance.events.speechStart("server");
       if (stage === "transcribing")
         utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 600 });
       h.pass(100);
@@ -818,7 +848,7 @@ describe("conversation request gate", () => {
     h.pass(100);
     const follower = h.onset()!;
     follower.streams[0]!.resolve("ok");
-    follower.events.speechStart();
+    follower.events.speechStart("server");
     await h.settle(0, { kind: "failed", committed: "unknown" });
     await h.finish(follower, "second");
     h.controller.updateThread(idle({ pendingRequest: true, hasMessage: (id) => id === "m1" }));
@@ -900,7 +930,7 @@ describe("spoken send ledger", () => {
     h.pass(100);
     const hearing = h.onset()!;
     hearing.streams[0]!.resolve("ok");
-    hearing.events.speechStart();
+    hearing.events.speechStart("server");
     // The server accepted the command; the socket closed before its response.
     await h.settle(0, { kind: "failed", committed: "unknown" });
 
@@ -1158,7 +1188,7 @@ describe("conversation lifecycle", () => {
       "an open utterance",
       (h) => {
         h.pass(100);
-        h.onset()!.events.speechStart();
+        h.onset()!.events.speechStart("server");
       },
       (h) => h.utterances[0]!.events.noSpeech(),
     ],
@@ -1253,7 +1283,7 @@ describe("conversation lifecycle", () => {
     h.pass(100);
     const utterance = handsFree ? h.onset()! : (h.controller.hold.start(), h.utterances[0]!);
     utterance.streams[0]!.resolve("ok");
-    utterance.events.speechStart();
+    utterance.events.speechStart("server");
     h.pass(500);
     h.controller.mute(true);
 
@@ -1568,7 +1598,7 @@ describe("conversation speech", () => {
     h.pass(100);
     const utterance = h.onset()!;
     utterance.streams[0]!.resolve("ok");
-    if (confirmed) utterance.events.speechStart();
+    if (confirmed) utterance.events.speechStart("server");
     return utterance;
   }
 
@@ -1599,7 +1629,7 @@ describe("conversation speech", () => {
     [
       "a cancel phrase",
       async (h, utterance) => {
-        utterance.events.speechStart();
+        utterance.events.speechStart("server");
         utterance.events.endpoint({ endSample: h.pass(800), voicedMs: 800 });
         await h.finish(utterance, "never mind");
       },
@@ -1607,7 +1637,7 @@ describe("conversation speech", () => {
     [
       "a hallucination at the utterance cap",
       async (h, utterance) => {
-        utterance.events.speechStart();
+        utterance.events.speechStart("server");
         utterance.events.capped({ endSample: h.pass(60_000) });
         await h.finish(utterance, "Thanks for watching!");
       },
@@ -1684,7 +1714,7 @@ describe("conversation speech", () => {
       const fallback = label.startsWith("a fallback");
       if (!fallback) utterance.streams[0]!.resolve("ok");
       expect(speaking.signal.aborted).toBe(false);
-      utterance.events.speechStart();
+      utterance.events.speechStart("server");
       expect(speaking.signal.aborted).toBe(true);
 
       if (fallback) utterance.streams[0]!.resolve("ok");
@@ -1705,7 +1735,7 @@ describe("conversation speech", () => {
     utterance.streams[0]!.resolve("ok");
     await h.played(); // "Done." ends before the server confirms speech
     h.controller.threadEvents([answer("run-2", "Second.")]);
-    utterance.events.speechStart();
+    utterance.events.speechStart("server");
 
     utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500 });
     await h.finish(utterance, "stop");
