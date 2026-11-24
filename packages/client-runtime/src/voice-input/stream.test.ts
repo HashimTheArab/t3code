@@ -199,17 +199,9 @@ it("sends no finish when cancelled after no speech", async () => {
 const finishes = (socket: TestSocket) =>
   socket.sent.filter((frame) => frame === '{"type":"finish"}').length;
 
-it("refuses a ready that does not confirm cloud transcription before sending audio", async () => {
-  const { socket, calls, stream } = converse(new Float32Array([0.1]), { cloud: router });
-  socket.receive({ type: "ready", endpointing: true });
-  await expect(stream.finish()).rejects.toThrow("Unexpected speech stream response.");
-  expect(socket.sent).toEqual([]);
-  expect(calls).toEqual([]);
-});
-
 it("uploads a cloud utterance only when finish is called after the endpoint", async () => {
   const { socket, stream } = converse(new Float32Array([0.1]), { cloud: router });
-  socket.receive({ type: "ready", endpointing: true, cloud: true });
+  socket.receive({ type: "ready", endpointing: true });
   socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
   socket.receive({ type: "update", revision: 1, text: null });
   expect(finishes(socket)).toBe(0);
@@ -233,7 +225,7 @@ it.each([
     onEndpoint: () => (revoke ? (allowed = false) : cancel()),
   });
   cancel = stream.cancel;
-  socket.receive({ type: "ready", endpointing: true, cloud: true });
+  socket.receive({ type: "ready", endpointing: true });
   socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
   const final = stream.finish();
   socket.receive({ type: "update", revision: 1, text: null });
@@ -268,7 +260,7 @@ it("fails on disconnect and times out stalled inference", async () => {
     await vi.advanceTimersByTimeAsync(120_000);
     await expect(third.stream.finish()).rejects.toThrow("stopped responding");
     const cloud = converse(undefined, { cloud: router });
-    cloud.socket.receive({ type: "ready", endpointing: true, cloud: true });
+    cloud.socket.receive({ type: "ready", endpointing: true });
     const uploading = cloud.stream.finish();
     expect(finishes(cloud.socket)).toBe(1);
     await vi.advanceTimersByTimeAsync(120_000);

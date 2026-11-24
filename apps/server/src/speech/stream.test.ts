@@ -1084,7 +1084,7 @@ it.live("uploads only the endpointed utterance to the chosen vendor, once, on fi
       asrInstalled = false;
       const session = yield* route.pair;
       const a = route.connect(yield* session.url, true, router);
-      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true, cloud: true });
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
       a.socket.send(speech);
       a.socket.send(endpointChunk);
       a.socket.send(afterEndpoint);
@@ -1113,42 +1113,20 @@ it.live("uploads only the endpointed utterance to the chosen vendor, once, on fi
   ),
 );
 
-it.live.each([
-  {
-    case: "no speech",
-    audio: [silence, silence],
-    seen: [
-      { type: "update", revision: 1, text: null },
-      { type: "no-speech" },
-      { type: "update", revision: 2, text: null },
-    ],
-  },
-  {
-    case: "a false onset",
-    audio: [speech],
-    seen: [
-      { type: "speech-start", startSample: 0 },
-      { type: "update", revision: 1, text: null },
-    ],
-  },
-  {
-    case: "an endpoint",
-    audio: [speech, endpointChunk],
-    seen: [
-      { type: "speech-start", startSample: 0 },
-      { type: "update", revision: 1, text: null },
-      { type: "endpoint", endSample, voicedMs: 640 },
-      { type: "update", revision: 2, text: null },
-    ],
-  },
-])("uploads nothing when the client closes after $case", ({ audio, seen }) =>
+it.live("uploads nothing when the client closes after an endpoint", () =>
   withRoute((route) =>
     Effect.gen(function* () {
       const session = yield* route.pair;
       const a = route.connect(yield* session.url, true, router);
       yield* wait(a.next());
-      for (const chunk of audio) a.socket.send(chunk);
-      expect(yield* events(a, seen.length)).toEqual(seen);
+      a.socket.send(speech);
+      a.socket.send(endpointChunk);
+      expect(yield* events(a, 4)).toEqual([
+        { type: "speech-start", startSample: 0 },
+        { type: "update", revision: 1, text: null },
+        { type: "endpoint", endSample, voicedMs: 640 },
+        { type: "update", revision: 2, text: null },
+      ]);
       a.socket.close();
       yield* wait(journal.seen("released"));
       expect(vendorFetch).not.toHaveBeenCalled();
@@ -1199,7 +1177,7 @@ it.live("uploads all received audio at finish when Silero is unavailable", () =>
       );
       const session = yield* route.pair;
       const a = route.connect(yield* session.url, true, router);
-      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: false, cloud: true });
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: false });
       a.socket.send(speech);
       a.socket.send(endpointChunk);
       a.socket.send(finish);

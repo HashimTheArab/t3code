@@ -84,7 +84,6 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
           Effect.logInfo("live transcription refused while speech is busy", { cause }).pipe(
             Effect.andThen(fail("Speech transcription is busy. Try again in a moment.", "busy")),
           ),
-        // The same text batch cloud transcription reports.
         CloudSpeechError: (cause) =>
           Effect.logInfo("cloud transcription failed", { cause }).pipe(
             Effect.andThen(fail(cause.message)),
@@ -127,15 +126,18 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
             conversation = yield* speech
               .startEndpointingStream(
                 options,
-                vendor && ((pcm) => cloud.transcribe(vendor.provider, pcm, options, vendor.model)),
+                vendor &&
+                  ((pcm) =>
+                    cloud.transcribe(
+                      vendor.provider,
+                      new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength),
+                      options,
+                      vendor.model,
+                    )),
               )
               .pipe(Scope.provide(streamScope));
             cloudStream = vendor !== undefined;
-            yield* send({
-              type: "ready",
-              endpointing: conversation.endpointing,
-              ...(cloudStream ? { cloud: true as const } : {}),
-            });
+            yield* send({ type: "ready", endpointing: conversation.endpointing });
             return;
           }
           stream = yield* speech.startStream(command.options).pipe(Scope.provide(streamScope));

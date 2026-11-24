@@ -141,7 +141,7 @@ export type SpeechStream = {
 
 /** Replaces the local engine for an endpointing stream's one transcription. */
 export type UtteranceTranscriber = (
-  pcm: Uint8Array,
+  pcm: Float32Array,
 ) => Effect.Effect<string, SpeechError | CloudSpeechError | ServerSettingsError>;
 
 /** Conversation-mode stream: Silero scores audio as it arrives; ASR runs once, in `finish`. */
@@ -1005,10 +1005,12 @@ const make = Effect.gen(function* () {
   ) {
     yield* requireSupported;
     yield* holdSlot("streaming transcription");
-    let settings: SettingsSnapshot | undefined;
-    if (!transcribe) {
-      settings = yield* readSettings("streaming transcription");
+    let utterance = transcribe;
+    if (!utterance) {
+      const settings = yield* readSettings("streaming transcription");
       yield* installedModelPath(selectedModel(settings));
+      // A Silero failure in this stream must not repeat inside the batch engine.
+      utterance = (pcm) => transcribePcm(pcm, options, settings, session !== undefined);
     }
     let session = yield* acquireVadSession();
     let scoring: LoadedVad | undefined;
@@ -1066,10 +1068,7 @@ const make = Effect.gen(function* () {
           pcm.set(chunk.subarray(0, pcm.length - offset), offset);
           offset += chunk.length;
         }
-        if (pcm.length === 0) return Effect.succeed("");
-        if (transcribe) return transcribe(new Uint8Array(pcm.buffer));
-        // A Silero failure in this stream must not repeat inside the batch engine.
-        return transcribePcm(pcm, options, settings!, session !== undefined);
+        return pcm.length === 0 ? Effect.succeed("") : utterance(pcm);
       }),
     };
     return stream;

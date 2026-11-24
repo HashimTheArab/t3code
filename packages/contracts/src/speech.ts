@@ -357,11 +357,7 @@ export const SpeechStreamCommand = Schema.Union([
         model: Schema.optionalKey(CloudSpeechModelId),
       }),
     ),
-  }).check(
-    Schema.makeFilter((start) =>
-      start.cloud && !start.endpointing ? "Cloud streaming requires endpointing." : true,
-    ),
-  ),
+  }),
   Schema.Struct({ type: Schema.Literal("finish") }),
 ]);
 
@@ -372,12 +368,8 @@ export const SpeechStreamText = Schema.Struct({
 export type SpeechStreamText = typeof SpeechStreamText.Type;
 
 export const SpeechStreamEvent = Schema.Union([
-  // `endpointing` and `cloud` answer a start that asked for them; absent means off.
-  Schema.Struct({
-    type: Schema.Literal("ready"),
-    endpointing: Schema.optionalKey(Schema.Boolean),
-    cloud: Schema.optionalKey(Schema.Literal(true)),
-  }),
+  // `endpointing` answers a start that asked for it; absent means off.
+  Schema.Struct({ type: Schema.Literal("ready"), endpointing: Schema.optionalKey(Schema.Boolean) }),
   // Sample positions count from the stream's first received sample.
   Schema.Struct({ type: Schema.Literal("speech-start"), startSample: Schema.Int }),
   Schema.Struct({ type: Schema.Literal("endpoint"), endSample: Schema.Int, voicedMs: Schema.Int }),

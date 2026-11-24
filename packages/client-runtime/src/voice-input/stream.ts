@@ -128,9 +128,6 @@ export function openSpeechStream(input: {
       switch (message.type) {
         case "ready":
           if (isReady) throw translatableError(msg("Unexpected speech stream response."));
-          // A server that ignored `cloud` would transcribe locally.
-          if (cloud && message.cloud !== true)
-            throw translatableError(msg("Unexpected speech stream response."));
           isReady = true;
           clearTimeout(timer);
           // An older server omits the field.
