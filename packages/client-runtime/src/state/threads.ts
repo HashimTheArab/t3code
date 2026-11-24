@@ -71,10 +71,7 @@ const THREAD_SUBSCRIPTION_RETRY_DELAY = "250 millis";
 
 const threadEventObservers = new Map<string, Set<(applied: AppliedThreadEvent) => void>>();
 
-/**
- * Calls `observer` for each event the owning scope applies, before a batch publishes as one
- * state; snapshots, cached data and history pages are not events. Returns the unsubscribe.
- */
+/** Calls `observer` per applied event before its batch publishes; snapshots are not events. */
 export function observeThreadEvents(
   ref: { readonly environmentId: EnvironmentIdType; readonly threadId: ThreadIdType },
   observer: (applied: AppliedThreadEvent) => void,
@@ -674,7 +671,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       resumeCache === undefined || resumeCache.owner === owner
         ? threadEventObservers.get(threadKey({ environmentId, threadId }))
         : undefined;
-    const observerFailures: unknown[] = [];
+    let observerFailure: unknown;
     const result = yield* SubscriptionRef.modify(
       state,
       (current): readonly [EventApplyResult, EnvironmentThreadState] => {
@@ -698,7 +695,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             try {
               observer(event);
             } catch (error) {
-              observerFailures.push(error);
+              observerFailure ??= error;
             }
           }
         }
@@ -707,9 +704,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       },
     );
 
-    if (observerFailures.length > 0) {
+    if (observerFailure !== undefined) {
       yield* Effect.logWarning("A thread event observer failed.").pipe(
-        Effect.annotateLogs({ environmentId, threadId, error: String(observerFailures[0]) }),
+        Effect.annotateLogs({ environmentId, threadId, error: String(observerFailure) }),
       );
     }
     if (result._tag === "delete") {

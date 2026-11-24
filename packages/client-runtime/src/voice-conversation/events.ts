@@ -28,19 +28,10 @@ export type VoiceThreadEvent =
 export interface ThreadEventReducer {
   /** Each applied event, from `observeThreadEvents`: the only path that speaks or ends a run. */
   event(applied: AppliedThreadEvent): ReadonlyArray<VoiceThreadEvent>;
-  /**
-   * A published view and its state's sequence, for requests the events have not covered: the
-   * view at the start and a snapshot after a reconnect. Views that are not live are ignored.
-   */
-  view(
-    view: ThreadStructure,
-    source: { readonly live: boolean; readonly sequence: number },
-  ): ReadonlyArray<VoiceThreadEvent>;
+  /** A live view and its sequence, for requests no event covered: the first view or a snapshot. */
+  view(view: ThreadStructure, sequence: number): ReadonlyArray<VoiceThreadEvent>;
   childApprovals(approvals: ReadonlyArray<ChildThreadApproval>): ReadonlyArray<VoiceThreadEvent>;
-  /**
-   * The latest short summary of a pending request, or undefined once it cleared. Read when the
-   * announcement plays: an approval's card lands after the request that opened the gate.
-   */
+  /** Read when the announcement plays: an approval's card can land after its request. */
   requestSummary(key: string): string | null | undefined;
 }
 
@@ -80,11 +71,7 @@ function changed<T>(previous: ReadonlyArray<T>, next: ReadonlyArray<T>): T[] {
   return entries;
 }
 
-/**
- * The run's answers as a folded timeline keeps them: every final_answer reply, the last reply of
- * a superseded attempt that finished before it was superseded, and the run's last completed
- * non-async top-level reply. Oldest first.
- */
+/** The run's answers as a folded timeline keeps them, oldest first. */
 export function runAnswerItems<View extends ThreadStructure>(
   view: View,
   runId: RunId,
@@ -189,38 +176,22 @@ const isRequestItem = (item: ThreadStructureTurnItem) =>
  * applied event completes it after live data showed it active; requests are diffed by key.
  */
 export function createThreadEventReducer(): ThreadEventReducer {
-  const active = new Set<RunId>();
-  const ended = new Set<RunId>();
+  const active = new Set<RunId>(); // seen active in a live event
   const screened = new Set<TurnItemId>();
-  const secrets = new Map<TurnItemId, string | null>();
-  let scannedRuns: ReadonlyArray<Run> | null = null;
   let own = new Map<string, string | null>();
   let children = new Map<string, string | null>();
   let announced = new Map<string, string | null>();
   let covered = -Infinity; // the last sequence whose requests are known
 
-  // Runs a snapshot or history page brought in: active ones count only from live data.
-  function scanRuns(runs: ReadonlyArray<Run>, live: boolean) {
-    if (runs === scannedRuns) return;
-    for (const run of runs) {
-      if (ended.has(run.id)) continue;
-      if (ACTIVE.has(run.status)) {
-        if (live) active.add(run.id);
-      } else if (ENDED.has(run.status) && active.delete(run.id)) ended.add(run.id);
-    }
-  }
-
+  // Runs this event moved from active to ended; a replayed end counts only if live data saw it.
   function endedRuns(previous: ThreadStructure, next: ThreadStructure, live: boolean): Run[] {
-    scanRuns(previous.runs, live);
-    scannedRuns = next.runs;
     const finished: Run[] = [];
     for (const run of changed(previous.runs, next.runs).reverse()) {
-      if (ended.has(run.id)) continue;
       if (ACTIVE.has(run.status)) {
         if (live) active.add(run.id);
-      } else if (ENDED.has(run.status) && active.delete(run.id)) {
-        ended.add(run.id);
-        finished.push(run);
+      } else if (ENDED.has(run.status) && (active.delete(run.id) || live)) {
+        const old = previous.runs.find((entry) => entry.id === run.id);
+        if (old !== undefined && ACTIVE.has(old.status)) finished.push(run);
       }
     }
     return finished;
@@ -236,14 +207,12 @@ export function createThreadEventReducer(): ThreadEventReducer {
       ...pending.userInputs.map(
         (input) => [`request:${input.requestId}`, summarize(input.questions[0]?.question)] as const,
       ),
-      ...[...secrets].map(([id, label]) => [`secret:${id}`, label] as const),
+      ...view.turnItems.flatMap((item) =>
+        item.type === "secret_request" && item.secretStatus === "pending"
+          ? [[`secret:${item.id}`, summarize(item.label)] as const]
+          : [],
+      ),
     ]);
-  }
-
-  function trackSecret(item: ThreadStructureTurnItem) {
-    if (item.type !== "secret_request") return;
-    if (item.secretStatus === "pending") secrets.set(item.id, summarize(item.label));
-    else secrets.delete(item.id);
   }
 
   function diffRequests(): VoiceThreadEvent[] {
@@ -273,7 +242,6 @@ export function createThreadEventReducer(): ThreadEventReducer {
       const events: VoiceThreadEvent[] = [];
       const items = changed(previous.turnItems, projection.turnItems).reverse();
       for (const item of items) {
-        trackSecret(item);
         if (
           item.type === "dynamic_tool" &&
           item.status === "completed" &&
@@ -298,11 +266,9 @@ export function createThreadEventReducer(): ThreadEventReducer {
       }
       return events;
     },
-    view(view, { live, sequence }) {
-      if (!live || sequence <= covered) return [];
+    view(view, sequence) {
+      if (sequence <= covered) return [];
       covered = sequence;
-      secrets.clear();
-      for (const item of view.turnItems) trackSecret(item);
       setOwnRequests(view);
       return diffRequests();
     },

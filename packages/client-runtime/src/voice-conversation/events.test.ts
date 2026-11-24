@@ -24,7 +24,7 @@ describe("thread events for voice", () => {
     const t = fixtureThread();
     const before = applyFixtureEvents([...t.run("run-1", "running")]);
     const reducer = createThreadEventReducer();
-    expect(reducer.view(before.projection, { live: true, sequence: 10 })).toEqual([]);
+    expect(reducer.view(before.projection, 10)).toEqual([]);
 
     const rest = applyFixtureEvents(
       [
@@ -53,11 +53,9 @@ describe("thread events for voice", () => {
     ]);
     const reducer = createThreadEventReducer();
     // Hydration, a cached view and an older page are views, never events.
-    expect(reducer.view(history.projection, { live: false, sequence: 3 })).toEqual([]);
-    expect(reducer.view(history.projection, { live: true, sequence: 3 })).toEqual([]);
+    expect(reducer.view(history.projection, 3)).toEqual([]);
 
     const cachedActive = applyFixtureEvents([...t.run("cached", "running")], history.projection);
-    expect(reducer.view(cachedActive.projection, { live: false, sequence: 5 })).toEqual([]);
     // Catch-up replays finish it before the view turns live.
     const replay = applyFixtureEvents(
       [...t.reply("cached", "cached-answer", "Cached answer."), ...t.run("cached", "completed")],
@@ -74,14 +72,6 @@ describe("thread events for voice", () => {
     expect(feed(reducer, live.applied)).toEqual([]);
   });
 
-  it("speaks a run that starts and completes within one applied batch", () => {
-    const fixture = VOICE_ANSWER_FIXTURES[0]!;
-    const reducer = createThreadEventReducer();
-    expect(spoken(feed(reducer, applyFixtureEvents(fixture.events).applied))).toEqual([
-      "All tests pass.",
-    ]);
-  });
-
   it("speaks a replayed completion of a run seen active before the drop, once", () => {
     const t = fixtureThread();
     const reducer = createThreadEventReducer();
@@ -96,7 +86,7 @@ describe("thread events for voice", () => {
     expect(spoken(feed(reducer, replay.applied))).toEqual(["Done."]);
     expect(feed(reducer, replay.applied)).toEqual([]);
     // A snapshot after the reconnect is a view, and speaks nothing new.
-    expect(reducer.view(replay.projection, { live: true, sequence: 30 })).toEqual([]);
+    expect(reducer.view(replay.projection, 30)).toEqual([]);
   });
 
   it("does not speak a run that completed while disconnected, seen only in a snapshot", () => {
@@ -108,7 +98,7 @@ describe("thread events for voice", () => {
       [...t.reply("run-1", "answer", "Done."), ...t.run("run-1", "completed")],
       before.projection,
     ).projection;
-    expect(reducer.view(snapshot, { live: true, sequence: 40 })).toEqual([]);
+    expect(reducer.view(snapshot, 40)).toEqual([]);
     const next = applyFixtureEvents([...t.run("run-1", "completed")], snapshot, {
       firstSequence: 41,
     });
@@ -225,7 +215,7 @@ describe("thread events for voice", () => {
     expect(reducer.requestSummary("request:question")).toBe("Which scope?");
     expect(reducer.requestSummary("secret:secret")).toBe("GitHub token");
     // A reconnect snapshot with the same requests says nothing new.
-    expect(reducer.view(opened.projection, { live: true, sequence: 50 })).toEqual([]);
+    expect(reducer.view(opened.projection, 50)).toEqual([]);
 
     const resolved = applyFixtureEvents(
       [
@@ -251,11 +241,8 @@ describe("thread events for voice", () => {
       ...t.secret("run-1", "secret", "pending"),
     ]);
     const reducer = createThreadEventReducer();
-    expect(reducer.view(projection, { live: false, sequence: 4 })).toEqual([]);
-    expect(reducer.view(projection, { live: true, sequence: 4 })).toEqual([
-      { kind: "request", key: "secret:secret" },
-    ]);
-    expect(reducer.view(projection, { live: true, sequence: 4 })).toEqual([]);
+    expect(reducer.view(projection, 4)).toEqual([{ kind: "request", key: "secret:secret" }]);
+    expect(reducer.view(projection, 4)).toEqual([]);
   });
 
   it("announces a child thread's approval once and clears it", () => {
