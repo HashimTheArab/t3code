@@ -425,7 +425,9 @@ it("a voice send and a queued edit never overlap, and an unknown send outlives t
   await expect.element(edit).toBeDisabled();
   await startListening(app.devices);
   await vi.waitFor(() => expect(voice()?.state?.gate).toContain("send-unknown"));
-  voice()!.dismiss(voice()!.sends[0]!.id);
+  // The dev console is an entry point too, so it offers the way out of an unknown send.
+  const [unknown] = window.t3dev!.voice.sends();
+  window.t3dev!.voice.dismiss(unknown!.id);
   await vi.waitFor(() => expect(voice()?.state?.gate).toEqual([]));
 
   await edit.click();

@@ -105,6 +105,8 @@ export function DevReplayHost() {
         end: () => devVoiceConversation()?.end(),
         headphones: (on) => devVoiceConversation()?.headphones(on),
         state: () => devVoiceConversation()?.state ?? null,
+        sends: () => devVoiceConversation()?.sends ?? [],
+        dismiss: (id) => devVoiceConversation()?.dismiss(id),
         marks: voiceTiming,
       },
     };

@@ -1,6 +1,6 @@
 /// <reference types="vite-plus/client" />
 
-import type { ConversationState } from "@t3tools/client-runtime/voice-conversation";
+import type { ConversationState, SpokenSendItem } from "@t3tools/client-runtime/voice-conversation";
 import type { DesktopBridge, ThreadId } from "@t3tools/contracts";
 
 import type { voiceTiming } from "./speech/useVoiceConversation";
@@ -38,6 +38,10 @@ declare global {
         readonly end: () => void;
         readonly headphones: (on: boolean) => void;
         readonly state: () => ConversationState | null;
+        /** The open thread's spoken sends; an unknown one gates voice and queued edits. */
+        readonly sends: () => ReadonlyArray<SpokenSendItem>;
+        /** Releases an unknown or unsent send without sending anything. */
+        readonly dismiss: (id: string) => void;
         readonly marks: typeof voiceTiming;
       };
     };
