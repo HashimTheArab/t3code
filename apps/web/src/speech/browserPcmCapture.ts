@@ -12,6 +12,7 @@ import {
 import {
   type openSpeechStream,
   type SpeechStreamEndpointing,
+  VoiceBusyError,
   VoiceTranscriptionError,
   type PreparedVoiceTranscription,
   type VoiceRecorder,
@@ -20,13 +21,25 @@ import {
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
 import * as Schema from "effect/Schema";
-import { requestMicrophone } from "./requestMicrophone";
+import { requestMicrophone, requestVoiceLock, type VoiceLock } from "./requestMicrophone";
 import type { ListenCommand, ListenMessage } from "./pcmWorklet";
 import workletUrl from "./pcmWorklet.ts?worker&url";
 import { msg } from "gt-react";
 import { m } from "../i18n/messages";
 
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
+
+// The origin's voice lock before any microphone: a lock granted after abort is never kept.
+async function takeVoiceLock(signal: AbortSignal): Promise<VoiceLock | null> {
+  const lock = await requestVoiceLock(signal);
+  if (lock === "held") throw new VoiceBusyError();
+  if (lock === "unsupported") return null;
+  if (signal.aborted) {
+    lock.release();
+    signal.throwIfAborted();
+  }
+  return lock;
+}
 
 // An unanswered prompt rejects at once on abort; a stream granted later is stopped.
 function awaitMicrophone(
@@ -77,6 +90,7 @@ export function createBrowserPcmCapture(
   let signal: AbortSignal | undefined;
   let stopAcceptingAudio: (() => void) | undefined;
   let feed: ((pcm: Float32Array) => void) | undefined;
+  let voiceLock: VoiceLock | null = null; // held from the microphone request until cleanup
   let stopped:
     | { readonly resolve: () => void; readonly reject: (error: Error) => void }
     | undefined;
@@ -97,6 +111,8 @@ export function createBrowserPcmCapture(
     stopAcceptingAudio?.();
     stopAcceptingAudio = undefined;
     feed = undefined;
+    voiceLock?.release();
+    voiceLock = null;
     input.onLevel(0);
   };
 
@@ -111,11 +127,20 @@ export function createBrowserPcmCapture(
       if (recordingUri) URL.revokeObjectURL(recordingUri);
       recordingUri = null;
       chunks = [];
-      const microphoneId = await input.getMicrophoneId();
-      captureSignal.throwIfAborted();
-      const captured = await awaitMicrophone(microphoneId, captureSignal);
+      voiceLock?.release();
+      voiceLock = await takeVoiceLock(captureSignal);
+      let captured: MediaStream;
+      try {
+        const microphoneId = await input.getMicrophoneId();
+        captureSignal.throwIfAborted();
+        captured = await awaitMicrophone(microphoneId, captureSignal);
+      } catch (error) {
+        cleanupCapture(); // a microphone that never opened keeps no lock
+        throw error;
+      }
       if (captureSignal.aborted) {
         captured.getTracks().forEach((track) => track.stop());
+        cleanupCapture();
         captureSignal.throwIfAborted();
       }
       stream = captured;
@@ -296,6 +321,7 @@ type Tick = Extract<ListenMessage, { t: "tick" }>;
 class OpenCapture {
   readonly abort = new AbortController();
   readonly onset = createOnsetGate(LISTEN_RATE);
+  lock: VoiceLock | null = null;
   media?: MediaStream;
   context?: AudioContext;
   node?: AudioWorkletNode;
@@ -405,6 +431,7 @@ export function createBrowserConversationCapture(input: {
   }
 
   function teardown(open: OpenCapture) {
+    open.lock?.release(); // also a lock assigned after an earlier teardown aborted its open
     if (open.abort.signal.aborted) return;
     open.abort.abort();
     if (active?.owner === open) active.cancel();
@@ -455,6 +482,8 @@ export function createBrowserConversationCapture(input: {
       bump();
       const signal = open.abort.signal;
       try {
+        // Taken after the gate is recorded: a setGate while it waits still decides the graph.
+        open.lock = await takeVoiceLock(signal);
         const microphoneId = await input.getMicrophoneId();
         signal.throwIfAborted();
         open.media = await awaitMicrophone(microphoneId, signal, PROCESSING);
