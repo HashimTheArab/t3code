@@ -212,16 +212,18 @@ export function resolveTranscriptCommit(
   };
 }
 
-type VoiceInputSession = {
-  abandoned: boolean;
+/** The in-tab voice microphone lock: dictation and a conversation never hold it together. */
+export type VoiceSession = {
+  abandoned: boolean; // releasing: a dictation start waits for `released` instead of failing
   readonly released: Promise<void>;
   readonly release: () => void;
 };
 
-let activeSession: VoiceInputSession | null = null;
+let activeSession: VoiceSession | null = null;
 let activeTranscriptionOperation: Promise<unknown> | null = null;
 
-function acquireSession(): VoiceInputSession | null {
+/** Returns null while another owner holds the lock. */
+export function acquireVoiceSession(): VoiceSession | null {
   if (activeSession) return null;
   let release!: () => void;
   const released = new Promise<void>((resolve) => {
@@ -232,7 +234,7 @@ function acquireSession(): VoiceInputSession | null {
   return token;
 }
 
-function releaseSession(token: VoiceInputSession | null): void {
+export function releaseVoiceSession(token: VoiceSession | null): void {
   if (token && activeSession === token) {
     activeSession = null;
     token.release();
@@ -297,7 +299,7 @@ export class VoiceInputController {
   private readonly dependencies: VoiceInputControllerDependencies;
   private state: VoiceInputState = IDLE_STATE;
   private operationToken = 0;
-  private sessionToken: VoiceInputSession | null = null;
+  private sessionToken: VoiceSession | null = null;
   private transcription: PreparedVoiceTranscription | null = null;
   private liveTranscription: Promise<{ text: string | null } | { error: unknown }> | null = null;
   private transcriptionAbortController: AbortController | null = null;
@@ -341,7 +343,7 @@ export class VoiceInputController {
       );
       return;
     }
-    let sessionToken: VoiceInputSession | null = null;
+    let sessionToken: VoiceSession | null = null;
     const operationToken = ++this.operationToken;
     this.setState({ phase: "preparing", error: null, errorAction: null });
 
@@ -354,7 +356,7 @@ export class VoiceInputController {
         await previousSession.released;
         if (!this.isCurrent(operationToken)) return;
       }
-      sessionToken = acquireSession();
+      sessionToken = acquireVoiceSession();
       if (!sessionToken) {
         this.setError(
           this.text(msg("Another voice recording is already active.")),
@@ -732,7 +734,7 @@ export class VoiceInputController {
     this.recordingUri = null;
     this.deleteOwnedRecordings();
     await this.releaseAudioSession();
-    releaseSession(this.sessionToken);
+    releaseVoiceSession(this.sessionToken);
     this.sessionToken = null;
     this.capturedDraft = null;
     this.transcription = null;
