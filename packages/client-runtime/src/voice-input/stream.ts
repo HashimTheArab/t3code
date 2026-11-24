@@ -5,6 +5,7 @@ import { VoiceTranscriptionError } from "./transcription.ts";
 import {
   type CloudSpeechModelId,
   type CloudSpeechProvider,
+  SPEECH_SAMPLE_RATE,
   SPEECH_STREAM_MAX_CHUNK_BYTES,
   SPEECH_STREAM_MAX_QUEUED_BYTES,
   SpeechStreamEvent,
@@ -14,6 +15,8 @@ import {
 import * as Schema from "effect/Schema";
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
+// Conversation audio waits in the socket window; a larger chunk adds directly to endpoint latency.
+const ENDPOINTING_CHUNK_BYTES = (SPEECH_SAMPLE_RATE * 4) / 10;
 
 /** Conversation mode: the environment finds the end of the utterance and transcribes it once. */
 export interface SpeechStreamEndpointing {
@@ -48,6 +51,7 @@ export function openSpeechStream(input: {
 }) {
   const endpointing = input.endpointing;
   const cloud = endpointing?.cloud;
+  const chunkBytes = endpointing ? ENDPOINTING_CHUNK_BYTES : SPEECH_STREAM_MAX_CHUNK_BYTES;
   input.signal.throwIfAborted();
   const socket = (input.createSocket ?? ((url) => new WebSocket(url)))(input.url);
   let resolveFinal!: (text: string) => void;
@@ -60,6 +64,7 @@ export function openSpeechStream(input: {
   void final.catch(() => undefined);
   let queue: Uint8Array<ArrayBuffer>[] = [];
   let queuedBytes = 0;
+  let sentBytes = 0;
   const inFlight: number[] = [];
   let inFlightBytes = 0;
   let finishing = false;
@@ -92,25 +97,29 @@ export function openSpeechStream(input: {
     );
   };
   const abort = () => fail(translatableError(msg("Voice transcription was cancelled.")), false);
+  const revoked = () => fail(translatableError(msg("Voice consent was revoked.")));
+  // Consent is checked before each send, so a cancel between acknowledgements sends nothing more.
   const pump = () => {
     if (!isReady || closed || finishSent || (endpointed && !cloud)) return;
-    if (!input.canSend()) return fail(translatableError(msg("Voice consent was revoked.")));
     while (inFlight.length < 2 && queue.length) {
+      if (!input.canSend()) return revoked();
       const chunk = queue.shift()!;
       inFlight.push(chunk.byteLength);
       inFlightBytes += chunk.byteLength;
       queuedBytes -= chunk.byteLength;
+      sentBytes += chunk.byteLength;
       socket.send(chunk);
       armTimeout();
     }
     if (finishing && !queue.length && !inFlight.length) {
+      if (!input.canSend()) return revoked();
       finishSent = true;
       socket.send(JSON.stringify({ type: "finish" }));
       armTimeout();
     }
   };
   socket.addEventListener("open", () => {
-    if (!input.canSend()) return fail(translatableError(msg("Voice consent was revoked.")));
+    if (!input.canSend()) return revoked();
     if (!closed)
       socket.send(
         JSON.stringify({
@@ -123,7 +132,7 @@ export function openSpeechStream(input: {
   });
   socket.addEventListener("message", (event) => {
     if (closed) return;
-    if (!input.canSend()) return fail(translatableError(msg("Voice consent was revoked.")));
+    if (!input.canSend()) return revoked();
     try {
       const message = decodeEvent(event.data);
       switch (message.type) {
@@ -137,9 +146,16 @@ export function openSpeechStream(input: {
                 ...translatableMessage(msg("This environment cannot stream cloud transcription.")),
               }),
             );
+          // A server that predates endpointing omits the field and would transcribe as dictation.
+          if (endpointing && message.endpointing === undefined)
+            return fail(
+              new VoiceTranscriptionError({
+                code: "unavailable",
+                ...translatableMessage(msg("This environment cannot transcribe conversations.")),
+              }),
+            );
           isReady = true;
           clearTimeout(timer);
-          // An older server omits the field.
           endpointing?.onReady(message.endpointing === true);
           pump();
           break;
@@ -223,7 +239,7 @@ export function openSpeechStream(input: {
       let offset = 0;
       while (offset < bytes.length) {
         const tail = queue.at(-1);
-        const available = tail ? SPEECH_STREAM_MAX_CHUNK_BYTES - tail.byteLength : 0;
+        const available = tail ? chunkBytes - tail.byteLength : 0;
         if (tail && available > 0) {
           const appended = Math.min(available, bytes.length - offset);
           const merged = new Uint8Array(tail.byteLength + appended);
@@ -234,7 +250,7 @@ export function openSpeechStream(input: {
           offset += appended;
           continue;
         }
-        const chunk = bytes.slice(offset, offset + SPEECH_STREAM_MAX_CHUNK_BYTES);
+        const chunk = bytes.slice(offset, offset + chunkBytes);
         queue.push(chunk);
         queuedBytes += chunk.byteLength;
         offset += chunk.byteLength;
@@ -243,6 +259,19 @@ export function openSpeechStream(input: {
         pump();
       } catch {
         fail(translatableError(msg("Could not send microphone audio.")));
+      }
+    },
+    /** Drops queued audio past `through` samples from the stream's start; sent audio stays. */
+    trim: (through: number) => {
+      if (finishing) return;
+      let excess = queuedBytes - Math.max(0, through * 4 - sentBytes);
+      while (excess > 0 && queue.length) {
+        const tail = queue.at(-1)!;
+        const keep = Math.max(0, tail.byteLength - excess);
+        excess -= tail.byteLength - keep;
+        queuedBytes -= tail.byteLength - keep;
+        if (keep) queue[queue.length - 1] = tail.slice(0, keep);
+        else queue.pop();
       }
     },
     finish: () => {
@@ -254,6 +283,8 @@ export function openSpeechStream(input: {
       }
       return final;
     },
+    /** True once the environment holds the whole utterance and transcribes it without another send. */
+    dispatched: () => finishSent || (endpointed && !cloud),
     cancel: abort,
   };
 }
