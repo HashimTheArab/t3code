@@ -90,6 +90,7 @@ effectIt.live("rejects oversized chunked audio without invoking transcription", 
             Effect.succeed({ supported: false as const, reason: "test" }),
           transcribe,
           startStream: () => Effect.die("not used"),
+          startEndpointingStream: () => Effect.die("not used"),
           removeModel: () => Effect.succeed({ models: [] }),
         }),
       ),
@@ -331,6 +332,7 @@ effectIt.effect.each([
         updateModelUnloadTimeout: () => Effect.fail(error),
         transcribe,
         startStream: () => Effect.fail(error),
+        startEndpointingStream: () => Effect.fail(error),
         removeModel: () => Effect.fail(error),
       });
       const api = HttpApi.make("environment").add(EnvironmentVoiceHttpApi);

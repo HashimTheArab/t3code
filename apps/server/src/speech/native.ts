@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeSea from "node:sea";
 import type { SpeechStreamText } from "@t3tools/contracts";
 import { createSpeechAudio } from "./audio.ts";
+import { VAD_FRAME_SAMPLES } from "./endpointer.ts";
 
 // Inline the small child entry so the packaged CLI does not need a separate worker artifact.
 const entry = `
@@ -31,6 +32,12 @@ const newAudio = (filterSilence) => createSpeechAudio({
   frameSamples: 512, filterSilence, nativeStreaming,
   longForm: model.supports("long_form"), maxAudioMs: model.capabilities.maxAudioMs,
 });
+const loadVad = async (path) => {
+  vadModel = await speech.TranscribeModel.load(path, { backend: "cpu" });
+  if (vadModel.vadInfo.sampleRate !== 16000 || vadModel.vadInfo.frameSamples !== 512)
+    throw new Error("Unsupported Silero model frames.");
+  vad = vadModel.createVadSession({ nThreads: 1 });
+};
 const openAsr = async () => {
   if (nativeStreaming) {
     session = model.createSession();
@@ -48,12 +55,7 @@ const begin = async (message, live) => {
     (!nativeStreaming && !model.supports("long_form")));
   if (useVad) {
     try {
-      if (!vadModel) {
-        vadModel = await speech.TranscribeModel.load(message.vadPath, { backend: "cpu" });
-        if (vadModel.vadInfo.sampleRate !== 16000 || vadModel.vadInfo.frameSamples !== 512)
-          throw new Error("Unsupported Silero model frames.");
-        vad = vadModel.createVadSession({ nThreads: 1 });
-      }
+      if (!vadModel) await loadVad(message.vadPath);
       await vad.streamReset();
     } catch {
       vad?.dispose();
@@ -170,6 +172,17 @@ process.on("message", async (message) => {
       if (vad) await vad.streamReset();
       audio = undefined;
       process.send({ type: "t3-speech-reply", ok: true });
+    } else if (message.kind === "vad-load") {
+      speech = await loadSpeechModule(message.moduleUrl);
+      await loadVad(message.path);
+      process.send({ type: "t3-speech-reply", ok: true });
+    } else if (message.kind === "vad-reset") {
+      await vad.streamReset();
+      process.send({ type: "t3-speech-reply", ok: true });
+    } else if (message.kind === "vad-feed") {
+      const result = await vad.streamFeed(message.pcm);
+      process.send({ type: "t3-speech-reply", ok: true, firstFrame: result.firstFrame,
+        probs: Array.from(result.probs) });
     } else if (message.kind === "transcribe") {
       await begin(message, false);
       await feed(message.pcm, true);
@@ -199,6 +212,8 @@ type Reply = {
   readonly languages?: unknown;
   readonly revision?: number;
   readonly preview?: SpeechStreamText | null;
+  readonly firstFrame?: unknown;
+  readonly probs?: unknown;
 };
 
 // transcribe-cpp has an import-only export. Load its disk entry with require so
@@ -313,12 +328,8 @@ export async function loadNativeSpeechModel(
   }
 }
 
-async function loadNativeSpeechModelOnce(
-  path: string,
-  signal: AbortSignal,
-  moduleUrl?: string,
-  acceleration = "auto",
-) {
+/** Spawns the worker process; it serves one request at a time and is killed on abort or dispose. */
+function spawnSpeechWorker(signal: AbortSignal, cpuOnly: boolean) {
   signal.throwIfAborted();
   const child = NodeChildProcess.spawn(process.execPath, speechWorkerArgs("model"), {
     stdio: ["ignore", "ignore", "inherit", "ipc"],
@@ -327,7 +338,7 @@ async function loadNativeSpeechModelOnce(
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
       // Backend registration can initialize drivers even when model placement is CPU.
-      ...(acceleration === "cpu" ? { TRANSCRIBE_BACKENDS: "cpu" } : {}),
+      ...(cpuOnly ? { TRANSCRIBE_BACKENDS: "cpu" } : {}),
     },
   });
   let stopped = false;
@@ -385,6 +396,51 @@ async function loadNativeSpeechModelOnce(
     stop();
     await exited.promise;
   };
+  return { send, dispose, pending: () => pending?.promise };
+}
+
+/** Loads Silero alone in a CPU-only process; `feed` returns the probabilities of newly complete frames. */
+export async function loadNativeVad(path: string, signal: AbortSignal, moduleUrl?: string) {
+  const { send, dispose } = spawnSpeechWorker(signal, true);
+  try {
+    await send({ kind: "vad-load", path, moduleUrl });
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+  let fed = 0;
+  let frames = 0;
+  return {
+    reset: async () => {
+      await send({ kind: "vad-reset" });
+      fed = frames = 0;
+    },
+    feed: async (pcm: Float32Array) => {
+      fed += pcm.length;
+      const { firstFrame, probs } = await send({ kind: "vad-feed", pcm });
+      if (
+        firstFrame !== frames ||
+        !Array.isArray(probs) ||
+        frames + probs.length !== Math.floor(fed / VAD_FRAME_SAMPLES) ||
+        !probs.every(
+          (probability) => typeof probability === "number" && probability >= 0 && probability <= 1,
+        )
+      )
+        throw new Error("Invalid speech VAD response.");
+      frames += probs.length;
+      return probs as number[];
+    },
+    dispose,
+  };
+}
+
+async function loadNativeSpeechModelOnce(
+  path: string,
+  signal: AbortSignal,
+  moduleUrl?: string,
+  acceleration = "auto",
+) {
+  const { send, dispose, pending } = spawnSpeechWorker(signal, acceleration === "cpu");
   let loaded: Reply;
   try {
     loaded = await send({ kind: "load", path, moduleUrl, acceleration });
@@ -416,7 +472,7 @@ async function loadNativeSpeechModelOnce(
       return reply.text;
     },
     reset: async () => {
-      const inFlight = pending?.promise;
+      const inFlight = pending();
       if (inFlight) {
         let timeout: ReturnType<typeof setTimeout> | undefined;
         try {

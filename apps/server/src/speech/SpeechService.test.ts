@@ -49,6 +49,16 @@ const loadNative = vi.hoisted(() =>
     },
   ),
 );
+type FakeVad = {
+  reset: () => Promise<void>;
+  feed: (pcm: Float32Array) => Promise<number[]>;
+  dispose: () => Promise<void>;
+};
+const loadVad = vi.hoisted(() =>
+  vi.fn(async (_path: string, _signal: AbortSignal): Promise<FakeVad> => {
+    throw new Error("unset");
+  }),
+);
 const readyModels = vi.hoisted(() => new Set(["test-model", "fallback-model"]));
 const modelDefinitions = vi.hoisted(() => [
   {
@@ -84,6 +94,7 @@ const modelDefinitions = vi.hoisted(() => [
 ]);
 vi.mock("./native.ts", () => ({
   loadNativeSpeechModel: loadNative,
+  loadNativeVad: loadVad,
   listNativeSpeechGpuDevices: vi.fn(async () => [{ id: '["vulkan","gpu-1"]', name: "Test GPU" }]),
 }));
 vi.mock("./model.ts", () => ({
@@ -995,4 +1006,93 @@ it.effect("does not restart a stream cancelled while native finalization is pend
     expect(loadNative).toHaveBeenCalledOnce();
     expect(native.reset).toHaveBeenCalledOnce();
   }).pipe(Effect.provide(layer)),
+);
+
+const fakeVad = () => ({
+  reset: vi.fn(async () => {}),
+  feed: vi.fn(async (_pcm: Float32Array): Promise<number[]> => []),
+  dispose: vi.fn(async () => {}),
+});
+// Resolves `started` when called, then never settles; reports whether it was aborted.
+const hang = () => {
+  const started = Promise.withResolvers<void>();
+  let signal: AbortSignal | undefined;
+  return {
+    started: started.promise,
+    aborted: () => signal?.aborted === true,
+    run: (_path?: string, abort?: AbortSignal) => {
+      signal = abort;
+      started.resolve();
+      return new Promise<never>(() => {});
+    },
+  };
+};
+
+it.effect("reuses a healthy Silero worker and replaces one whose reset or load hangs", () =>
+  Effect.gen(function* () {
+    const speech = yield* SpeechService.SpeechService;
+    const endpointing = speech.startEndpointingStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS).pipe(
+      Effect.map((stream) => stream.endpointing),
+      Effect.scoped,
+    );
+    const first = fakeVad();
+    loadVad.mockResolvedValueOnce(first);
+    expect(yield* endpointing).toBe(true);
+    expect(yield* endpointing).toBe(true);
+    expect(loadVad).toHaveBeenCalledOnce();
+    expect(first.reset).toHaveBeenCalledOnce();
+
+    const reset = hang();
+    first.reset.mockImplementationOnce(reset.run);
+    const load = hang();
+    loadVad.mockImplementationOnce(load.run);
+    const starting = yield* endpointing.pipe(Effect.forkChild);
+    yield* Effect.promise(() => reset.started);
+    yield* TestClock.adjust("1 second");
+    expect(first.dispose).toHaveBeenCalledOnce();
+    yield* Effect.promise(() => load.started);
+    yield* TestClock.adjust("5 seconds");
+    expect(load.aborted()).toBe(true);
+    expect(yield* Fiber.join(starting)).toBe(false);
+    expect(native.begin).not.toHaveBeenCalled();
+    expect(loadNative).not.toHaveBeenCalled();
+
+    loadVad.mockResolvedValueOnce(fakeVad());
+    expect(yield* endpointing).toBe(true);
+    expect(loadVad).toHaveBeenCalledTimes(3);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("disposes a VAD-only cache on idle unload, and on shutdown when unload is off", () =>
+  Effect.gen(function* () {
+    const start = Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      yield* speech
+        .startEndpointingStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS)
+        .pipe(Effect.scoped);
+      return speech;
+    });
+    const idle = fakeVad();
+    loadVad.mockResolvedValueOnce(idle);
+    yield* Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      yield* speech.updateModelUnloadTimeout("min_2");
+      yield* start;
+      yield* TestClock.adjust(2 * 60_000 - 1);
+      expect(idle.dispose).not.toHaveBeenCalled();
+      yield* TestClock.adjust(1);
+      expect(idle.dispose).toHaveBeenCalledOnce();
+    }).pipe(Effect.provide(layer));
+
+    const kept = fakeVad();
+    loadVad.mockResolvedValueOnce(kept);
+    yield* Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      yield* speech.updateModelUnloadTimeout("never");
+      yield* start;
+      yield* TestClock.adjust("1 hour");
+      expect(kept.dispose).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(layer));
+    expect(kept.dispose).toHaveBeenCalledOnce();
+  }),
 );

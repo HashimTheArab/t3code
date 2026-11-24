@@ -5,7 +5,7 @@ import * as NodePath from "node:path";
 
 import { expect, it } from "vite-plus/test";
 
-import { loadNativeSpeechModel } from "./native.ts";
+import { loadNativeSpeechModel, loadNativeVad } from "./native.ts";
 
 const fixture = (transcribe: string, maxAudioMs = 0, supportsVocabulary = false) =>
   `data:text/javascript,${encodeURIComponent(`export const TranscribeModel = { load: async () => ({ capabilities: { supportsStreaming: false, maxAudioMs: ${maxAudioMs}, languages: ["en-US", "de-DE"] }, supports: (feature) => feature === "vocabulary" && ${supportsVocabulary}, transcribe: ${transcribe} }) };`)}`;
@@ -373,3 +373,64 @@ it("preserves withheld audio on VAD failure while keeping ASR failures distinct"
     await model.dispose();
   }
 });
+
+// Scores each complete 512-sample frame by its first sample; `fault` corrupts one reply.
+const vadOnlyFixture = (fault = "none") =>
+  `data:text/javascript,${encodeURIComponent(`
+    export const TranscribeModel = { load: async (path, options) => {
+      if (options.backend !== "cpu" || process.env.TRANSCRIBE_BACKENDS !== "cpu") throw new Error("VAD must use CPU");
+      return { vadInfo: { sampleRate: 16000, frameSamples: 512 }, createVadSession: ({ nThreads }) => {
+        if (nThreads !== 1) throw new Error("VAD thread count");
+        let pending = []; let at = 0;
+        return { streamReset: async () => { pending = []; at = 0; }, streamFeed: async pcm => {
+          pending.push(...pcm);
+          const firstFrame = at; const probs = [];
+          while (pending.length >= 512) { probs.push(pending[0]); pending.splice(0, 512); at++; }
+          const fault = ${JSON.stringify(fault)};
+          if (fault === "short") probs.pop();
+          if (fault === "long") probs.push(0);
+          if (fault === "nan") probs[0] = NaN;
+          if (fault === "high") probs[0] = 1.5;
+          return { firstFrame: fault === "first" ? firstFrame + 1 : firstFrame, probs: Float32Array.from(probs) };
+        } };
+      } };
+    } };
+  `)}`;
+
+const ramp = (frames: number) =>
+  Float32Array.from({ length: frames * 512 }, (_, index) => Math.floor(index / 512) / 8);
+
+it("scores whole Silero frames across uneven feeds and restarts numbering on reset", async () => {
+  const vad = await loadNativeVad("vad.gguf", new AbortController().signal, vadOnlyFixture());
+  try {
+    const audio = ramp(6);
+    const scored: number[] = [];
+    let offset = 0;
+    for (const size of [700, 300, 1100, 1, 971]) {
+      scored.push(...(await vad.feed(audio.subarray(offset, offset + size))));
+      offset += size;
+    }
+    expect(scored).toEqual([0, 0.125, 0.25, 0.375, 0.5, 0.625]);
+    await vad.feed(new Float32Array(100));
+    await vad.reset();
+    expect(await vad.feed(ramp(2))).toEqual([0, 0.125]);
+  } finally {
+    await vad.dispose();
+  }
+});
+
+it.each(["short", "long", "nan", "high", "first"])(
+  "rejects a Silero reply with invalid frames (%s)",
+  async (fault) => {
+    const vad = await loadNativeVad(
+      "vad.gguf",
+      new AbortController().signal,
+      vadOnlyFixture(fault),
+    );
+    try {
+      await expect(vad.feed(ramp(3))).rejects.toThrow("Invalid speech VAD response.");
+    } finally {
+      await vad.dispose();
+    }
+  },
+);
