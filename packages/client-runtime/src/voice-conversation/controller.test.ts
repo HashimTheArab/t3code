@@ -1703,6 +1703,13 @@ describe("conversation lifecycle", () => {
     expect(h.onset()).not.toBeNull();
   });
 
+  it("a transcription host lost with the connection keeps the connection-lost reason", async () => {
+    const h = await harness();
+    h.controller.pause("connection-lost");
+    h.controller.pause("transcription-lost");
+    expect(h.status()).toEqual({ kind: "paused", reason: "connection-lost" });
+  });
+
   it("an edit suspends capture, drops speech already heard without sending it, and reopens when it closes", async () => {
     const h = await harness();
     h.pass(100);

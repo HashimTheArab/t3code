@@ -750,6 +750,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
     pause(reason) {
       if (ended()) return;
+      // The host usually drops with the connection; Resume must still wait for the new session.
+      if (phase.kind === "paused" && phase.reason === "connection-lost") return;
       phase = { kind: "paused", reason };
       dropCurrent();
       if (reason === "connection-lost") ledger.withdraw(threadId, { kind: "connection-lost" });
