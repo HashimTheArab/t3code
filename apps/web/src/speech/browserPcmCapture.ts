@@ -18,7 +18,7 @@ import {
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
 import * as Schema from "effect/Schema";
-import { type MicrophoneProcessing, requestMicrophone } from "./requestMicrophone";
+import { requestMicrophone } from "./requestMicrophone";
 import type { ListenCommand, ListenMessage } from "./pcmWorklet";
 import workletUrl from "./pcmWorklet.ts?worker&url";
 import { msg } from "gt-react";
@@ -30,7 +30,7 @@ const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
 function awaitMicrophone(
   microphoneId: string,
   signal: AbortSignal,
-  processing?: MicrophoneProcessing,
+  processing?: MediaTrackConstraints,
 ): Promise<MediaStream> {
   return new Promise<MediaStream>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
@@ -257,11 +257,12 @@ export function createBrowserPcmCapture(
 }
 
 const LISTEN_RATE = 16_000;
-const PROCESSING: MicrophoneProcessing = {
+// Stated explicitly: browser defaults differ, and so would the onset gate's levels.
+const PROCESSING = {
   echoCancellation: true,
   noiseSuppression: true,
   autoGainControl: true,
-};
+} satisfies MediaTrackConstraints;
 const ENERGY_FRAMES = 64; // ~1.3 s of ticks: covers the worklet's PCM pre-roll
 const CLOCK_WINDOW_MS = 2_000;
 // The environment frees its speech slot just after a refused socket closes.
@@ -284,12 +285,11 @@ type ConversationStream = ReturnType<typeof openSpeechStream>;
 export interface ConversationDestination {
   readonly locale: string;
   /** Hands-free only: an endpointing `/ws/voice` stream on a fresh ticket. */
-  readonly openStream?: (input: {
-    readonly signal: AbortSignal;
-    readonly canSend: () => boolean;
-    readonly onError: (error: Error) => void;
-    readonly endpointing: Omit<SpeechStreamEndpointing, "cloud">;
-  }) => Promise<ConversationStream>;
+  readonly openStream?: (
+    input: Pick<Parameters<typeof openSpeechStream>[0], "signal" | "canSend" | "onError"> & {
+      readonly endpointing: Omit<SpeechStreamEndpointing, "cloud">;
+    },
+  ) => Promise<ConversationStream>;
   /** `pcm`: 16 kHz float samples as bytes. */
   readonly transcribe: (
     pcm: Uint8Array,
@@ -312,7 +312,6 @@ class OpenCapture {
   private offset = 0; // controller-clock seconds minus graph seconds: the minimum of `mins`
   private mins = [Infinity, Infinity]; // per CLOCK_WINDOW_MS window: previous, current
   private windowStart = -Infinity;
-  fedGen = -1;
   floor = 0; // audio before this sample was captured while gated or before a cut
 
   constructor(
@@ -380,6 +379,7 @@ export function createBrowserConversationCapture(input: {
   const bump = () => {
     gen++;
     energy.length = 0;
+    session?.onset.reset();
   };
 
   function receive(open: OpenCapture, message: ListenMessage) {
@@ -399,10 +399,6 @@ export function createBrowserConversationCapture(input: {
         open.listener.frame(open.atOf(message.sample + message.samples));
         const live = message.live && message.gen === gen;
         if (live) {
-          if (open.fedGen !== gen) {
-            open.fedGen = gen;
-            open.onset.reset();
-          }
           if (energy.push(message) > ENERGY_FRAMES) energy.shift();
           const onset = open.onset.push(message);
           if (onset) open.listener.onset({ ...onset, at: open.atOf(onset.onsetSample) });
@@ -512,8 +508,7 @@ export function createBrowserConversationCapture(input: {
     let sealed: number | null = null;
     let destination: Promise<ConversationDestination> | null = null;
     let socket: ConversationStream | null = null;
-    let accepted = false;
-    let batch = !handsFree; // records locally and uploads once
+    let isReady = false; // the stream accepted endpointing; audio may leave
     let endpointed = false;
     let fallback = false;
     let uploading = false;
@@ -538,7 +533,7 @@ export function createBrowserConversationCapture(input: {
       );
     };
     const feed = () => {
-      if (!socket || !accepted || endpointed || batch) return;
+      if (!socket || !isReady || endpointed) return;
       for (const chunk of chunks) socket.feed(chunk.pcm);
       chunks = [];
     };
@@ -580,7 +575,6 @@ export function createBrowserConversationCapture(input: {
     const toBatch = (refusedBy: ConversationStream | null) => {
       if (refusedBy) refused = refusedBy.closed;
       socket = null;
-      batch = true;
       enterFallback();
     };
     const pushEnergy = (frame: EnergyFrame) => {
@@ -604,7 +598,7 @@ export function createBrowserConversationCapture(input: {
       sealed = "sample" in cut ? cut.sample : (owner?.sampleOf(cut.at) ?? 0);
       clip(sealed);
       // Queued audio past the cut never leaves; the finish's end bounds what already left.
-      if (socket && accepted && !endpointed && base !== null) socket.trim(sealed - base);
+      if (socket && isReady && !endpointed && base !== null) socket.trim(sealed - base);
       send({ t: "end", id, through: sealed });
     };
 
@@ -656,14 +650,14 @@ export function createBrowserConversationCapture(input: {
         destination ??= input.destination(handsFree ? "hands-free" : "held", abort.signal);
         const resolved = await destination;
         if (done) throw cancelled();
-        if (batch || !resolved.openStream) {
+        // Holds record locally and upload once.
+        if (!handsFree || !resolved.openStream) {
           toBatch(null);
           return "ok";
         }
         socket?.cancel();
         socket = null;
         const ready = Promise.withResolvers<"ok" | "busy">();
-        let isReady = false;
         const attempt = await resolved.openStream({
           signal: abort.signal,
           canSend,
@@ -677,15 +671,9 @@ export function createBrowserConversationCapture(input: {
             ready.resolve("ok");
           },
           endpointing: {
-            onReady(enabled) {
+            onReady() {
               isReady = true;
-              accepted = enabled;
-              // Without Silero no audio is sent: the fallback ends a local recording instead.
-              if (enabled) feed();
-              else {
-                socket?.cancel();
-                toBatch(socket);
-              }
+              feed();
               ready.resolve("ok");
             },
             onSpeechStart: () => listener.speechStart("server"),
@@ -712,7 +700,7 @@ export function createBrowserConversationCapture(input: {
           const target = destination && (await destination);
           if (done || !target) throw cancelled();
           let text = "";
-          if (socket && !batch) {
+          if (socket) {
             feed();
             if (base === null) socket.cancel();
             // The environment holds no endpoint of its own after losing Silero.

@@ -1,12 +1,7 @@
-/** Conversation capture states these explicitly: browser defaults differ, and so would its levels. */
-export type MicrophoneProcessing = Readonly<
-  Record<"echoCancellation" | "noiseSuppression" | "autoGainControl", boolean>
->;
-
 export async function requestMicrophone(
   microphoneId: string,
   signal?: AbortSignal,
-  processing?: MicrophoneProcessing,
+  processing?: MediaTrackConstraints,
 ): Promise<MediaStream> {
   const constraints = {
     audio: microphoneId
