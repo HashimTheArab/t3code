@@ -3089,6 +3089,7 @@
   "f9bebb0ec6c93680": "Apple Speech ist auf diesem Mac nicht verfügbar.",
   "4abe84fc6a824422": "Es ist keine Stimme auf dem Gerät installiert, daher werden Antworten als Untertitel angezeigt. Installiere speech-dispatcher und espeak-ng und starte dann neu, um sie zu hören.",
   "9b3e93113e7a1fec": "Es ist keine Stimme auf dem Gerät installiert, daher werden Antworten als Untertitel angezeigt. Füge in den Spracheinstellungen deines Systems eine Stimme hinzu, um sie zu hören.",
+  "5161f45d27ca2be7": "Keine Stimme auf dem Gerät spricht die Sprache des Gesprächs, daher werden Antworten als Untertitel angezeigt. Füge in den Spracheinstellungen deines Systems eine hinzu, um sie zu hören.",
   "14ff185a0153700e": "Kein Modell passt zu deiner Sprache. Wähle ein Modell oder ändere die Sprache in den Spracheingabe-Einstellungen.",
   "ff4cf071e91f7617": "Transkriptionsmodelle konnten nicht geladen werden. Prüfe die Verbindung und versuche es erneut.",
   "8fc9dbbfebef2a39": "Spracheingabe ist nicht verfügbar",

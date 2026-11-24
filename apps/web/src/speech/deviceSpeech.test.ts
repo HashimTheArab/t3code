@@ -209,20 +209,34 @@ describe("loadCaptionsOnlyNotice", () => {
       voice("Samantha", "en-US"),
     ]);
 
-    await expect(loadCaptionsOnlyNotice(new AbortController().signal)).resolves.toBeNull();
+    await expect(loadCaptionsOnlyNotice(english, new AbortController().signal)).resolves.toBeNull();
   });
 
   it("reports captions only when every voice is a network voice", async () => {
     const { loadCaptionsOnlyNotice } = await load();
     synthesis.installVoices([voice("Google US English", "en-US", { localService: false })]);
 
-    await expect(loadCaptionsOnlyNotice(new AbortController().signal)).resolves.toMatch(/captions/);
+    await expect(loadCaptionsOnlyNotice(english, new AbortController().signal)).resolves.toMatch(
+      /captions/,
+    );
+  });
+
+  it("reports a missing language, not a missing engine, when no installed voice speaks it", async () => {
+    const { loadCaptionsOnlyNotice } = await load();
+    synthesis.installVoices([voice("Samantha", "en-US")]);
+
+    const notice = await loadCaptionsOnlyNotice(
+      { id: null, language: "ja-JP" },
+      new AbortController().signal,
+    );
+
+    expect(notice).toMatch(/language/);
   });
 
   it("reports captions only when the engine never lists a voice", async () => {
     const { loadCaptionsOnlyNotice } = await load();
     vi.useFakeTimers();
-    const notice = loadCaptionsOnlyNotice(new AbortController().signal);
+    const notice = loadCaptionsOnlyNotice(english, new AbortController().signal);
 
     await vi.runAllTimersAsync();
 
@@ -252,5 +266,17 @@ describe("beginDeviceConversation", () => {
 
     end();
     expect(threadSoundsHeld(thread)).toBe(false);
+  });
+
+  it("skips priming speech when no installed voice is listed yet", async () => {
+    const { beginDeviceConversation } = await load();
+    synthesis.installVoices([voice("Google US English", "en-US", { localService: false })]);
+
+    beginDeviceConversation(thread)();
+    synthesis.installVoices([]);
+    beginDeviceConversation(thread)();
+
+    expect(audio.resumes).toBe(2);
+    expect(synthesis.spoken).toHaveLength(0);
   });
 });

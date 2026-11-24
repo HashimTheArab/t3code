@@ -3088,6 +3088,7 @@
   "f9bebb0ec6c93680": "O Apple Speech não está disponível neste Mac.",
   "4abe84fc6a824422": "Nenhuma voz está instalada no dispositivo, então as respostas aparecem como legendas. Instale speech-dispatcher e espeak-ng e reinicie para ouvi-las.",
   "9b3e93113e7a1fec": "Nenhuma voz está instalada no dispositivo, então as respostas aparecem como legendas. Adicione uma voz nas configurações de fala do sistema para ouvi-las.",
+  "5161f45d27ca2be7": "Nenhuma voz do dispositivo fala o idioma da conversa, então as respostas aparecem como legendas. Adicione uma nas configurações de fala do sistema para ouvi-las.",
   "14ff185a0153700e": "Nenhum modelo corresponde ao seu idioma. Escolha um modelo ou mude o idioma nas configurações de Voz.",
   "ff4cf071e91f7617": "Não foi possível carregar os modelos de transcrição. Verifique a conexão e tente novamente.",
   "8fc9dbbfebef2a39": "A entrada de voz não está disponível",

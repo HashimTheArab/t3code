@@ -102,11 +102,20 @@ function captionsOnlyNotice() {
       );
 }
 
-/** Returns null when an installed voice exists, else the captions-only notice naming what to install. */
-export async function loadCaptionsOnlyNotice(signal: AbortSignal): Promise<string | null> {
+/** Returns null when an installed voice speaks `voice`, else the captions-only notice saying why. */
+export async function loadCaptionsOnlyNotice(
+  voice: SpeechVoice,
+  signal: AbortSignal,
+): Promise<string | null> {
   const speech = synthesis();
-  const voices = speech === null ? [] : installedVoices(await loadVoices(speech, signal));
-  return voices.length === 0 ? captionsOnlyNotice() : null;
+  const voices = speech === null ? [] : await loadVoices(speech, signal);
+  if (installedVoices(voices).length === 0) return captionsOnlyNotice();
+  if (pickDeviceVoice(voices, voice) !== null) return null;
+  return m(
+    msg(
+      "No on-device voice speaks the conversation's language, so replies show as captions. Add one in your system's speech settings to hear them.",
+    ),
+  );
 }
 
 /**
@@ -116,11 +125,12 @@ export async function loadCaptionsOnlyNotice(signal: AbortSignal): Promise<strin
 export function beginDeviceConversation(thread: ScopedThreadRef) {
   unlockNotificationAudio();
   const speech = synthesis();
-  if (speech !== null) {
+  // Without a listed installed voice the engine would pick its default, which may be a network one.
+  const voice = speech === null ? undefined : installedVoices(speech.getVoices())[0];
+  if (speech !== null && voice) {
     const utterance = new SpeechSynthesisUtterance(" ");
     utterance.volume = 0;
-    const voice = installedVoices(speech.getVoices())[0];
-    if (voice) utterance.voice = voice;
+    utterance.voice = voice;
     speech.speak(utterance);
   }
   return holdThreadSounds(thread);

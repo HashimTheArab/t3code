@@ -3088,6 +3088,7 @@
   "f9bebb0ec6c93680": "Apple Speech n’est pas disponible sur ce Mac.",
   "4abe84fc6a824422": "Aucune voix n’est installée sur l’appareil, les réponses s’affichent donc en sous-titres. Installez speech-dispatcher et espeak-ng, puis redémarrez pour les entendre.",
   "9b3e93113e7a1fec": "Aucune voix n’est installée sur l’appareil, les réponses s’affichent donc en sous-titres. Ajoutez une voix dans les réglages vocaux de votre système pour les entendre.",
+  "5161f45d27ca2be7": "Aucune voix de l'appareil ne parle la langue de la conversation, les réponses s'affichent donc en sous-titres. Ajoutez-en une dans les réglages de synthèse vocale du système pour les entendre.",
   "14ff185a0153700e": "Aucun modèle ne correspond à votre langue. Choisissez un modèle ou changez de langue dans les paramètres Voix.",
   "ff4cf071e91f7617": "Impossible de charger les modèles de transcription. Vérifiez la connexion et réessayez.",
   "8fc9dbbfebef2a39": "La saisie vocale n’est pas disponible",
