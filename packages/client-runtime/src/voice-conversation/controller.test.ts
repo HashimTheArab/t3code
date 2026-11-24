@@ -113,7 +113,9 @@ async function harness(
     shared?: Shared;
     view?: ConversationThreadView;
     warm?: () => Promise<void>;
+    open?: () => void;
     close?: () => Promise<void>;
+    streamLog?: string[];
     log?: string[];
     name?: string;
   } = {},
@@ -133,6 +135,8 @@ async function harness(
     get closed() {
       return capture.closes > 0;
     },
+    live: false, // open and delivering a frame whenever time passes
+    silent: false,
     log: [] as Array<"cut" | "rearm">,
   };
   const utterances: FakeUtterance[] = [];
@@ -145,7 +149,9 @@ async function harness(
     view: options.view ?? idle(),
     capture: {
       open(next, { gated }) {
+        options.open?.();
         listener = next;
+        capture.live = true;
         capture.gatedAtOpen = gated;
         capture.opens++;
         sample = 0; // a fresh capture restarts its sample clock
@@ -153,6 +159,7 @@ async function harness(
       },
       close: () => {
         capture.closes++;
+        capture.live = false;
         options.log?.push(`${options.name}:close`);
         return options.close?.() ?? Promise.resolve();
       },
@@ -174,11 +181,13 @@ async function harness(
         utterances.push(utterance);
         return {
           stream() {
+            options.streamLog?.push("stream");
             const result = deferred<"ok" | "busy">();
             utterance.streams.push(result);
             return result.promise;
           },
           end(cut) {
+            options.streamLog?.push("end");
             const done = deferred<UtteranceTranscript>();
             utterance.ends.push({ cut, done });
             return done.promise;
@@ -215,6 +224,7 @@ async function harness(
   const advance = (to: number) => {
     sample += (to - clock) * 16;
     clock = to;
+    if (capture.live && !capture.silent) listener.frame();
   };
   const due = (until: number) =>
     timers.filter((timer) => timer.live && timer.at <= until).sort((a, b) => a.at - b.at)[0];
@@ -238,15 +248,16 @@ async function harness(
       const target = clock + ms;
       let timer = due(target);
       while (timer) {
-        timer.live = false;
-        advance(timer.at);
-        timer.run();
+        advance(timer.at); // its frame may cancel the timer
+        if (timer.live) {
+          timer.live = false;
+          timer.run();
+        }
         timer = due(target);
       }
       advance(target);
       return sample;
     },
-    frame: () => listener.frame(),
     /** Delivers an onset stamped now (or at `at`); returns the utterance it began, if any. */
     onset(onset: Partial<StampedOnset> = {}) {
       const before = utterances.length;
@@ -672,6 +683,27 @@ describe("conversation request gate", () => {
     expect(h.state().gate).toEqual(["request"]);
   });
 
+  it("a start on a live snapshot that confirms an unknown send and shows a request sends nothing queued behind it", async () => {
+    const shared = sharedLedger();
+    const seed = (text: string, n: number) =>
+      shared.ledger.begin(THREAD).send({
+        text,
+        messageId: MessageId.make(`seed${n}`),
+        commandId: CommandId.make(`seed${n}`),
+        dispatchMode: () => "auto",
+      });
+    seed("first", 1);
+    await shared.settle(0, { kind: "failed", committed: "unknown" });
+    seed("second", 2);
+
+    const h = await harness({
+      shared,
+      view: idle({ pendingRequest: true, hasMessage: (id) => id === "seed1" }),
+    });
+    expect(shared.submits).toHaveLength(1);
+    expect(h.items()).toEqual([["second", "unsent", "request"]]);
+  });
+
   it("a second start forgets the first's unsubmitted speech, so a confirming snapshot sends nothing", async () => {
     const shared = sharedLedger();
     const first = await harness({ shared });
@@ -1061,18 +1093,102 @@ describe("conversation lifecycle", () => {
 
   it("a frame source silent for 2 s pauses with microphone lost, and Resume reopens it", async () => {
     const h = await harness();
-    h.frame();
     h.pass(1500);
-    h.frame();
+    h.capture.silent = true;
     h.pass(1999);
     expect(h.status()).toEqual({ kind: "listening" });
     h.pass(1);
     expect(h.status()).toEqual({ kind: "paused", reason: "microphone-lost" });
     expect(h.capture.closes).toBe(1);
 
+    h.capture.silent = false;
     await h.controller.resume();
     expect(h.status()).toEqual({ kind: "listening" });
     expect(h.capture.opens).toBe(2);
+  });
+
+  it("a capture that never delivers a frame pauses with microphone lost and frees the lock, on start and on Resume", async () => {
+    const h = await harness();
+    h.capture.silent = true;
+    h.pass(9_999);
+    expect(h.status()).toEqual({ kind: "listening" });
+    h.pass(1);
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-lost" });
+    const typing = dictation();
+    await typing.start();
+    expect(typing.currentState.phase).toBe("recording");
+    await typing.stop();
+
+    await h.controller.resume();
+    expect(h.capture.opens).toBe(2);
+    h.pass(10_000);
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-lost" });
+    expect(h.capture.closes).toBe(2);
+  });
+
+  it("a capture that fails to open releases the voice session lock so a retry can start", async () => {
+    let fail = true;
+    const open = () => {
+      if (fail) throw new Error("NotAllowedError");
+    };
+    await expect(harness({ open })).rejects.toThrow("NotAllowedError");
+    const lock = acquireVoiceSession();
+    expect(lock).not.toBeNull();
+    releaseVoiceSession(lock);
+
+    fail = false;
+    const h = await harness({ open });
+    expect(h.status()).toEqual({ kind: "listening" });
+  });
+
+  it("warm() throwing synchronously still starts the conversation", async () => {
+    const h = await harness({
+      warm: () => {
+        throw new Error("no environment");
+      },
+    });
+    h.pass(100);
+    expect(h.onset()!.streams).toHaveLength(1);
+  });
+
+  it("Stop while Resume waits for standby's teardown keeps capture closed until the next Resume", async () => {
+    let released = Promise.resolve();
+    const teardown = deferred<void>();
+    const h = await harness({ close: () => released });
+    released = teardown.promise;
+    h.pass(5 * MINUTE);
+    expect(h.status()).toEqual({ kind: "standby", reason: "idle" });
+
+    const resuming = h.controller.resume();
+    h.controller.stop();
+    teardown.resolve();
+    await resuming;
+    expect(h.status()).toEqual({ kind: "paused", reason: "stopped" });
+    expect(h.capture.opens).toBe(1);
+
+    await h.controller.resume();
+    expect(h.status()).toEqual({ kind: "listening" });
+    expect(h.capture.opens).toBe(2);
+  });
+
+  it("a hold released while warm() is pending seals its audio only after it streams", async () => {
+    const warm = deferred<void>();
+    const streamLog: string[] = [];
+    const h = await harness({ warm: () => warm.promise, streamLog });
+    h.controller.hold.start();
+    h.pass(1000);
+    const releasedAt = h.clock;
+    h.controller.hold.release();
+    expect(streamLog).toEqual([]);
+
+    warm.resolve();
+    await warm.promise;
+    expect(streamLog).toEqual(["stream", "end"]);
+    const held = h.utterances[0]!;
+    expect(held.ends.map(({ cut }) => cut)).toEqual([{ at: releasedAt }]);
+    held.streams[0]!.resolve("ok");
+    await h.finish(held, "first hold");
+    expect(h.texts()).toEqual(["first hold"]);
   });
 
   it("a second start ends the first before it opens capture; end is idempotent and settles after release", async () => {

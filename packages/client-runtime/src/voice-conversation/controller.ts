@@ -25,6 +25,7 @@ const IDLE_STANDBY_MS = 5 * 60_000;
 const PRESENCE_MS = 30 * 60_000;
 const PRESENCE_SENDS = 10;
 const FRAMES_LOST_MS = 2_000;
+const FIRST_FRAME_MS = 10_000; // long enough for a permission prompt
 
 /** `at`: capture time of `onsetSample` on the controller's clock, not its delivery time. */
 export interface StampedOnset extends Onset {
@@ -164,6 +165,8 @@ interface Current {
   released: boolean; // held only: a sealed hold's text waits for release
   endSample: number | null; // set once an endpoint or cap bounds the audio
   transcript: UtteranceTranscript | null;
+  streamed: boolean;
+  cut: UtteranceCut | null; // a cut made before the stream started, sealed once it does
 }
 
 const hasWords = (text: string) => /[\p{L}\p{N}]/u.test(text);
@@ -211,6 +214,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   let armed = true;
   let warming: Promise<void> | null = null;
   let lastFrame = 0;
+  let framed = false; // the open capture delivered a frame
   let lastPresence = 0;
   let sends = 0; // hands-free sends since the last presence
   let stopIdle: (() => void) | null = null;
@@ -338,7 +342,13 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     entry.stage = "transcribing";
     if ("sample" in cut) entry.endSample = cut.sample;
     emit();
-    entry.utterance.end(cut).then(
+    // The destination seals only audio it was asked to stream.
+    if (entry.streamed) seal(entry, cut);
+    else entry.cut = cut;
+  }
+
+  function seal(entry: Current, cut: UtteranceCut) {
+    entry.utterance!.end(cut).then(
       (transcript) => {
         if (current !== entry) return;
         cutoff = Math.max(cutoff, transcript.endSample);
@@ -400,6 +410,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       released: false,
       endSample: null,
       transcript: null,
+      streamed: false,
+      cut: null,
     };
     current = entry;
     entry.utterance = deps.utterances.open(start, {
@@ -436,7 +448,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     });
     // Behind warm() in the destination's order, so the first utterance never meets a download.
     const go = () => {
-      if (current === entry) stream(entry, 0);
+      if (current !== entry) return;
+      entry.streamed = true;
+      stream(entry, 0);
+      if (entry.cut) seal(entry, entry.cut);
     };
     if (warming) warming.then(go, go);
     else go();
@@ -456,12 +471,30 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     sends = 0;
   }
 
+  // A warm-up that cannot even start must not hold up the first utterance.
+  function warm() {
+    let warmed: Promise<void>;
+    try {
+      warmed = deps.utterances.warm();
+    } catch {
+      return;
+    }
+    const settled = () => {
+      if (warming === warmed) warming = null;
+    };
+    warming = warmed;
+    warmed.then(settled, settled);
+  }
+
+  const lost = () => shut({ kind: "paused", reason: "microphone-lost" });
+
   function openMic() {
     const token = acquireVoiceSession();
     if (token === null) {
       phase = { kind: "paused", reason: "microphone-busy" };
       return emit();
     }
+    const from = phase;
     session = token;
     phase = { kind: "open" };
     cutoff = -Infinity; // a fresh capture may restart its sample clock
@@ -473,26 +506,35 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       () => lastPresence,
       () => shut({ kind: "standby", reason: "presence" }),
     );
-    const warmed = deps.utterances.warm();
-    const settled = () => {
-      if (warming === warmed) warming = null;
-    };
-    warming = warmed;
-    warmed.then(settled, settled);
+    framed = false;
+    stopFrames = deps.timer(FIRST_FRAME_MS, lost);
+    warm();
     gateOpen = handsFree();
-    capture.open(listener, { gated: !gateOpen });
+    try {
+      capture.open(listener, { gated: !gateOpen });
+    } catch (error) {
+      // Capture never opened, so nothing else would release the lock.
+      releaseVoiceSession(detach());
+      phase = from;
+      throw error;
+    }
     sync();
   }
 
-  // Releases the microphone, then the lock; a dictation start meanwhile waits for it.
-  function closeMic(): Promise<void> {
+  function detach(): VoiceSession | null {
     const token = session;
-    if (token === null) return closing;
     session = null;
     gateOpen = false;
     warming = null;
     for (const stop of [stopIdle, stopPresence, stopFrames]) stop?.();
     stopIdle = stopPresence = stopFrames = null;
+    return token;
+  }
+
+  // Releases the microphone, then the lock; a dictation start meanwhile waits for it.
+  function closeMic(): Promise<void> {
+    const token = detach();
+    if (token === null) return closing;
     token.abandoned = true;
     closing = capture
       .close()
@@ -530,16 +572,16 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     frame() {
       if (session === null) return;
       lastFrame = deps.now();
-      stopFrames ??= watch(
-        FRAMES_LOST_MS,
-        () => lastFrame,
-        () => shut({ kind: "paused", reason: "microphone-lost" }),
-      );
+      if (framed) return;
+      framed = true;
+      stopFrames?.();
+      stopFrames = watch(FRAMES_LOST_MS, () => lastFrame, lost);
     },
   };
 
   openMic();
   const unsubscribe = ledger.subscribe(sync);
+  if (requestOpen) ledger.withdraw(threadId);
   if (view.live) ledger.confirmSent(threadId, view.hasMessage);
   sync();
 
@@ -557,7 +599,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
     stop() {
       if (ended()) return;
-      if (phase.kind === "open") phase = { kind: "paused", reason: "stopped" };
+      // Even with capture closed: a fresh phase also cancels a Resume waiting on teardown.
+      phase = { kind: "paused", reason: "stopped" };
       dropCurrent();
       ledger.discard(threadId);
       sync();
@@ -574,11 +617,11 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     async resume() {
       if (ended()) return;
       touch();
-      if (phase.kind === "paused" && phase.reason === "stopped") {
-        phase = { kind: "open" };
+      if (phase.kind === "open") return;
+      if (session) {
+        phase = { kind: "open" }; // stopped with capture still open
         return sync();
       }
-      if (phase.kind === "open") return;
       const from = phase;
       await closing;
       if (phase === from) openMic();
