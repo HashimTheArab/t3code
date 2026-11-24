@@ -43,6 +43,7 @@ export {
 export { createOnsetGate, type EnergyFrame, type Onset, type OnsetGate } from "./onset.ts";
 export {
   isCancelPhrase,
+  isStopPhrase,
   isTranscriptionHallucination,
   type TranscriptLanguage,
 } from "./phrases.ts";

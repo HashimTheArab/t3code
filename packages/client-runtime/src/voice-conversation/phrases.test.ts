@@ -1,5 +1,6 @@
 import {
   isCancelPhrase,
+  isStopPhrase,
   isTranscriptionHallucination,
 } from "@t3tools/client-runtime/voice-conversation";
 import { describe, expect, it } from "vite-plus/test";
@@ -45,6 +46,10 @@ describe.each(Object.keys(PHRASES) as Array<keyof typeof PHRASES>)("%s phrases",
       expect(isTranscriptionHallucination(phrase, spoken)).toBe(false);
     }
     for (const bare of STOP_AND_WAIT[language]) expect(isCancelPhrase(bare)).toBe(true);
+    // Only a bare stop earns the hint that the composer's Stop stops the agent.
+    expect(isStopPhrase(STOP_AND_WAIT[language][0])).toBe(true);
+    expect(isStopPhrase(STOP_AND_WAIT[language][1])).toBe(false);
+    expect(isStopPhrase(PHRASES[language].cancel[0])).toBe(false);
     expect(isCancelPhrase(containsCancel)).toBe(false);
     expect(isCancelPhrase(instruction)).toBe(false);
   });

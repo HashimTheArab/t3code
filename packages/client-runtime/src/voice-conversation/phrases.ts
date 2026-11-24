@@ -242,6 +242,22 @@ const phraseSet = (phrases: ReadonlyArray<string>) => new Set(phrases.map(normal
 // Cancel phrases are short commands that are not ordinary words elsewhere, so every language
 // applies and a translated or auto-detected transcript still cancels.
 const CANCEL = phraseSet(Object.values(PHRASES).flatMap((entry) => entry.cancel));
+// The cancel phrases that mean stop: said alone, the user may have meant the agent.
+const STOP = phraseSet([
+  "stop",
+  "stopp",
+  "para",
+  "pare",
+  "alto",
+  "arrête",
+  "ストップ",
+  "止めて",
+  "멈춰",
+  "그만",
+  "стоп",
+  "停",
+  "停下",
+]);
 const HALLUCINATIONS = new Map(
   Object.entries(PHRASES).map(([language, entry]) => [language, phraseSet(entry.hallucinations)]),
 );
@@ -305,6 +321,11 @@ const primarySubtag = (tag: string) => tag.trim().toLowerCase().split(/[-_]/)[0]
 /** Whether the whole utterance is a cancel phrase, or a bare stop or wait said to interrupt audio. */
 export function isCancelPhrase(transcript: string): boolean {
   return CANCEL.has(normalizePhrase(transcript));
+}
+
+/** Whether the whole utterance is a bare stop, in any language. */
+export function isStopPhrase(transcript: string): boolean {
+  return STOP.has(normalizePhrase(transcript));
 }
 
 export interface TranscriptLanguage {
