@@ -32,6 +32,8 @@ describe("voiceStripPhase", () => {
         { kind: "transcribing" },
       ],
       [state({ speech: speaking, gate: ["request"] }), true, { kind: "speaking" }],
+      // A cue or the echo tail closes half-duplex capture without a spoken reply.
+      [state({ gate: ["playback"] }), false, { kind: "speaking" }],
       [state({ gate: ["send-unknown", "request"] }), true, { kind: "request" }],
       [state({ gate: ["editing"] }), false, { kind: "editing" }],
       [state({ gate: ["send-unknown"] }), false, { kind: "send-unknown" }],
@@ -83,17 +85,35 @@ describe("the last voice message", () => {
   it("is sent once a confirmed send takes it out of the ledger, or queued behind a run", () => {
     const sending = [item("a")];
     const last = followLastSpoken(null, sending, 0);
-    expect(lastSpokenDelivery(last, sending, 0, [])).toEqual({ kind: "sending" });
+    expect(lastSpokenDelivery(last, sending, [])).toEqual({ kind: "sending" });
     const after = followLastSpoken(last, [], 1);
-    expect(after).toBe(last);
-    expect(lastSpokenDelivery(after, [], 1, [])).toEqual({ kind: "sent" });
+    expect(lastSpokenDelivery(after, [], [])).toEqual({ kind: "sent" });
+    expect(followLastSpoken(after, [], 1)).toBe(after);
     const queuedRun = { userMessageId: MessageId.make("message-a"), status: "queued" as const };
-    expect(lastSpokenDelivery(after, [], 1, [queuedRun])).toEqual({ kind: "queued" });
+    expect(lastSpokenDelivery(after, [], [queuedRun])).toEqual({ kind: "queued" });
   });
 
   it("shows nothing for one that left without a confirmed send, such as after Stop", () => {
     const last = followLastSpoken(null, [item("a")], 3);
-    expect(lastSpokenDelivery(followLastSpoken(last, [], 3), [], 3, [])).toBeNull();
+    expect(lastSpokenDelivery(followLastSpoken(last, [], 3), [], [])).toBeNull();
+  });
+
+  it("never turns sent when an earlier send confirms after it was dropped by Stop", () => {
+    const inFlight = item("a");
+    let last = followLastSpoken(null, [inFlight, item("b", "waiting")], 0);
+    expect(last?.item.id).toBe("b");
+    last = followLastSpoken(last, [inFlight], 0); // Stop discards b
+    last = followLastSpoken(last, [], 1); // a confirms
+    expect(lastSpokenDelivery(last, [], [])).toBeNull();
+  });
+
+  it("never turns sent when an earlier unknown send confirms after it was moved", () => {
+    const unknown = item("a", "unknown");
+    const withdrawn = item("b", "unsent");
+    let last = followLastSpoken(null, [unknown, withdrawn], 4);
+    last = followLastSpoken(last, [unknown], 4); // Move to composer takes b
+    last = followLastSpoken(last, [], 5); // reconcile commits a
+    expect(lastSpokenDelivery(last, [], [])).toBeNull();
   });
 
   it("keeps following the newest message when an older one is still held", () => {
@@ -104,9 +124,9 @@ describe("the last voice message", () => {
     // b was confirmed; the older unknown one never becomes the newest again.
     last = followLastSpoken(last, [unknown], 1);
     expect(last?.item.id).toBe("b");
-    expect(lastSpokenDelivery(last, [unknown], 1, [])).toEqual({ kind: "sent" });
+    expect(lastSpokenDelivery(last, [unknown], [])).toEqual({ kind: "sent" });
     const refused = item("c", "unsent");
-    expect(lastSpokenDelivery(followLastSpoken(last, [refused], 1), [refused], 1, [])).toEqual({
+    expect(lastSpokenDelivery(followLastSpoken(last, [refused], 1), [refused], [])).toEqual({
       kind: "unsent",
       reason: { kind: "refused", refusal: "request-pending" },
     });

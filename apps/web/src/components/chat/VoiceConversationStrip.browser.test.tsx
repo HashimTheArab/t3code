@@ -76,6 +76,7 @@ function strip(
     readonly working?: boolean;
     readonly runs?: ReadonlyArray<{ userMessageId: MessageId; status: "queued" | "running" }>;
     readonly onMove?: (item: SpokenSendItem) => void;
+    readonly moveBlocked?: string;
     readonly announcer?: boolean;
   } = {},
 ): ReactNode {
@@ -89,6 +90,7 @@ function strip(
         working={options.working ?? false}
         runs={options.runs ?? []}
         onMoveToComposer={options.onMove ?? (() => {})}
+        moveBlocked={options.moveBlocked ?? null}
       />
     </>
   );
@@ -196,9 +198,7 @@ it("names each state, and each action reaches the conversation", async () => {
     speech: { ...speaking, caption: "All tests pass.", more: true },
   });
   await screen.rerender(strip({ ...voice, state: playing }));
-  await expect
-    .element(screen.getByText("To interrupt, press Stop audio or the dictation shortcut."))
-    .toBeVisible();
+  await expect.element(screen.getByText("To interrupt, press Stop audio.")).toBeVisible();
   await expect.element(screen.getByText("All tests pass.")).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Stop audio" }));
   await userEvent.click(screen.getByRole("button", { name: "Repeat" }));
@@ -218,9 +218,7 @@ it("names each state, and each action reaches the conversation", async () => {
   expect(voice.end).toHaveBeenCalledOnce();
   // On headphones, talking interrupts, so the half-duplex hint goes.
   await screen.rerender(strip({ ...voice, state: { ...playing, headphones: true } }));
-  await expect
-    .element(screen.getByText("To interrupt, press Stop audio or the dictation shortcut."))
-    .not.toBeInTheDocument();
+  await expect.element(screen.getByText("To interrupt, press Stop audio.")).not.toBeInTheDocument();
 
   await userEvent.click(screen.getByRole("button", { name: "Voice timing" }));
   await expect.element(page.getByText("endpoint (server)")).toBeVisible();
@@ -264,6 +262,17 @@ it("shows each voice message's status, with a way out for one that was not sent"
   expect(dismisses.elements()).toHaveLength(2);
   await userEvent.click(dismisses.nth(1));
   expect(voice.dismiss).toHaveBeenCalledWith("three");
+  // A question or queued edit owns the editor, so the transcript waits for the thread draft.
+  await screen.rerender(
+    strip(
+      { ...voice, sends: [refused] },
+      { onMove, moveBlocked: "Answer the question on screen first" },
+    ),
+  );
+  await expect.element(moves).toHaveAttribute("aria-disabled", "true");
+  await expect.element(moves).toHaveAccessibleDescription("Answer the question on screen first");
+  await userEvent.click(moves, { force: true });
+  expect(onMove).toHaveBeenCalledOnce();
 
   const dropped = (text: string, seq: number) =>
     strip({
@@ -333,6 +342,12 @@ it("speaks state only while capture is closed, and never captions", async () => 
     ),
   ).toBeGreaterThan(0);
   expect(region.textContent).toBe("Stopped");
+  // Resumed, then stopped again: the same words are spoken again.
+  expect(await show(conversationState())).toBe(0);
+  expect(
+    await show(conversationState({ status: { kind: "paused", reason: "stopped" } })),
+  ).toBeGreaterThan(0);
+  expect(region.textContent).toBe("Stopped");
   expect(await show(null)).toBeGreaterThan(0);
   expect(region.textContent).toBe("Voice conversation ended");
   writes.disconnect();
@@ -379,4 +394,39 @@ it("draws the meter only while an utterance is heard, outside React, and not und
   await expect.element(page.getByText("Hearing you")).toBeVisible();
   await expect.element(meter).not.toBeInTheDocument();
   expect(levels.size).toBe(0);
+});
+
+it("keeps a send that needs a decision, with its way out, after the conversation ends", async () => {
+  const { voice } = fakeVoice({ state: null });
+  const onMove = vi.fn();
+  await using screen = await render(strip(voice), { router: false });
+  await expect.element(page.getByText("Voice messages")).not.toBeInTheDocument();
+
+  const refused = sendItem("two", "unsent", { kind: "refused", refusal: "request-pending" });
+  const unknown = sendItem("three", "unknown");
+  await screen.rerender(strip({ ...voice, sends: [refused, unknown] }, { onMove }));
+  await expect.element(screen.getByText("Voice messages")).toBeVisible();
+  await expect.element(screen.getByText("May not have been sent")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Move to composer" }));
+  expect(onMove).toHaveBeenCalledWith(refused);
+  await userEvent.click(screen.getByRole("button", { name: "Dismiss" }).nth(1));
+  expect(voice.dismiss).toHaveBeenCalledWith("three");
+  await expect
+    .element(screen.getByRole("button", { name: "End voice conversation" }))
+    .not.toBeInTheDocument();
+});
+
+it("a voice message dropped before it was sent never turns Sent when an earlier one confirms", async () => {
+  const { voice } = fakeVoice();
+  const inFlight = sendItem("a", "sending");
+  const behind = sendItem("b", "waiting");
+  await using screen = await render(strip({ ...voice, sends: [inFlight, behind] }), {
+    router: false,
+  });
+  await expect.element(screen.getByText("said b")).toBeVisible();
+  // Stop discards b; a was already admitted and confirms afterwards.
+  await screen.rerender(strip({ ...voice, sends: [inFlight] }));
+  await screen.rerender(strip({ ...voice, sends: [], sentCount: 1 }));
+  await expect.element(screen.getByText("said b")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Sent", { exact: true })).not.toBeInTheDocument();
 });

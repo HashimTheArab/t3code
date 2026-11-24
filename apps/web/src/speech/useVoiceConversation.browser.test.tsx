@@ -70,6 +70,17 @@ const voiceLockHeld = async () =>
 // Every test serves every thread: the app caches the environment's shell across tests, and a
 // reconnect that reads it must still list the open thread.
 const QUEUED_BASE = threadWithHistory("queued", 1);
+const withQueuedRun = (thread: FakeThread): FakeThread => ({
+  ...thread,
+  runs: [
+    ...thread.runs,
+    {
+      ...runningRun(thread.id, `${thread.id}-later`, 2, `${thread.id}-later-user`),
+      status: "queued" as const,
+      startedAt: null,
+    },
+  ],
+});
 const THREADS = {
   voice: threadWithHistory("voice", 1),
   reconnect: threadWithHistory("reconnect", 1),
@@ -78,19 +89,9 @@ const THREADS = {
   lock: threadWithHistory("lock", 1),
   leaving: threadWithHistory("leaving", 1),
   elsewhere: threadWithHistory("elsewhere", 1),
-  queued: {
-    ...QUEUED_BASE,
-    runs: [
-      ...QUEUED_BASE.runs,
-      {
-        ...runningRun(QUEUED_BASE.id, "queued-later", 2, "queued-later-user"),
-        status: "queued" as const,
-        startedAt: null,
-      },
-    ],
-  },
+  queued: withQueuedRun(QUEUED_BASE),
   aside: threadWithHistory("aside", 1),
-  strip: threadWithHistory("strip", 1),
+  strip: withQueuedRun(threadWithHistory("strip", 1)),
 } satisfies Record<string, FakeThread>;
 
 /** The app on `open`, with voice consent for its environment and faked devices. */
@@ -427,6 +428,9 @@ it("a voice send and a queued edit never overlap, and an unknown send outlives t
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
   await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["unknown"]));
   await expect.element(edit).toBeDisabled();
+  // Without a conversation the strip still shows why the edit waits, and its way out.
+  await expect.element(page.getByText("May not have been sent")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Dismiss" })).toBeVisible();
   await startListening(app.devices);
   await vi.waitFor(() => expect(voice()?.state?.gate).toContain("send-unknown"));
   // The dev console is an entry point too, so it offers the way out of an unknown send.
@@ -487,7 +491,17 @@ it("the composer's voice button runs a conversation the strip follows, and End g
   await expect
     .element(page.getByText("Refused: a request is waiting for your answer"))
     .toBeVisible();
-  await page.getByRole("button", { name: "Move to composer" }).click();
+  // While a queued edit owns the editor, the transcript cannot land in the edit.
+  const move = page.getByRole("button", { name: "Move to composer" });
+  await page.getByRole("button", { name: "Edit queued message" }).click();
+  await expect.element(move).toHaveAttribute("aria-disabled", "true");
+  await expect.element(move).toHaveAccessibleDescription("Finish editing the queued message first");
+  await move.click({ force: true });
+  await expect.element(editor).not.toHaveTextContent("refactor the parser");
+  await page.getByRole("button", { name: "Cancel editing queued message" }).click();
+  await expect.element(editor).toHaveTextContent("typed draft");
+  await expect.element(move).not.toHaveAttribute("aria-disabled");
+  await move.click();
   await expect.element(editor).toHaveTextContent("typed draft refactor the parser");
   await expect
     .element(page.getByText("Refused: a request is waiting for your answer"))

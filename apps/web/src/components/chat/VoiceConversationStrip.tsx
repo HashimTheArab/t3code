@@ -17,7 +17,15 @@ import {
   VolumeOffIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState, type PointerEvent, type ReactElement } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type PointerEvent,
+  type ReactElement,
+  type ReactNode,
+} from "react";
 
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import type { MessageResolver } from "~/i18n/messages";
@@ -181,7 +189,7 @@ function ReasonedControl(props: {
   readonly render: ReactElement;
   readonly label: string;
   readonly reason?: string | null;
-  readonly children: ReactElement;
+  readonly children: ReactNode;
 }) {
   const reasonId = useId();
   const reason = props.reason ?? null;
@@ -215,35 +223,105 @@ export function VoiceConversationAnnouncer(props: {
   readonly working: boolean;
 }) {
   const m = useMessages();
-  const [shown, setShown] = useState({ text: "", active: false });
+  const [shown, setShown] = useState({ text: "", active: false, closed: true, seq: 0 });
   const { state } = props;
+  const active = state !== null;
+  const closed = voiceCaptureClosed(state);
   const text =
     state === null
       ? shown.active
         ? m(msg("Voice conversation ended"))
         : shown.text
-      : voiceCaptureClosed(state)
+      : closed
         ? phaseLabel(voiceStripPhase(state, props.working), m)
         : shown.text;
-  const active = state !== null;
-  if (text !== shown.text || active !== shown.active) setShown({ text, active });
+  // Each close is spoken, even one that repeats the last text; an open state never writes.
+  const write = closed && (text !== shown.text || !shown.closed);
+  if (write || active !== shown.active || closed !== shown.closed) {
+    setShown({ text, active, closed, seq: shown.seq + (write ? 1 : 0) });
+  }
   return (
     <span role="status" aria-live="polite" className="sr-only" data-voice-announcer="true">
-      {shown.text}
+      <span key={shown.seq}>{shown.text}</span>
     </span>
   );
 }
 
-/** The conversation's state, sends, caption and controls, above the composer while it lasts. */
+/** The conversation's state and controls while it lasts; sends needing a decision outlive it. */
 export function VoiceConversationStrip(props: {
   readonly voice: VoiceConversation;
   readonly working: boolean;
   readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "userMessageId" | "status">>;
   readonly onMoveToComposer: (item: SpokenSendItem) => void;
+  /** Why a transcript cannot move to the thread draft right now, or null. */
+  readonly moveBlocked: string | null;
 }) {
+  const gt = useGT();
   const { state } = props.voice;
-  if (state === null || state.status.kind === "ended") return null;
-  return <ActiveStrip {...props} state={state} />;
+  if (state !== null && state.status.kind !== "ended") {
+    return <ActiveStrip {...props} state={state} />;
+  }
+  // An unknown or unsent send outlives its conversation, so its way out does too.
+  if (!props.voice.sends.some(needsAction)) return null;
+  return (
+    <ComposerBanner.Attachment>
+      <ComposerBanner.Root data-voice-strip="true" density="comfortable">
+        <ComposerBanner.Row>
+          <ComposerBanner.Icon>
+            <AudioLinesIcon />
+          </ComposerBanner.Icon>
+          <ComposerBanner.Content>
+            <span className="truncate font-medium">{gt("Voice messages")}</span>
+          </ComposerBanner.Content>
+        </ComposerBanner.Row>
+        <ComposerBanner.Body className="flex flex-col gap-1 pe-2 pb-1">
+          <SpokenRecoveryRows {...props} />
+        </ComposerBanner.Body>
+      </ComposerBanner.Root>
+    </ComposerBanner.Attachment>
+  );
+}
+
+const needsAction = (item: SpokenSendItem) => item.status === "unsent" || item.status === "unknown";
+
+/** Unsent transcripts can move to the draft; an unknown one may still arrive, so only Dismiss. */
+function SpokenRecoveryRows(props: {
+  readonly voice: VoiceConversation;
+  readonly onMoveToComposer: (item: SpokenSendItem) => void;
+  readonly moveBlocked: string | null;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  return props.voice.sends.filter(needsAction).map((item) => (
+    <p key={item.id} className="flex min-w-0 items-center gap-2">
+      <span className="min-w-0 truncate italic">{item.text}</span>
+      <span className="min-w-0 truncate text-muted-foreground">
+        {deliveryLabel(spokenItemDelivery(item), m)}
+      </span>
+      <span className="ms-auto flex shrink-0 items-center gap-1">
+        {item.status === "unsent" ? (
+          <ReasonedControl
+            label={gt("Move to composer")}
+            reason={props.moveBlocked}
+            render={
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  if (props.moveBlocked === null) props.onMoveToComposer(item);
+                }}
+              />
+            }
+          >
+            {gt("Move to composer")}
+          </ReasonedControl>
+        ) : null}
+        <Button size="xs" variant="ghost" onClick={() => props.voice.dismiss(item.id)}>
+          {gt("Dismiss")}
+        </Button>
+      </span>
+    </p>
+  ));
 }
 
 function ActiveStrip(props: {
@@ -252,6 +330,7 @@ function ActiveStrip(props: {
   readonly working: boolean;
   readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "userMessageId" | "status">>;
   readonly onMoveToComposer: (item: SpokenSendItem) => void;
+  readonly moveBlocked: string | null;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -264,7 +343,7 @@ function ActiveStrip(props: {
   const [last, setLast] = useState<LastSpoken | null>(null);
   const nextLast = followLastSpoken(last, voice.sends, voice.sentCount);
   if (nextLast !== last) setLast(nextLast);
-  const lastDelivery = lastSpokenDelivery(nextLast, voice.sends, voice.sentCount, props.runs);
+  const lastDelivery = lastSpokenDelivery(nextLast, voice.sends, props.runs);
 
   // A drop notice lasts until the next transcript arrives.
   const noticeSeq = state.notice?.seq ?? 0;
@@ -279,9 +358,6 @@ function ActiveStrip(props: {
       ? (state.transcript?.text ?? "")
       : "";
 
-  const actionable = voice.sends.filter(
-    (item) => item.status === "unsent" || item.status === "unknown",
-  );
   const icon =
     phase.kind === "paused" ? (
       <PauseIcon />
@@ -385,33 +461,14 @@ function ActiveStrip(props: {
               </span>
             </p>
           ) : null}
-          {actionable.map((item) => (
-            <p key={item.id} className="flex min-w-0 items-center gap-2">
-              <span className="min-w-0 truncate italic">{item.text}</span>
-              <span className="min-w-0 truncate text-muted-foreground">
-                {deliveryLabel(spokenItemDelivery(item), m)}
-              </span>
-              <span className="ms-auto flex shrink-0 items-center gap-1">
-                {item.status === "unsent" ? (
-                  <Button size="xs" variant="ghost" onClick={() => props.onMoveToComposer(item)}>
-                    {gt("Move to composer")}
-                  </Button>
-                ) : null}
-                <Button size="xs" variant="ghost" onClick={() => voice.dismiss(item.id)}>
-                  {gt("Dismiss")}
-                </Button>
-              </span>
-            </p>
-          ))}
+          <SpokenRecoveryRows {...props} />
           {speech.caption === null ? null : (
             <p className="line-clamp-3 min-w-0 break-words" data-voice-caption="true">
               {speech.caption}
             </p>
           )}
           {speech.speaking && !state.headphones ? (
-            <p className="text-muted-foreground">
-              {gt("To interrupt, press Stop audio or the dictation shortcut.")}
-            </p>
+            <p className="text-muted-foreground">{gt("To interrupt, press Stop audio.")}</p>
           ) : null}
           {voice.captionsNotice === null ? null : (
             <p className="text-muted-foreground">{voice.captionsNotice}</p>

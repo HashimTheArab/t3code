@@ -3711,6 +3711,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             working={phase === "running"}
             runs={activeThreadRuns}
             onMoveToComposer={moveSpokenToComposer}
+            moveBlocked={
+              pendingUserInputs.length > 0
+                ? gt("Answer the question on screen first")
+                : isEditingQueuedMessage
+                  ? gt("Finish editing the queued message first")
+                  : null
+            }
           />
           {showComposerTopDrawer ? (
             <ComposerBanner.Attachment>
