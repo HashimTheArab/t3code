@@ -29,7 +29,8 @@ export interface SpeechStreamEndpointing {
   readonly onEndpointingLost: () => void;
   /**
    * Sends the utterance to this vendor, only when `finish()` is called; until then a cancel
-   * uploads nothing. `canSend` must then require the cloud grant.
+   * uploads nothing. `canSend` must then require the cloud grant. A server that does not confirm
+   * cloud mode fails the stream with code `unavailable` before any audio is sent.
    */
   readonly cloud?: { readonly provider: CloudSpeechProvider; readonly model?: CloudSpeechModelId };
 }
@@ -128,6 +129,14 @@ export function openSpeechStream(input: {
       switch (message.type) {
         case "ready":
           if (isReady) throw translatableError(msg("Unexpected speech stream response."));
+          // An older server ignores `start.cloud` and would transcribe locally at the endpoint.
+          if (cloud && message.cloud !== true)
+            return fail(
+              new VoiceTranscriptionError({
+                code: "unavailable",
+                ...translatableMessage(msg("This environment cannot stream cloud transcription.")),
+              }),
+            );
           isReady = true;
           clearTimeout(timer);
           // An older server omits the field.

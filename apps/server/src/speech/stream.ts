@@ -137,7 +137,11 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
               )
               .pipe(Scope.provide(streamScope));
             cloudStream = vendor !== undefined;
-            yield* send({ type: "ready", endpointing: conversation.endpointing });
+            yield* send({
+              type: "ready",
+              endpointing: conversation.endpointing,
+              ...(cloudStream ? { cloud: true as const } : {}),
+            });
             return;
           }
           stream = yield* speech.startStream(command.options).pipe(Scope.provide(streamScope));

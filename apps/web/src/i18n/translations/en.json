@@ -946,6 +946,7 @@
   "5d79508ce4a8ff68": "Voice transcription was cancelled.",
   "eddbdaa060c8825f": "Voice consent was revoked.",
   "2a0963aa16f8f743": "Unexpected speech stream response.",
+  "b4410aff0e7646c8": "This environment cannot stream cloud transcription.",
   "9994f83bb646b63a": "Invalid speech stream response.",
   "3a4c2fefeedda58e": "The voice connection closed. Please record again.",
   "225377109c2176bf": "Could not connect to live transcription.",

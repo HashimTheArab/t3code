@@ -1084,7 +1084,7 @@ it.live("uploads only the endpointed utterance to the chosen vendor, once, on fi
       asrInstalled = false;
       const session = yield* route.pair;
       const a = route.connect(yield* session.url, true, router);
-      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true, cloud: true });
       a.socket.send(speech);
       a.socket.send(endpointChunk);
       a.socket.send(afterEndpoint);
@@ -1177,7 +1177,7 @@ it.live("uploads all received audio at finish when Silero is unavailable", () =>
       );
       const session = yield* route.pair;
       const a = route.connect(yield* session.url, true, router);
-      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: false });
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: false, cloud: true });
       a.socket.send(speech);
       a.socket.send(endpointChunk);
       a.socket.send(finish);

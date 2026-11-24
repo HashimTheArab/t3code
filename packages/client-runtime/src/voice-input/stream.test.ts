@@ -201,7 +201,7 @@ const finishes = (socket: TestSocket) =>
 
 it("uploads a cloud utterance only when finish is called after the endpoint", async () => {
   const { socket, stream } = converse(new Float32Array([0.1]), { cloud: router });
-  socket.receive({ type: "ready", endpointing: true });
+  socket.receive({ type: "ready", endpointing: true, cloud: true });
   socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
   socket.receive({ type: "update", revision: 1, text: null });
   expect(finishes(socket)).toBe(0);
@@ -225,13 +225,25 @@ it.each([
     onEndpoint: () => (revoke ? (allowed = false) : cancel()),
   });
   cancel = stream.cancel;
-  socket.receive({ type: "ready", endpointing: true });
+  socket.receive({ type: "ready", endpointing: true, cloud: true });
   socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
   const final = stream.finish();
   socket.receive({ type: "update", revision: 1, text: null });
   await expect(final).rejects.toThrow(revoke ? "revoked" : "cancelled");
   expect(finishes(socket)).toBe(0);
   expect(socket.closed).toBe(true);
+});
+
+it("sends no audio to a server that does not confirm cloud mode", async () => {
+  const { socket, calls, stream } = converse(new Float32Array([0.1]), { cloud: router });
+  socket.receive({ type: "ready", endpointing: true });
+  expect(socket.sent).toEqual([]);
+  expect(calls).toEqual([]);
+  expect(socket.closed).toBe(true);
+  await expect(stream.finish()).rejects.toMatchObject({
+    code: "unavailable",
+    message: "This environment cannot stream cloud transcription.",
+  });
 });
 
 it("rejects endpointing events on a dictation stream", async () => {
@@ -260,7 +272,7 @@ it("fails on disconnect and times out stalled inference", async () => {
     await vi.advanceTimersByTimeAsync(120_000);
     await expect(third.stream.finish()).rejects.toThrow("stopped responding");
     const cloud = converse(undefined, { cloud: router });
-    cloud.socket.receive({ type: "ready", endpointing: true });
+    cloud.socket.receive({ type: "ready", endpointing: true, cloud: true });
     const uploading = cloud.stream.finish();
     expect(finishes(cloud.socket)).toBe(1);
     await vi.advanceTimersByTimeAsync(120_000);

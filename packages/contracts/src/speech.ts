@@ -368,8 +368,13 @@ export const SpeechStreamText = Schema.Struct({
 export type SpeechStreamText = typeof SpeechStreamText.Type;
 
 export const SpeechStreamEvent = Schema.Union([
-  // `endpointing` answers a start that asked for it; absent means off.
-  Schema.Struct({ type: Schema.Literal("ready"), endpointing: Schema.optionalKey(Schema.Boolean) }),
+  // `endpointing` answers a start that asked for it; absent means off. `cloud` confirms
+  // `start.cloud`: an older server ignores that field and would transcribe locally.
+  Schema.Struct({
+    type: Schema.Literal("ready"),
+    endpointing: Schema.optionalKey(Schema.Boolean),
+    cloud: Schema.optionalKey(Schema.Literal(true)),
+  }),
   // Sample positions count from the stream's first received sample.
   Schema.Struct({ type: Schema.Literal("speech-start"), startSample: Schema.Int }),
   Schema.Struct({ type: Schema.Literal("endpoint"), endSample: Schema.Int, voicedMs: Schema.Int }),
