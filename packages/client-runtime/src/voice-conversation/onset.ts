@@ -25,19 +25,22 @@ export interface OnsetGate {
   rearm(): void;
   /** Forgets speech heard so far, keeping the adapted floor: frames before it never open the gate. */
   reset(): void;
+  readonly floor: number; // the adapted noise floor in dBFS
 }
 
 const WINDOW_MS = 150;
 // Share of the trailing window that must be voiced; a click or a key press fills far less.
 const VOICED_SHARE = 0.6;
-const MARGIN_DB = 10; // above the adaptive floor
+export const VOICED_MARGIN_DB = 10; // above the adaptive floor
 const PRE_ROLL_MS = 500;
 // dBFS; the floor starts here and never sinks below it, so capture that opens mid-word or on
 // digital silence cannot set a floor far from the room's real noise.
 const AMBIENT_FLOOR_DB = -65;
-const FLOOR_FALL_SECONDS = 0.2;
+export const FLOOR_FALL_SECONDS = 0.2;
 // Fast enough to follow automatic gain rising through silence, slow enough that speech cannot.
 const FLOOR_RISE_DB_PER_SECOND = 6;
+
+export const levelDb = (rms: number) => 20 * Math.log10(Math.max(rms, 1e-5));
 
 /** Returns a pure onset gate: no clock or timers, only the frames' sample positions. */
 export function createOnsetGate(sampleRate: number): OnsetGate {
@@ -54,8 +57,8 @@ export function createOnsetGate(sampleRate: number): OnsetGate {
     push({ rms, sample, samples }) {
       captureStart ??= sample;
       const end = sample + samples;
-      const level = 20 * Math.log10(Math.max(rms, 1e-5));
-      const isVoiced = level >= floor + MARGIN_DB;
+      const level = levelDb(rms);
+      const isVoiced = level >= floor + VOICED_MARGIN_DB;
       const seconds = samples / sampleRate;
       floor = Math.max(
         AMBIENT_FLOOR_DB,
@@ -82,6 +85,9 @@ export function createOnsetGate(sampleRate: number): OnsetGate {
     },
     reset() {
       voiced = [];
+    },
+    get floor() {
+      return floor;
     },
   };
 }

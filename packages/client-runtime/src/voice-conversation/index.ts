@@ -31,6 +31,11 @@ export {
   type SpokenSubmitOutcome,
   spokenDispatchMode,
 } from "./ledger.ts";
+export {
+  createFallbackEndpoint,
+  type FallbackEndpoint,
+  type FallbackEvent,
+} from "./fallbackEndpoint.ts";
 export { createOnsetGate, type EnergyFrame, type Onset, type OnsetGate } from "./onset.ts";
 export {
   isCancelPhrase,
