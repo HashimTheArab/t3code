@@ -7,6 +7,7 @@ import {
   type SpeechStreamEvent,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -15,6 +16,7 @@ import * as Scope from "effect/Scope";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Socket from "effect/socket/Socket";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import * as SpeechService from "./SpeechService.ts";
 
 // A recording client streams audio continuously; behind a proxy a vanished
@@ -28,15 +30,20 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   socket: Socket.Socket,
   speech: Pick<SpeechService.SpeechService["Service"], "startStream">,
 ) {
-  const scope = yield* Scope.Scope;
+  // Forked first so it closes last: on teardown native cleanup runs only after the
+  // frame processor has stopped and the transport has closed.
+  const streamScope = yield* Scope.fork(yield* Scope.Scope);
   const writer = yield* socket.writer;
   const send = (event: SpeechStreamEvent) => writer.write(JSON.stringify(event));
   let stream: SpeechService.SpeechStream | undefined;
   let ended = false;
-  const fail = Effect.fn("speech.failSocket")(function* (message: string) {
+  // A client that reads a terminal event may open the next stream at once, so the slot goes first.
+  const release = Scope.close(streamScope, Exit.void);
+  const fail = Effect.fn("speech.failSocket")(function* (message: string, code?: "busy") {
     if (ended) return;
     ended = true;
-    yield* send({ type: "error", message });
+    yield* release;
+    yield* send({ type: "error", message, ...(code ? { code } : {}) });
     yield* writer.write(new Socket.CloseEvent(1008, "Speech stream ended"));
   });
   const receive = (data: string | Uint8Array) => {
@@ -48,13 +55,14 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
         const command = yield* decodeCommand(data);
         if (command.type === "start") {
           if (stream) return yield* fail("Speech stream already started.");
-          stream = yield* speech.startStream(command.options).pipe(Scope.provide(scope));
+          stream = yield* speech.startStream(command.options).pipe(Scope.provide(streamScope));
           yield* send({ type: "ready" });
           return;
         }
         if (!stream) return yield* fail("Start speech transcription before finishing.");
         const text = yield* stream.finish;
         ended = true;
+        yield* release;
         yield* send({ type: "finished", text });
         yield* writer.write(new Socket.CloseEvent(1000));
       } else {
@@ -65,6 +73,12 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
         yield* send({ type: "update", ...update });
       }
     }).pipe(
+      Effect.catchTags({
+        SpeechBusyError: (cause) =>
+          Effect.logInfo("live transcription refused while speech is busy", { cause }).pipe(
+            Effect.andThen(fail("Speech transcription is busy. Try again in a moment.", "busy")),
+          ),
+      }),
       Effect.catch((cause) =>
         Effect.logError("live transcription operation failed", { cause }).pipe(
           Effect.andThen(fail("Live transcription failed. Please try recording again.")),
@@ -84,17 +98,25 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
       if (Option.isNone(heard) && unanswered === 0) return;
     }
   });
+  const pending = yield* Queue.bounded<string | Uint8Array>(2);
+  yield* Effect.forever(
+    Queue.take(pending).pipe(
+      Effect.flatMap(receive),
+      Effect.andThen(() => {
+        unanswered--;
+        return Queue.offer(activity, undefined);
+      }),
+    ),
+  ).pipe(Effect.forkScoped);
+  // Runs before the processor is interrupted: interrupting waits out stream cleanup in
+  // progress on it, and the transport must not wait with it.
+  yield* Effect.addFinalizer(() =>
+    Effect.suspend(() => {
+      ended = true;
+      return writer.write(new Socket.CloseEvent(1001)).pipe(Effect.ignore);
+    }),
+  );
   const read = Effect.gen(function* () {
-    const pending = yield* Queue.bounded<string | Uint8Array>(2);
-    yield* Effect.forever(
-      Queue.take(pending).pipe(
-        Effect.flatMap(receive),
-        Effect.andThen(() => {
-          unanswered--;
-          return Queue.offer(activity, undefined);
-        }),
-      ),
-    ).pipe(Effect.forkScoped);
     while (true) {
       const frames = yield* reader.pull;
       unanswered += frames.length;
@@ -117,6 +139,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
 export const speechStreamRouteLayer = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const sessions = yield* SessionStore.SessionStore;
     const speech = yield* SpeechService.SpeechService;
     return HttpRouter.add(
       "GET",
@@ -130,7 +153,16 @@ export const speechStreamRouteLayer = Layer.unwrap(
         if (!session.success.scopes.includes(AuthOrchestrationOperateScope))
           return HttpServerResponse.empty({ status: 403 });
         const socket = yield* request.upgrade;
-        yield* runSpeechSocket(socket, speech).pipe(Effect.scoped);
+        const { sessionId, proofKeyThumbprint } = session.success;
+        yield* Effect.raceFirst(
+          runSpeechSocket(socket, speech).pipe(Effect.scoped),
+          sessions.awaitInvalidation(sessionId, proofKeyThumbprint).pipe(
+            Effect.catchTags({
+              SessionCredentialVerificationError: (cause) =>
+                Effect.logError("speech socket session check failed", { cause }),
+            }),
+          ),
+        );
         return HttpServerResponse.empty();
       }),
     );
