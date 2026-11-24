@@ -50,7 +50,7 @@ class FakeSynthesis extends EventTarget {
 }
 
 let synthesis: FakeSynthesis;
-const audio = { resumes: 0, started: 0 };
+const audio = { resumes: 0 };
 
 class FakeAudioContext {
   state = "running";
@@ -63,21 +63,12 @@ class FakeAudioContext {
   decodeAudioData() {
     return Promise.resolve({ duration: 0 });
   }
-  createBufferSource() {
-    return {
-      connect() {},
-      start() {
-        audio.started += 1;
-      },
-    };
-  }
 }
 
 beforeEach(() => {
   vi.resetModules();
   synthesis = new FakeSynthesis();
   audio.resumes = 0;
-  audio.started = 0;
   vi.stubGlobal("speechSynthesis", synthesis);
   vi.stubGlobal("SpeechSynthesisUtterance", FakeUtterance);
   vi.stubGlobal("AudioContext", FakeAudioContext);
@@ -210,39 +201,32 @@ describe("pickDeviceVoice", () => {
   });
 });
 
-describe("loadDeviceSpeech", () => {
-  it("lists installed voices only", async () => {
-    const { loadDeviceSpeech } = await load();
+describe("loadCaptionsOnlyNotice", () => {
+  it("returns no notice when an installed voice is listed beside a network voice", async () => {
+    const { loadCaptionsOnlyNotice } = await load();
     synthesis.installVoices([
       voice("Google US English", "en-US", { localService: false }),
       voice("Samantha", "en-US"),
     ]);
 
-    const support = await loadDeviceSpeech(new AbortController().signal);
-
-    expect(support).toEqual({
-      captionsOnly: false,
-      voices: [{ id: "Samantha", name: "Samantha", language: "en-US" }],
-    });
+    await expect(loadCaptionsOnlyNotice(new AbortController().signal)).resolves.toBeNull();
   });
 
   it("reports captions only when every voice is a network voice", async () => {
-    const { loadDeviceSpeech } = await load();
+    const { loadCaptionsOnlyNotice } = await load();
     synthesis.installVoices([voice("Google US English", "en-US", { localService: false })]);
 
-    const support = await loadDeviceSpeech(new AbortController().signal);
-
-    expect(support.captionsOnly).toBe(true);
+    await expect(loadCaptionsOnlyNotice(new AbortController().signal)).resolves.toMatch(/captions/);
   });
 
   it("reports captions only when the engine never lists a voice", async () => {
-    const { loadDeviceSpeech } = await load();
+    const { loadCaptionsOnlyNotice } = await load();
     vi.useFakeTimers();
-    const support = loadDeviceSpeech(new AbortController().signal);
+    const notice = loadCaptionsOnlyNotice(new AbortController().signal);
 
     await vi.runAllTimersAsync();
 
-    await expect(support).resolves.toMatchObject({ captionsOnly: true });
+    await expect(notice).resolves.toMatch(/captions/);
   });
 });
 
@@ -252,7 +236,7 @@ describe("beginDeviceConversation", () => {
 
   it("primes silent speech and the cue context, and holds the thread's sounds until End", async () => {
     const { beginDeviceConversation } = await load();
-    const { playNotificationSound } = await import("../threadNotifications");
+    const { threadSoundsHeld } = await import("../threadNotifications");
     synthesis.installVoices([
       voice("Google US English", "en-US", { localService: false }),
       voice("Samantha", "en-US"),
@@ -263,13 +247,10 @@ describe("beginDeviceConversation", () => {
     expect(audio.resumes).toBe(1);
     expect(synthesis.spoken).toHaveLength(1);
     expect(synthesis.spoken[0]).toMatchObject({ volume: 0, voice: { voiceURI: "Samantha" } });
-    await playNotificationSound("completion", () => true, thread);
-    expect(audio.started).toBe(0);
-    await playNotificationSound("input", () => true, other);
-    expect(audio.started).toBe(1);
+    expect(threadSoundsHeld(thread)).toBe(true);
+    expect(threadSoundsHeld(other)).toBe(false);
 
     end();
-    await playNotificationSound("completion", () => true, thread);
-    expect(audio.started).toBe(2);
+    expect(threadSoundsHeld(thread)).toBe(false);
   });
 });

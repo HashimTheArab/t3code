@@ -125,38 +125,45 @@ export function holdThreadSounds(thread: ScopedThreadRef): () => void {
   return () => conversationThreads.delete(key);
 }
 
+export const threadSoundsHeld = (thread: ScopedThreadRef) =>
+  conversationThreads.has(threadKey(thread));
+
+function startBuffer(context: AudioContext, buffer: AudioBuffer): AudioScheduledSourceNode {
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.connect(context.destination);
+  source.start();
+  return source;
+}
+
 export async function playNotificationSound(
   kind: "completion" | "input",
   shouldPlay: () => boolean,
-  thread?: ScopedThreadRef,
 ) {
   if (!audioContext || audioContext.state !== "running") return;
   const context = audioContext;
   const url = kind === "completion" ? completionUrl : inputUrl;
-  const allowed = () =>
-    shouldPlay() && (thread === undefined || !conversationThreads.has(threadKey(thread)));
   try {
     const decoded = await loadNotificationBuffer(context, url);
-    if (!allowed() || context.state !== "running") return;
+    if (!shouldPlay() || context.state !== "running") return;
     // Coalesce same-sound bursts after decode to avoid clipping; input and completion alerts keep separate slots.
     if (context.currentTime < (playingUntil.get(url) ?? 0)) return;
-    const source = context.createBufferSource();
-    source.buffer = decoded;
-    source.connect(context.destination);
-    source.start();
+    startBuffer(context, decoded);
     playingUntil.set(url, context.currentTime + decoded.duration);
   } catch {
     // A failed load is retried on the next alert.
   }
 }
 
-// Hz per note for cues without a notification sound.
-const CUE_TONES = {
+// A notification sound's URL, or Hz per note for a tone.
+const CUES = {
+  done: completionUrl,
+  "needs-you": inputUrl,
   sent: [880],
   screen: [660, 660],
   error: [440, 330],
   stopped: [523, 392],
-} satisfies Record<Exclude<SpeechCue, "done" | "needs-you">, number[]>;
+} satisfies Record<SpeechCue, string | number[]>;
 const CUE_NOTE_SECONDS = 0.09;
 const CUE_GAIN = 0.15;
 
@@ -182,27 +189,21 @@ function startTone(context: AudioContext, notes: ReadonlyArray<number>): AudioSc
 export async function playConversationCue(kind: SpeechCue, signal: AbortSignal): Promise<void> {
   const context = audioContext;
   if (!context || context.state !== "running" || signal.aborted) return;
-  const notes = kind === "done" || kind === "needs-you" ? null : CUE_TONES[kind];
-  let decoded: AudioBuffer | null = null;
-  if (notes === null) {
+  const cue = CUES[kind];
+  let source: AudioScheduledSourceNode;
+  if (typeof cue === "string") {
+    let decoded: AudioBuffer;
     try {
-      decoded = await loadNotificationBuffer(context, kind === "done" ? completionUrl : inputUrl);
+      decoded = await loadNotificationBuffer(context, cue);
     } catch {
       return;
     }
     if (signal.aborted || context.state !== "running") return;
+    source = startBuffer(context, decoded);
+  } else {
+    source = startTone(context, cue);
   }
   await new Promise<void>((resolve) => {
-    let source: AudioScheduledSourceNode;
-    if (decoded === null) {
-      source = startTone(context, notes ?? []);
-    } else {
-      const buffer = context.createBufferSource();
-      buffer.buffer = decoded;
-      buffer.connect(context.destination);
-      buffer.start();
-      source = buffer;
-    }
     const abort = () => {
       source.onended = null;
       source.stop();

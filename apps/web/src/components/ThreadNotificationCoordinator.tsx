@@ -31,6 +31,7 @@ import {
   playNotificationSound,
   setNotificationBadge,
   threadNotificationTag,
+  threadSoundsHeld,
   unlockNotificationAudio,
 } from "../threadNotifications";
 import { resolveBackgroundThreadRequest } from "./backgroundThreadAnnouncement";
@@ -159,8 +160,9 @@ export function startThreadNotifications(
     if (hasNotificationSound(mode)) {
       void playNotificationSound(
         kind,
-        () => hasNotificationSound(getClientSettings().notificationMode),
-        { environmentId, threadId: thread.id },
+        () =>
+          hasNotificationSound(getClientSettings().notificationMode) &&
+          !threadSoundsHeld({ environmentId, threadId: thread.id }),
       );
     }
     if (
