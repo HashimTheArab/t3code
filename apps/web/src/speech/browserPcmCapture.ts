@@ -1,7 +1,9 @@
 import {
   type ConversationCapture,
+  createFallbackEndpoint,
   createOnsetGate,
   type EnergyFrame,
+  type FallbackEndpoint,
   type Utterance,
   type UtteranceCut,
   type UtteranceListener,
@@ -269,16 +271,6 @@ const CLOCK_WINDOW_MS = 2_000;
 const UPLOAD_BUSY_RETRY_MS = 250;
 const UPLOAD_BUSY_RETRIES = 8;
 
-/** Energy endpoint where no server endpointer runs; later `speech` withdraws an end it reported. */
-export interface FallbackEndpoint {
-  push(
-    frame: EnergyFrame,
-  ):
-    | { readonly kind: "speech" }
-    | { readonly kind: "end"; readonly endSample: number; readonly voicedMs: number }
-    | null;
-}
-
 type ConversationStream = ReturnType<typeof openSpeechStream>;
 
 /** Where one utterance is transcribed, resolved when it is admitted. */
@@ -361,11 +353,15 @@ export function createBrowserConversationCapture(input: {
     mode: "hands-free" | "held",
     signal: AbortSignal,
   ) => Promise<ConversationDestination>;
-  readonly fallbackEndpoint: (fromSample: number) => FallbackEndpoint;
+  /** Seeded with the onset gate's floor in dBFS when the utterance opens. */
+  readonly fallbackEndpoint?: (fromSample: number, floorDb: number) => FallbackEndpoint;
   /** The controller's monotonic clock in milliseconds; ticks and onsets are stamped on it. */
   readonly now?: () => number;
 }) {
   const now = input.now ?? (() => performance.now());
+  const fallbackEndpoint =
+    input.fallbackEndpoint ??
+    ((from: number, floorDb: number) => createFallbackEndpoint(LISTEN_RATE, from, floorDb));
   let session: OpenCapture | null = null;
   let gateOpen = false;
   let gen = 0;
@@ -510,10 +506,11 @@ export function createBrowserConversationCapture(input: {
     let isReady = false; // the stream accepted endpointing; audio may leave
     let fallback = false;
     let uploading = false;
-    const endpointer = handsFree ? input.fallbackEndpoint(from) : null;
+    const endpointer = handsFree && owner ? fallbackEndpoint(from, owner.onset.floor) : null;
     let heardSpeech = false;
     let energyEnd: { readonly endSample: number; readonly voicedMs: number } | null = null;
     let fedThrough = from;
+    let takeover = from; // a fallback end never cuts audio from before it took over
     let refused: Promise<void> | null = null; // a socket closed for batch; its slot frees on close
     let heardThrough = from; // the end of the last tick, the clock busy retries wait on
     let wake: (PromiseWithResolvers<void> & { readonly at: number }) | null = null;
@@ -558,7 +555,12 @@ export function createBrowserConversationCapture(input: {
     const unsubscribe = input.onConsentChange(() => input.hasAudioConsent() || fail());
 
     // Ends a stream that lost its endpointer, or a batch recording, at the fallback's end.
-    const fallbackEnd = () => energyEnd && listener.endpoint(energyEnd);
+    const fallbackEnd = () =>
+      energyEnd &&
+      listener.endpoint({
+        endSample: Math.max(energyEnd.endSample, takeover),
+        voicedMs: energyEnd.voicedMs,
+      });
     const enterFallback = () => {
       if (fallback) return;
       fallback = true;
@@ -575,9 +577,9 @@ export function createBrowserConversationCapture(input: {
       if (!endpointer || frame.sample < fedThrough) return;
       fedThrough = frame.sample + frame.samples;
       const event = endpointer.push(frame);
-      if (event?.kind === "speech") {
-        energyEnd = null;
-        if (!heardSpeech && fallback) listener.speechStart("fallback");
+      if (event?.kind === "resume") energyEnd = null;
+      else if (event?.kind === "speech") {
+        if (fallback) listener.speechStart("fallback");
         heardSpeech = true;
       } else if (event?.kind === "end") {
         energyEnd = event;
@@ -671,7 +673,11 @@ export function createBrowserConversationCapture(input: {
             onEndpoint: ({ endSample, voicedMs }) =>
               listener.endpoint({ endSample: (base ?? from) + endSample, voicedMs }),
             onNoSpeech: () => listener.noSpeech(),
-            onEndpointingLost: enterFallback,
+            // Audio before the loss was the server's to endpoint, so the fallback ends no earlier.
+            onEndpointingLost: () => {
+              takeover = heardThrough;
+              enterFallback();
+            },
           },
         });
         if (done) {

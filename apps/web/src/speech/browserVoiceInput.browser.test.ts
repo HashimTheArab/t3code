@@ -2,6 +2,8 @@ import { BearerConnectionTarget } from "@t3tools/client-runtime/connection";
 import {
   type ConversationState,
   createSpokenSendLedger,
+  type FallbackEndpoint,
+  type FallbackEvent,
   type SpokenSubmit,
   startConversation,
 } from "@t3tools/client-runtime/voice-conversation";
@@ -18,13 +20,10 @@ import {
 import { decodeSpeechPcmRequest } from "@t3tools/shared/speech";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { stubGlobal } from "../../test/render";
+import { fakeTimers, stubGlobal } from "../../test/render";
 import { resolveAppleSpeechLocale } from "./appleSpeech";
-import {
-  createBrowserConversationCapture,
-  createBrowserPcmCapture,
-  type FallbackEndpoint,
-} from "./browserPcmCapture";
+import type { ListenMessage } from "./pcmWorklet";
+import { createBrowserConversationCapture, createBrowserPcmCapture } from "./browserPcmCapture";
 import {
   type ConversationTranscriber,
   createAppleSpeechVoiceInputPlatform,
@@ -368,7 +367,8 @@ it.each([
 );
 
 // Conversation capture: the real worklet, capture, destination and controller; fakes stand in for
-// the microphone, the audio graph, `/ws/voice`, the environment's HTTP routes and the fallback endpoint.
+// the microphone, the audio graph, `/ws/voice` and the environment's HTTP routes. Tests that script
+// the fallback endpoint's events pass `fallback`; the rest run the real one.
 
 const RATE = 16_000;
 const QUANTUM = 128;
@@ -457,6 +457,7 @@ async function conversation(
     readonly route?: (request: Request) => Promise<Response> | undefined;
     readonly resume?: () => Promise<void>;
     readonly closeHandshake?: boolean; // a closed socket reports close only once acknowledged
+    readonly throttled?: boolean; // controller timers never fire, as in a hidden tab
   } = {},
 ) {
   const resources = new AsyncDisposableStack();
@@ -479,6 +480,7 @@ async function conversation(
   const stopTrack = vi.fn();
   const deviceChanges = vi.fn();
   const sockets: FakeSocket[] = [];
+  const chunks: Array<{ readonly start: number; readonly end: number }> = []; // delivered PCM
   const requests: Request[] = [];
   const submits: SpokenSubmit[] = [];
   const states: ConversationState[] = [];
@@ -511,6 +513,9 @@ async function conversation(
           processor = worklet;
           this.port.send = (data) => worklet.port.onmessage?.({ data });
           worklet.port.send = (data) => {
+            const message = data as ListenMessage;
+            if (message.t === "pcm")
+              chunks.push({ start: message.sample, end: message.sample + message.pcm.length });
             inbox.push({ port: this.port, data });
             if (!held && inbox.length === 1) queueMicrotask(flush);
           };
@@ -590,7 +595,7 @@ async function conversation(
         speechCorrectionWord: "scratch",
       }),
     }),
-    fallbackEndpoint: options.fallback ?? (() => ({ push: () => null })),
+    ...(options.fallback ? { fallbackEndpoint: options.fallback } : {}),
     now: () => clock,
   });
   const ledger = createSpokenSendLedger({
@@ -624,7 +629,7 @@ async function conversation(
     },
     now: () => clock,
     timer: (ms, run) => {
-      const timer = { at: clock + ms, run, live: true };
+      const timer = { at: clock + ms, run, live: !options.throttled };
       timers.push(timer);
       return () => {
         timer.live = false;
@@ -640,6 +645,7 @@ async function conversation(
     controller,
     capture,
     sockets,
+    chunks,
     requests,
     submits,
     states,
@@ -747,7 +753,7 @@ function scriptedFallback(script: {
 
 // A fallback endpoint replaying `events`, each on the first frame at or past its capture sample.
 function fallbackScript(
-  events: ReadonlyArray<{ readonly at: number; readonly event: NonNullable<FallbackEvent> }>,
+  events: ReadonlyArray<{ readonly at: number; readonly event: FallbackEvent }>,
 ) {
   return (): FallbackEndpoint => {
     let next = 0;
@@ -761,7 +767,6 @@ function fallbackScript(
     };
   };
 }
-type FallbackEvent = ReturnType<FallbackEndpoint["push"]>;
 
 const speechBusy = () =>
   Response.json(
@@ -1106,7 +1111,7 @@ describe("conversation capture", () => {
       fallback: fallbackScript([
         { at: 1_100 * MS, event: { kind: "speech" } },
         { at: 2_000 * MS, event: { kind: "end", endSample: 1_800 * MS, voicedMs: 600 } },
-        { at: 2_600 * MS, event: { kind: "speech" } },
+        { at: 2_600 * MS, event: { kind: "resume" } },
         { at: 4_500 * MS, event: { kind: "end", endSample: 4_200 * MS, voicedMs: 2_000 } },
       ]),
     });
@@ -1225,6 +1230,139 @@ describe("conversation capture", () => {
     await vi.waitFor(() => expect(h.submits.map((submit) => submit.text)).toEqual(["on this Mac"]));
     expect(h.sockets).toEqual([]);
     expect(h.requests).toEqual([]);
+  });
+
+  it.each([
+    ["Apple Speech", { kind: "device" } as const],
+    ["cloud batch", { kind: "cloud", prepared, provider: "openai" } as const],
+  ])(
+    "%s takes its end from the fallback, cutting the chunk that straddles it",
+    async (_label, transcriber) => {
+      const transcribe = vi.fn(async (_input: { locale: string; pcm: Uint8Array }) => ({
+        ok: true as const,
+        value: "batched",
+      }));
+      using _bridge = stubGlobal("desktopBridge", {
+        appleSpeech: {
+          prepare: async () => ({ ok: true, value: "en-US" }),
+          transcribe,
+          supportedLocales: async () => [],
+        },
+        getPreferredSystemLanguages: () => ["en-US"],
+      });
+      const uploads: Request[] = [];
+      await using h = await conversation({
+        transcriber,
+        route: (request) => {
+          if (!request.url.endsWith("/api/voice/cloud/openai/transcribe")) return undefined;
+          uploads.push(request);
+          return Promise.resolve(Response.json({ text: "batched" }));
+        },
+      });
+      h.play(1_000, "silence");
+      h.play(810, "speech"); // the last voiced frame ends at 1 820 ms, inside a 100 ms chunk
+      await vi.waitFor(() => expect(h.state().status).toEqual({ kind: "capturing" }));
+      h.play(1_400, "silence");
+      await vi.waitFor(() => expect(h.submits.map((submit) => submit.text)).toEqual(["batched"]));
+      const pcm =
+        transcriber.kind === "device"
+          ? new Float32Array(transcribe.mock.calls[0]![0].pcm.slice().buffer)
+          : await transcribedPcm(uploads[0]!);
+      const end = 1_820 * MS;
+      expect(positions(h.heard, 0, pcm)).toEqual({ start: 500 * MS, end });
+      expect(h.chunks.some((chunk) => chunk.start < end && chunk.end > end)).toBe(true);
+      expect(h.sockets).toEqual([]);
+    },
+  );
+
+  it("with the tab hidden and timers throttled, the fallback ends on frame time", async () => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    using _hidden = { [Symbol.dispose]: () => Reflect.deleteProperty(document, "hidden") };
+    using _timers = fakeTimers(); // never advanced: no timer fires while hidden
+    const transcribe = vi.fn(async (_input: { locale: string; pcm: Uint8Array }) => ({
+      ok: true as const,
+      value: "while hidden",
+    }));
+    using _bridge = stubGlobal("desktopBridge", {
+      appleSpeech: {
+        prepare: async () => ({ ok: true, value: "en-US" }),
+        transcribe,
+        supportedLocales: async () => [],
+      },
+      getPreferredSystemLanguages: () => ["en-US"],
+    });
+    await using h = await conversation({ transcriber: { kind: "device" }, throttled: true });
+    h.play(1_000, "silence");
+    h.play(800, "speech");
+    await vi.waitFor(() => expect(h.state().status).toEqual({ kind: "capturing" }));
+    h.play(1_180, "silence");
+    expect(h.state().status).toEqual({ kind: "capturing" });
+    h.play(20, "silence"); // the frame that completes 1.2 s below the margin
+    expect(h.state().status).toEqual({ kind: "transcribing" });
+    await vi.waitFor(() => expect(transcribe).toHaveBeenCalledOnce());
+    const pcm = new Float32Array(transcribe.mock.calls[0]![0].pcm.slice().buffer);
+    expect(positions(h.heard, 0, pcm)).toEqual({ start: 500 * MS, end: 1_800 * MS });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("endpointing lost after the fallback's end keeps the audio the server heard and finishes once", async () => {
+    await using h = await conversation();
+    h.play(1_000, "silence");
+    h.play(200, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    socket.receive({ type: "speech-start", startSample: 8_000 });
+    let acked = 0;
+    const ack = () => {
+      while (acked < audioFrames(socket).length)
+        socket.receive({ type: "update", revision: ++acked, text: null });
+    };
+    h.play(600, "speech");
+    h.play(1_500, "silence"); // the fallback ended at 1 800 ms while the server still listened
+    ack();
+    expect(h.state().status).toEqual({ kind: "capturing" });
+    socket.receive({ type: "endpointing-lost" });
+    h.play(40, "silence"); // the worklet acknowledges the cut
+    ack();
+    // The loss arrived at 3 300 ms; positions on the socket count from the pre-roll at 500 ms.
+    await vi.waitFor(() =>
+      expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 2_800 * MS }),
+    );
+    expect(commands(socket).filter((command) => command.type === "finish")).toHaveLength(1);
+    socket.receive({ type: "finished", text: "kept it all" });
+    await vi.waitFor(() => expect(h.submits.map((submit) => submit.text)).toEqual(["kept it all"]));
+  });
+
+  it("endpointing lost while resumed speech is still unconfirmed keeps the new phrase", async () => {
+    await using h = await conversation();
+    h.play(1_000, "silence");
+    h.play(200, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    socket.receive({ type: "speech-start", startSample: 8_000 });
+    let acked = 0;
+    const ack = () => {
+      while (acked < audioFrames(socket).length)
+        socket.receive({ type: "update", revision: ++acked, text: null });
+    };
+    h.play(600, "speech");
+    h.play(1_400, "silence"); // the fallback ended at 1 800 ms while the server still listened
+    h.play(100, "speech"); // the speaker resumes; too short for the fallback to confirm
+    ack();
+    socket.receive({ type: "endpointing-lost" });
+    h.play(500, "speech");
+    ack();
+    expect(commands(socket).filter((command) => command.type === "finish")).toEqual([]);
+    h.play(1_240, "silence");
+    ack();
+    // The resumed phrase ended at 3 800 ms; positions on the socket count from the pre-roll at 500 ms.
+    await vi.waitFor(() =>
+      expect(commands(socket).filter((command) => command.type === "finish")).toEqual([
+        { type: "finish", endSample: 3_300 * MS },
+      ]),
+    );
   });
 
   it("speech right after unmuting starts the pre-roll at the unmute, and the fallback sees no muted energy", async () => {
@@ -1378,7 +1516,6 @@ describe("conversation capture", () => {
         transcriber: { kind: "device" },
         getTranscriptionOptions: () => DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
       }),
-      fallbackEndpoint: () => ({ push: () => null }),
     });
     const listener = { onset() {}, frame() {} };
     const older = capture.open(listener, { gated: false }).catch(() => undefined);
