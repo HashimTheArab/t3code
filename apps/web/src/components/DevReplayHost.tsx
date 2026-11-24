@@ -9,6 +9,7 @@ import { useEffect, useEffectEvent, useState } from "react";
 import { T, useGT, Var } from "gt-react";
 
 import { newMessageId, newThreadId } from "~/lib/utils";
+import { devVoiceConversation, voiceTiming } from "../speech/useVoiceConversation";
 import { useProjects, useThreadShell } from "../state/entities";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { primaryServerProvidersAtom } from "../state/server";
@@ -99,6 +100,13 @@ export function DevReplayHost() {
     window.t3dev = {
       replayScenarios: () => listScenarios(),
       replay: (scenario) => replayFromConsole(scenario),
+      voice: {
+        start: () => devVoiceConversation()?.start(),
+        end: () => devVoiceConversation()?.end(),
+        headphones: (on) => devVoiceConversation()?.headphones(on),
+        state: () => devVoiceConversation()?.state ?? null,
+        marks: voiceTiming,
+      },
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat) return;

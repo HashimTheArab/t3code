@@ -71,12 +71,16 @@ export function resolveQueuedEditExit(input: {
 export function queuedRunEditBlockedReason(
   input: {
     readonly openQuestionCount: number;
+    /** A spoken send may still reach the thread; an edit must not race it. */
+    readonly voiceSending?: boolean;
   },
   resolve: MFunctionType = mFallback,
 ): string | null {
   return input.openQuestionCount > 0
     ? resolve(msg("Answer the question to edit queued messages"))
-    : null;
+    : input.voiceSending === true
+      ? resolve(msg("Voice message sending"))
+      : null;
 }
 
 interface ExitWatch<E> {

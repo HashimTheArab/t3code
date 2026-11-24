@@ -92,6 +92,11 @@ const queuedRunEdits = makeQueuedRunEditStore<EditingQueuedRun>({
   label: "web-queued-run-edits",
 });
 
+/** Whether a queued-message edit is open on the route thread, read outside React. */
+export function hasOpenQueuedRunEdit(routeThreadRef: ScopedThreadRef): boolean {
+  return appAtomRegistry.get(queuedRunEdits.atom)[scopedThreadKey(routeThreadRef)] !== undefined;
+}
+
 interface QueuedRunEditContent {
   readonly prompt: string;
   readonly images: ReadonlyArray<ComposerImageAttachment>;
@@ -212,6 +217,8 @@ export function useQueuedRunEdit(input: {
   readonly serverProjection: ThreadStructure | null;
   readonly promptRef: { current: string };
   readonly composerRef: RefObject<ChatComposerHandle | null>;
+  /** A spoken send may still reach the thread, read when an edit opens. */
+  readonly voiceSending: (threadRef: ScopedThreadRef) => boolean;
 }) {
   const {
     environmentId,
@@ -279,6 +286,15 @@ export function useQueuedRunEdit(input: {
 
   const beginEdit = useStableCallback((request: EditQueuedRunRequest) => {
     if (activeThreadId === null) return;
+    // A voice send and an edit never overlap: the edit could land before or after it.
+    if (input.voiceSending({ environmentId, threadId: activeThreadId })) {
+      toastManager.add({
+        type: "info",
+        title: m(msg("Voice message sending")),
+        description: m(msg("Edit queued messages once it is sent or dismissed.")),
+      });
+      return;
+    }
     if (editing !== null && editing.runId !== request.runId) clearEditDraft(editing.runId);
     const target = queuedRunEditDraftId(routeThreadRef, request.runId);
     const sentText = stripAttachmentOnlyBootstrapPrompt(request.text);

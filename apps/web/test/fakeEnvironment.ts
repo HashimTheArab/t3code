@@ -111,11 +111,12 @@ const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
 const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
   supportsIssues = false,
+  capabilities: Record<string, unknown> = {},
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
       ...descriptor,
-      capabilities: { ...descriptor.capabilities, issues: supportsIssues },
+      capabilities: { ...descriptor.capabilities, issues: supportsIssues, ...capabilities },
     },
     auth,
     cwd: "/workspace/render",
@@ -362,7 +363,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
   };
 }
 
-function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
+export function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
   const shell = shellOf(thread);
   const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = thread.items.map(
     (item, position) => ({
@@ -564,23 +565,51 @@ const client = new Proxy(handlers, {
     }),
 });
 
-const session: EnvironmentConnectionLease["session"] = {
-  client: client as unknown as WsRpcProtocolClient,
-  initialConfig: Effect.sync(serverConfig),
-  subscribeServerConfig: () =>
-    subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
-  ready: Effect.void,
-  probe: Effect.void,
-  inboundFrames: Effect.succeed(0),
-  closed: Effect.never,
-};
+// Each connection gets its own session, so a reconnect is a new session to everything above.
+let closeSession: Deferred.Deferred<never, ConnectionAttemptError> | null = null;
+function openSession(): EnvironmentConnectionLease["session"] {
+  const closed = Deferred.makeUnsafe<never, ConnectionAttemptError>();
+  closeSession = closed;
+  return {
+    client: client as unknown as WsRpcProtocolClient,
+    initialConfig: Effect.sync(serverConfig),
+    subscribeServerConfig: () =>
+      subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
+    ready: Effect.void,
+    probe: Effect.void,
+    inboundFrames: Effect.succeed(0),
+    closed: Deferred.await(closed),
+  };
+}
 
-/** Stands in for client-runtime's ConnectionDriver: every connection opens the session above. */
+/** Drops the live session; the app reconnects to a server with `capabilities` merged in. */
+export async function dropSession(capabilities: Record<string, unknown> = {}): Promise<void> {
+  const closed = closeSession;
+  if (closed === null) throw new Error("No live session");
+  baseServerConfig = {
+    ...baseServerConfig,
+    environment: {
+      ...baseServerConfig.environment,
+      capabilities: { ...baseServerConfig.environment.capabilities, ...capabilities },
+    },
+  };
+  closeSession = null;
+  // Loaded late: the connection module imports the driver this file stands in for.
+  const { ConnectionTransientError } = await import("@t3tools/client-runtime/connection");
+  await Effect.runPromise(
+    Deferred.fail(
+      closed,
+      new ConnectionTransientError({ reason: "transport", detail: "The socket dropped." }),
+    ),
+  );
+}
+
+/** Stands in for client-runtime's ConnectionDriver: every connection opens a fresh session. */
 export const fakeDriver = {
   connect: (
     entry: ConnectionCatalogEntry,
   ): Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope> =>
-    Effect.succeed({
+    Effect.sync(() => ({
       prepared: {
         environmentId: ENVIRONMENT_ID,
         label: descriptor.label,
@@ -589,9 +618,9 @@ export const fakeDriver = {
         httpAuthorization: null,
         target: entry.target,
       },
-      session,
+      session: openSession(),
       refusedRouteIds: [],
-    }),
+    })),
   preflight: () => Effect.succeed(true),
   checkHost: () => Effect.succeed<RouteCheck>("unchecked"),
 };
@@ -612,6 +641,8 @@ export function installFakeEnvironment(
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
+    /** Merged into the environment's advertised capabilities. */
+    readonly capabilities?: Record<string, unknown>;
   },
 ): Disposable {
   threads = fixtures;
@@ -619,6 +650,7 @@ export function installFakeEnvironment(
     ...makeServerConfig(
       options?.providers ?? [CODEX_PROVIDER],
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
+      options?.capabilities,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };

@@ -46,7 +46,8 @@ import {
   resolveDraftHeroState,
   resolveThreadErrorBanner,
 } from "./ChatView.logic";
-import { useQueuedRunEdit } from "./chat/useQueuedRunEdit";
+import { hasOpenQueuedRunEdit, useQueuedRunEdit } from "./chat/useQueuedRunEdit";
+import { useVoiceConversation, voiceSendUnresolved } from "../speech/useVoiceConversation";
 import { recallCheckoutIsRepo, rememberCheckoutIsRepo } from "./ChatView.logic";
 import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnvironments";
 import { useStableCallback } from "../hooks/useStableCallback";
@@ -552,6 +553,7 @@ export default function ChatView(props: ChatViewProps) {
     serverProjection,
     promptRef,
     composerRef,
+    voiceSending: voiceSendUnresolved,
   });
   const composerDraftTarget = queuedRunEdit.draftTarget;
   const reportedModelSelection = serverProjection
@@ -1950,9 +1952,41 @@ export default function ChatView(props: ChatViewProps) {
 
   const { focusComposer: focusComposerStable, scheduleComposerFocus: scheduleComposerFocusStable } =
     useComposerFocus(composerRef);
+  const composerSendDisabledReason = !canOperateThread
+    ? gt("This connection cannot change threads.")
+    : isEnvironmentChanging
+      ? gt("Preparing machine")
+      : isRevertingCheckpoint
+        ? gt("Rewinding conversation")
+        : feedbackUploading
+          ? gt("Sending feedback")
+          : threadDetailLoading
+            ? gt("Messages loading")
+            : worktreeSetupBlocksSend
+              ? gt("Preparing worktree")
+              : projectCloneSendBlockReason;
+  const voice = useVoiceConversation({
+    threadRef: routeThreadRef,
+    serverThread: isServerThread,
+    unavailable: !canOperateThread
+      ? gt("This connection cannot change threads.")
+      : isProviderSubagent
+        ? gt("This thread is read-only.")
+        : serverProjection?.thread.archivedAt != null
+          ? gt("Unarchive the thread to talk")
+          : isEnvironmentChanging
+            ? gt("Preparing machine")
+            : null,
+    sendBlocked: composerSendDisabledReason,
+    background: backgroundThread,
+    editing: queuedRunEdit.isEditing,
+    readEditing: () => hasOpenQueuedRunEdit(routeThreadRef),
+  });
   const canInterruptRunningThread =
     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
   const onInterrupt = async () => {
+    // The composer's Stop is the only way to stop the agent; it also drops unsent speech.
+    voice.stop();
     if (
       !activeThread ||
       !readEnvironmentScope(activeThread.environmentId, AuthOrchestrationOperateScope)
@@ -3245,7 +3279,12 @@ export default function ChatView(props: ChatViewProps) {
           optimisticMessages={optimisticUserMessages}
           editingRunId={queuedRunEdit.editingRunId}
           editBlockedReason={queuedRunEditBlockedReason(
-            { openQuestionCount: pendingUserInputs.length },
+            {
+              openQuestionCount: pendingUserInputs.length,
+              voiceSending: voice.sends.some(
+                (send) => send.status === "sending" || send.status === "unknown",
+              ),
+            },
             messages,
           )}
           onEditQueuedRun={queuedRunEdit.beginEdit}
@@ -3861,21 +3900,7 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                                 canResume={canResume}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
-                                sendDisabledReason={
-                                  !canOperateThread
-                                    ? gt("This connection cannot change threads.")
-                                    : isEnvironmentChanging
-                                      ? gt("Preparing machine")
-                                      : isRevertingCheckpoint
-                                        ? gt("Rewinding conversation")
-                                        : feedbackUploading
-                                          ? gt("Sending feedback")
-                                          : threadDetailLoading
-                                            ? gt("Messages loading")
-                                            : worktreeSetupBlocksSend
-                                              ? gt("Preparing worktree")
-                                              : projectCloneSendBlockReason
-                                }
+                                sendDisabledReason={composerSendDisabledReason}
                                 isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                 bannerItems={
                                   isDraftHeroState || composerBannerItems.length === 0

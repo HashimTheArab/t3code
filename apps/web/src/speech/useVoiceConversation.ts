@@ -1,0 +1,712 @@
+import { useAtomValue } from "@effect/atom-react";
+import type { RpcSession } from "@t3tools/client-runtime/rpc";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
+import { environmentConnectionAtom, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import {
+  resolveActiveThreadRun,
+  threadTurnCapabilities,
+} from "@t3tools/client-runtime/state/thread-workflows";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import {
+  type AppliedThreadEvent,
+  observeThreadEvents,
+} from "@t3tools/client-runtime/state/threads";
+import {
+  type ConversationController,
+  type ConversationHeldPause,
+  type ConversationState,
+  type ConversationSuspension,
+  type ConversationThreadView,
+  createSpokenSendLedger,
+  createThreadEventReducer,
+  type SpokenAdmission,
+  type SpokenSendItem,
+  type SpokenSendLedger,
+  type SpokenSubmit,
+  startConversation,
+  type UtteranceListener,
+  type VoiceThreadEvent,
+} from "@t3tools/client-runtime/voice-conversation";
+import { VoiceTranscriptionError } from "@t3tools/client-runtime/voice-input";
+import {
+  AuthOrchestrationOperateScope,
+  CommandId,
+  type EnvironmentId,
+  type ScopedThreadRef,
+  type SpeechTranscriptionOptions,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { msg, useGT } from "gt-react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+
+import { connectionAtomRuntime } from "../connection/runtime";
+import { getClientSettings } from "../hooks/useSettings";
+import { getActiveLocale, m } from "../i18n/messages";
+import { newMessageId, randomUUID } from "../lib/utils";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { useEnvironment } from "../state/environments";
+import { readEnvironmentScope } from "../state/session";
+import {
+  childThreadApprovalsAtom,
+  environmentThreadDetails,
+  threadEnvironment,
+} from "../state/threads";
+import { chooseRecordingMicrophone } from "./browserMicrophones";
+import { createBrowserConversationCapture } from "./browserPcmCapture";
+import { type ConversationTranscriber, createConversationDestination } from "./browserVoiceInput";
+import {
+  beginDeviceConversation,
+  createDeviceSpeechOutput,
+  loadCaptionsOnlyNotice,
+} from "./deviceSpeech";
+import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
+import { useVoiceTranscriptionDestination } from "./useEnvironmentSpeechInput";
+import { spokenTurnInput, submitOutcome } from "./useVoiceConversation.logic";
+import { bindAudioGrant, subscribeAudioGrant } from "./voiceConsent";
+
+/** The monotonic clock capture stamps audio with; tests drive it with the audio they play. */
+export const voiceClock = { now: () => performance.now() };
+
+// Outcomes outlive the route, so a re-entered thread is still gated by an unknown send.
+const ledgers = new Map<EnvironmentId, SpokenSendLedger>();
+
+function environmentLedger(environmentId: EnvironmentId): SpokenSendLedger {
+  let ledger = ledgers.get(environmentId);
+  if (ledger === undefined) {
+    ledger = createSpokenSendLedger();
+    ledgers.set(environmentId, ledger);
+  }
+  return ledger;
+}
+
+/** A spoken send that may still reach the thread; a queued edit waits until it settles. */
+export function voiceSendUnresolved(ref: ScopedThreadRef): boolean {
+  return (
+    ledgers
+      .get(ref.environmentId)
+      ?.items(ref.threadId)
+      .some((item) => item.status === "sending" || item.status === "unknown") ?? false
+  );
+}
+
+const sameItem = (a: SpokenSendItem, b: SpokenSendItem) =>
+  a.id === b.id && a.status === b.status && JSON.stringify(a.reason) === JSON.stringify(b.reason);
+
+// `items()` allocates on every read; React needs the same array until something changed.
+const itemSnapshots = new WeakMap<SpokenSendLedger, Map<ThreadId, ReadonlyArray<SpokenSendItem>>>();
+const NO_ITEMS: ReadonlyArray<SpokenSendItem> = [];
+function stableItems(ledger: SpokenSendLedger, threadId: ThreadId) {
+  let byThread = itemSnapshots.get(ledger);
+  if (byThread === undefined) itemSnapshots.set(ledger, (byThread = new Map()));
+  const previous = byThread.get(threadId) ?? NO_ITEMS;
+  const next = ledger.items(threadId);
+  if (next.length === previous.length && next.every((item, i) => sameItem(item, previous[i]!))) {
+    return previous;
+  }
+  byThread.set(threadId, next);
+  return next;
+}
+
+export interface VoiceMark {
+  readonly kind:
+    | "gate-onset"
+    | "speech-start"
+    | "endpoint"
+    | "transcript"
+    | "submit"
+    | "answer"
+    | "first-audio";
+  readonly at: number;
+  readonly detail?: string; // the speech-start's confirmer, the endpoint's source
+}
+
+// Diagnostics for R13's popover and t3dev, outside React. A no-speech onset leaves its count only.
+const timing = { marks: [] as VoiceMark[], noSpeech: 0 };
+const recordMarks = (marks: ReadonlyArray<VoiceMark>) => {
+  timing.marks.push(...marks);
+  timing.marks.splice(0, Math.max(0, timing.marks.length - 20));
+};
+const markNow = (kind: VoiceMark["kind"], detail?: string): VoiceMark => ({
+  kind,
+  at: voiceClock.now(),
+  ...(detail === undefined ? {} : { detail }),
+});
+
+/** Timing marks so far, oldest first, and how many gate onsets heard no speech. */
+export function voiceTiming(): {
+  readonly marks: ReadonlyArray<VoiceMark>;
+  readonly noSpeech: number;
+} {
+  return { marks: [...timing.marks], noSpeech: timing.noSpeech };
+}
+
+type Capture = ReturnType<typeof createBrowserConversationCapture>;
+
+// An utterance's marks wait until its transcript; a no-speech end drops them for a count.
+function timedUtterances(utterances: Capture["utterances"]): Capture["utterances"] {
+  return {
+    open(start, listener) {
+      let pending: VoiceMark[] | null = [
+        markNow(start.kind === "onset" ? "gate-onset" : "speech-start", start.kind),
+      ];
+      const add = (next: VoiceMark) => pending?.push(next);
+      const timed: UtteranceListener = {
+        speechStart(by) {
+          add(markNow("speech-start", by));
+          listener.speechStart(by);
+        },
+        endpoint(endpoint) {
+          add(markNow("endpoint", endpoint.source));
+          listener.endpoint(endpoint);
+        },
+        noSpeech() {
+          pending = null;
+          timing.noSpeech += 1;
+          listener.noSpeech();
+        },
+        capped: (at) => listener.capped(at),
+        failed: () => listener.failed(),
+      };
+      const utterance = utterances.open(start, timed);
+      return {
+        ...utterance,
+        async end() {
+          const transcript = await utterance.end();
+          add(markNow("transcript"));
+          if (pending) recordMarks(pending);
+          pending = null;
+          return transcript;
+        },
+      };
+    },
+  };
+}
+
+function transcriptionOptions(): SpeechTranscriptionOptions {
+  const settings = getClientSettings();
+  return {
+    speechLanguage: settings.speechLanguage,
+    speechTranslateToEnglish: settings.speechTranslateToEnglish,
+    speechCustomWords: settings.speechCustomWords,
+    speechRemoveFillerWords: settings.speechRemoveFillerWords,
+    speechSilenceFiltering: true,
+  };
+}
+
+function agentVoice() {
+  const language = getClientSettings().speechLanguage;
+  return {
+    id: null,
+    language: language === "auto" ? (preferredSpeechLanguages()[0] ?? "") : language,
+    rate: 1,
+  };
+}
+
+function threadView(
+  projection: ThreadStructure | null,
+  live: boolean,
+  pendingRequest: boolean,
+): ConversationThreadView {
+  const turns = projection === null ? null : threadTurnCapabilities(projection);
+  return {
+    running: projection !== null && resolveActiveThreadRun(projection) !== null,
+    turns: turns && {
+      supportsActiveSteering: turns.supportsActiveSteering,
+      ...(turns.activeSteeringInterruptsTools === undefined
+        ? {}
+        : { activeSteeringInterruptsTools: turns.activeSteeringInterruptsTools }),
+    },
+    followUpBehavior: getClientSettings().followUpBehavior,
+    pendingRequest,
+    live,
+    hasMessage: (id) => projection?.messages.some((message) => message.id === id) ?? false,
+  };
+}
+
+const NO_CONNECTION: ReturnType<typeof environmentConnectionAtom> = Atom.make(
+  AsyncResult.success(null),
+);
+const connectionAtom = (environmentId: EnvironmentId | null) =>
+  environmentId === null
+    ? NO_CONNECTION
+    : environmentConnectionAtom(connectionAtomRuntime, environmentId);
+const connectedSession = (
+  result: AsyncResult.AsyncResult<
+    readonly [{ readonly phase: string }, Option.Option<RpcSession>] | null
+  >,
+) => {
+  const connection = AsyncResult.getOrElse(result, () => null);
+  return connection?.[0].phase === "connected" ? Option.getOrNull(connection[1]) : null;
+};
+
+interface SessionInput {
+  readonly token: object;
+  readonly ref: ScopedThreadRef;
+  readonly bound: RpcSession;
+  readonly grantId: string;
+  readonly transcriber: () => ConversationTranscriber | null;
+  /** ChatView's reason this thread cannot take a message right now, read at each send. */
+  readonly sendBlocked: () => string | null;
+  readonly editing: () => boolean;
+  readonly suspended: ReadonlySet<ConversationSuspension>;
+  readonly onState: (state: ConversationState) => void;
+  readonly onEnd: () => void;
+}
+
+/** One conversation on one thread: binds the controller to capture, the thread and its sends. */
+function openSession(input: SessionInput) {
+  const { ref } = input;
+  const registry = appAtomRegistry;
+  const ledger = environmentLedger(ref.environmentId);
+  const reducer = createThreadEventReducer();
+  const quiet = environmentThreadDetails.quietThreadAtom(ref);
+  const status = environmentThreadDetails.statusAtom(ref);
+  const sequence = environmentThreadDetails.sequenceAtom(ref);
+  const synced = environmentThreadDetails.syncedSessionAtom(ref);
+  const connection = connectionAtom(ref.environmentId);
+  const children = childThreadApprovalsAtom(ref);
+  const abort = new AbortController();
+  const suspended = new Set(input.suspended);
+  const hasAudioConsent = bindAudioGrant(input.grantId);
+  let bound = input.bound;
+  let connectionLost = false;
+  let controller: ConversationController | null = null;
+  let ended = false;
+  let initial: VoiceThreadEvent[] = [];
+  let applied: AppliedThreadEvent[] = [];
+
+  const bindable = (session: RpcSession) =>
+    registry.get(synced) === session && connectedSession(registry.get(connection)) === session;
+  const projection = () => registry.get(quiet)?.projection ?? null;
+  const live = () => registry.get(status) === "live";
+  const view = () => threadView(projection(), live(), reducer.pendingRequest());
+
+  const deliver = (events: ReadonlyArray<VoiceThreadEvent>) => {
+    if (events.length === 0) return;
+    if (events.some((event) => event.kind === "answer")) recordMarks([markNow("answer")]);
+    if (controller === null) initial = [...initial, ...events];
+    else controller.threadEvents(events);
+    // A run stopped from any device stops voice as the Stop control does.
+    if (events.some((event) => event.kind === "run-ended" && event.status !== "failed")) {
+      controller?.stop();
+    }
+  };
+  // Events land inside the thread's state update, so they are handled once it published.
+  const flushApplied = () => {
+    for (const event of applied.splice(0)) {
+      deliver(reducer.event(event));
+      controller?.request(reducer.pendingRequest());
+    }
+  };
+  const onThread = () => {
+    flushApplied();
+    const current = projection();
+    if (current !== null && live()) deliver(reducer.view(current, registry.get(sequence)));
+    controller?.updateThread(view());
+    if (controller !== null && !connectionLost && !bindable(bound)) {
+      connectionLost = true;
+      controller.pause("connection-lost");
+    }
+  };
+  const onChildren = () => {
+    deliver(reducer.childApprovals(registry.get(children)));
+    controller?.request(reducer.pendingRequest());
+  };
+
+  const capture = createBrowserConversationCapture({
+    now: () => voiceClock.now(),
+    getMicrophoneId: chooseRecordingMicrophone,
+    hasAudioConsent,
+    onConsentChange: subscribeAudioGrant,
+    onDeviceChange: () => controller?.headphones(false),
+    destination: (mode, signal) => {
+      const transcriber = input.transcriber();
+      return transcriber === null
+        ? Promise.reject(
+            new VoiceTranscriptionError({
+              code: "unavailable",
+              message: m(msg("Transcription connection lost")),
+            }),
+          )
+        : createConversationDestination({
+            transcriber,
+            getTranscriptionOptions: transcriptionOptions,
+          })(mode, signal);
+    },
+  });
+
+  // Every check a send needs that the controller cannot see, read just before its frame.
+  const submit = async (send: SpokenSubmit, admit: () => SpokenAdmission) => {
+    const session = bound;
+    const thread = projection()?.thread;
+    if (thread === undefined)
+      return { kind: "failed", committed: "no", cause: "connection-lost" } as const;
+    let refusal: SpokenAdmission = null;
+    let admitted = false;
+    const pinnedAdmit = () => {
+      refusal =
+        registry.get(synced) !== session
+          ? "connection-lost"
+          : input.editing()
+            ? "editing"
+            : !readEnvironmentScope(ref.environmentId, AuthOrchestrationOperateScope) ||
+                input.sendBlocked() !== null
+              ? "withdrawn"
+              : admit();
+      admitted = refusal === null;
+      if (admitted) recordMarks([markNow("submit")]);
+      return admitted;
+    };
+    const result = await runAtomCommand(
+      registry,
+      threadEnvironment.startTurn,
+      {
+        environmentId: ref.environmentId,
+        input: { ...spokenTurnInput(thread, send), pinned: { session, admit: pinnedAdmit } },
+      },
+      { reportFailure: false },
+    );
+    return submitOutcome(result, admitted, refusal);
+  };
+
+  const unsubscribers = [
+    registry.subscribe(quiet, onThread),
+    registry.subscribe(status, onThread),
+    registry.subscribe(sequence, () => {}),
+    registry.subscribe(synced, onThread),
+    registry.subscribe(connection, onThread),
+    registry.subscribe(children, onChildren),
+    observeThreadEvents(ref, (event) => {
+      if (applied.push(event) === 1) queueMicrotask(onThread);
+    }),
+    subscribeAudioGrant(() => {
+      if (!hasAudioConsent()) end("consent");
+    }),
+  ];
+  const releaseSounds = beginDeviceConversation(ref);
+  {
+    const current = projection();
+    if (current !== null && live()) deliver(reducer.view(current, registry.get(sequence)));
+    deliver(reducer.childApprovals(registry.get(children)));
+  }
+
+  function end(reason: "user" | "left" | "consent") {
+    if (ended) return;
+    ended = true;
+    abort.abort();
+    for (const unsubscribe of unsubscribers) unsubscribe();
+    releaseSounds();
+    void controller?.end(reason);
+    input.onEnd();
+  }
+
+  void startConversation(
+    {
+      threadId: ref.threadId,
+      view: view(),
+      capture: capture.capture,
+      utterances: timedUtterances(capture.utterances),
+      ledger,
+      submit,
+      speech: {
+        output: createDeviceSpeechOutput(() => recordMarks([markNow("first-audio")])),
+        voice: agentVoice,
+        requestSummary: (key) => reducer.requestSummary(key),
+        translate: m,
+      },
+      ids: () => ({ messageId: newMessageId(), commandId: CommandId.make(randomUUID()) }),
+      now: () => voiceClock.now(),
+      timer: (ms, run) => {
+        const timer = setTimeout(run, ms);
+        return () => clearTimeout(timer);
+      },
+      uiLocale: getActiveLocale,
+      onStateChange: input.onState,
+    },
+    abort.signal,
+  ).then((started) => {
+    if (started === null) return;
+    // End may have run while the previous conversation released the microphone.
+    if (ended) return void started.end("left");
+    controller = started;
+    for (const reason of suspended) started.suspend(reason, true);
+    started.threadEvents(initial);
+    initial = [];
+    onThread();
+  });
+
+  return {
+    token: input.token,
+    ref,
+    grantId: input.grantId,
+    end,
+    get controller() {
+      return controller;
+    },
+    suspend(reason: ConversationSuspension, on: boolean) {
+      if (on) suspended.add(reason);
+      else suspended.delete(reason);
+      controller?.suspend(reason, on);
+    },
+    pause(reason: ConversationHeldPause) {
+      controller?.pause(reason);
+    },
+    /** Rebinds sends to the session the thread synchronized on since the pause. */
+    resume(session: RpcSession | null) {
+      if (session !== null && bindable(session)) {
+        bound = session;
+        connectionLost = false;
+      }
+      if (!connectionLost) void controller?.resume();
+    },
+  };
+}
+
+type VoiceSession = ReturnType<typeof openSession>;
+
+let devConversation: (() => VoiceConversation) | null = null;
+/** Dev builds: the open thread's conversation, for `window.t3dev.voice`. */
+export function devVoiceConversation(): VoiceConversation | null {
+  return devConversation?.() ?? null;
+}
+
+export interface VoiceConversation {
+  /** Why a conversation cannot start here, or null when it can. */
+  readonly availability: string | null;
+  readonly state: ConversationState | null;
+  readonly sends: ReadonlyArray<SpokenSendItem>;
+  /** Why Resume would be refused while a held pause lasts. */
+  readonly resumeBlocked: string | null;
+  /** Why replies show as captions only. */
+  readonly captionsNotice: string | null;
+  /** Call inside the gesture: speech must be primed while the page has activation. */
+  readonly start: () => void;
+  readonly end: () => void;
+  readonly resume: () => void;
+  /** The composer's Stop: also drops everything voice has not yet sent. */
+  readonly stop: () => void;
+  readonly headphones: (on: boolean) => void;
+  readonly dismiss: (id: string) => void;
+  /** An unsent transcript's text for the composer, or null. */
+  readonly take: (id: string) => string | null;
+}
+
+/**
+ * A voice conversation with the open thread's agent. Sends go through the thread's own send
+ * command and never touch the typed draft.
+ */
+export function useVoiceConversation(input: {
+  readonly threadRef: ScopedThreadRef;
+  readonly serverThread: boolean;
+  /** Why this view can never talk to the thread (read-only, archived, no operate, switching). */
+  readonly unavailable: string | null;
+  /** Why the thread cannot take a message right now; refuses Start and each send. */
+  readonly sendBlocked: string | null;
+  readonly background: boolean;
+  /** A queued-message edit is open; read again at each send. */
+  readonly editing: boolean;
+  readonly readEditing: () => boolean;
+}): VoiceConversation {
+  const gt = useGT();
+  const { threadRef } = input;
+  const { environmentId, threadId } = threadRef;
+  const ledger = environmentLedger(environmentId);
+  const destination = useVoiceTranscriptionDestination();
+  const config = useEnvironment(threadRef.environmentId)?.serverConfig;
+  const spokenMessages = config?.environment.capabilities.spokenMessages === true;
+  const syncedSession = useAtomValue(environmentThreadDetails.syncedSessionAtom(threadRef));
+  const currentSession = useAtomValue(connectionAtom(threadRef.environmentId), connectedSession);
+  const transcriptionHost = useAtomValue(
+    connectionAtom(destination.device ? null : destination.environmentId),
+    connectedSession,
+  );
+  const sends = useSyncExternalStore(ledger.subscribe, () =>
+    stableItems(ledger, threadRef.threadId),
+  );
+  const [state, setState] = useState<ConversationState | null>(null);
+  const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
+  const sessionRef = useRef<VoiceSession | null>(null);
+  const transcriber: ConversationTranscriber | null = destination.device
+    ? destination.onDevice
+      ? { kind: "device" }
+      : null
+    : destination.prepared === null || transcriptionHost === null
+      ? null
+      : destination.cloudProvider
+        ? {
+            kind: "cloud",
+            prepared: destination.prepared,
+            provider: destination.cloudProvider,
+            model: destination.cloudModel,
+          }
+        : { kind: "environment", prepared: destination.prepared };
+  const latest = useRef({ input, transcriber });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed props for sends and utterances that read them after render
+  useLayoutEffect(() => {
+    latest.current = { input, transcriber };
+  });
+
+  const bindable = syncedSession !== null && syncedSession === currentSession;
+  const capable =
+    typeof window !== "undefined" &&
+    typeof AudioWorkletNode !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getUserMedia);
+  const availability =
+    input.unavailable ??
+    (!input.serverThread
+      ? gt("Send a first message to talk")
+      : (input.sendBlocked ??
+        (input.background
+          ? gt("Return to the thread to talk")
+          : !window.isSecureContext
+            ? gt("Voice conversations need HTTPS or localhost.")
+            : navigator.locks === undefined
+              ? gt("This browser cannot keep voice to one tab, so conversations are unavailable.")
+              : !capable
+                ? gt("This browser cannot capture audio.")
+                : destination.grantId === null
+                  ? gt("Choose where speech is transcribed in Settings → Voice.")
+                  : transcriber === null
+                    ? gt("Transcription connection lost")
+                    : !spokenMessages
+                      ? gt("This server cannot take spoken messages. Update it to talk.")
+                      : !bindable
+                        ? gt("Waiting for the thread to sync")
+                        : null)));
+  const resumeBlocked = !bindable
+    ? gt("Waiting for the thread to sync")
+    : !spokenMessages
+      ? gt("This server cannot take spoken messages. Update it to talk.")
+      : transcriber === null
+        ? gt("Transcription connection lost")
+        : null;
+  const active = state !== null && state.status.kind !== "ended";
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- confirms an unknown send from any live view, with or without a conversation
+  useEffect(() => {
+    const quiet = environmentThreadDetails.quietThreadAtom({ environmentId, threadId });
+    const status = environmentThreadDetails.statusAtom({ environmentId, threadId });
+    const confirm = () => {
+      const projection = appAtomRegistry.get(quiet)?.projection;
+      if (projection === undefined || appAtomRegistry.get(status) !== "live") return;
+      ledger.confirmSent(threadId, (id) =>
+        projection.messages.some((message) => message.id === id),
+      );
+    };
+    const unsubscribe = [
+      appAtomRegistry.subscribe(quiet, confirm),
+      appAtomRegistry.subscribe(status, confirm),
+    ];
+    confirm();
+    return () => unsubscribe.forEach((stop) => stop());
+  }, [ledger, environmentId, threadId]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- leaving the thread or unmounting ends the conversation and releases the microphone
+  useEffect(() => {
+    const key = threadKey({ environmentId, threadId });
+    return () => {
+      const session = sessionRef.current;
+      if (session !== null && threadKey(session.ref) === key) session.end("left");
+    };
+  }, [environmentId, threadId]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- archive, environment change or a lost scope end an open conversation
+  useEffect(() => {
+    if (input.unavailable !== null || !input.serverThread) sessionRef.current?.end("left");
+  }, [input.unavailable, input.serverThread]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a changed consent grant ends the conversation, idle or not
+  useEffect(() => {
+    const session = sessionRef.current;
+    if (session !== null && destination.grantId !== session.grantId) session.end("consent");
+  }, [destination.grantId]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the transcription host dropping while the thread stays connected is a held pause
+  useEffect(() => {
+    if (transcriber === null) sessionRef.current?.pause("transcription-lost");
+  }, [transcriber]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- forwards the background and queued-edit suspensions to the controller
+  useEffect(() => {
+    sessionRef.current?.suspend("background", input.background);
+  }, [input.background]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- forwards the queued-edit suspension to the controller
+  useEffect(() => {
+    sessionRef.current?.suspend("editing", input.editing);
+  }, [input.editing]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- taps and keys are presence while a conversation listens; unload ends it
+  useEffect(() => {
+    if (!active) return;
+    const presence = () => sessionRef.current?.controller?.presence();
+    const leave = () => sessionRef.current?.end("left");
+    document.addEventListener("pointerdown", presence, { passive: true });
+    document.addEventListener("keydown", presence, { passive: true });
+    window.addEventListener("pagehide", leave);
+    return () => {
+      document.removeEventListener("pointerdown", presence);
+      document.removeEventListener("keydown", presence);
+      window.removeEventListener("pagehide", leave);
+    };
+  }, [active]);
+
+  const conversation: VoiceConversation = {
+    availability,
+    state,
+    sends,
+    resumeBlocked,
+    captionsNotice,
+    start() {
+      const grantId = destination.grantId;
+      if (availability !== null || syncedSession === null || grantId === null) return;
+      sessionRef.current?.end("user");
+      const token = {}; // the callbacks' own session, before it is assigned
+      const current = () => sessionRef.current?.token === token;
+      const session = openSession({
+        token,
+        ref: threadRef,
+        bound: syncedSession,
+        grantId,
+        transcriber: () => latest.current.transcriber,
+        sendBlocked: () => latest.current.input.sendBlocked ?? latest.current.input.unavailable,
+        editing: latest.current.input.readEditing,
+        suspended: new Set<ConversationSuspension>(input.editing ? ["editing"] : []),
+        onState: (next) => {
+          if (current()) setState(next);
+        },
+        onEnd: () => {
+          if (!current()) return;
+          sessionRef.current = null;
+          setState(null);
+          setCaptionsNotice(null);
+        },
+      });
+      sessionRef.current = session;
+      void loadCaptionsOnlyNotice(agentVoice(), new AbortController().signal).then((notice) => {
+        if (current()) setCaptionsNotice(notice);
+      });
+    },
+    end: () => sessionRef.current?.end("user"),
+    resume: () => {
+      if (resumeBlocked === null) sessionRef.current?.resume(syncedSession);
+    },
+    stop: () => sessionRef.current?.controller?.stop(),
+    headphones: (on) => sessionRef.current?.controller?.headphones(on),
+    dismiss: (id) => ledger.dismiss(id),
+    take: (id) => ledger.take(id),
+  };
+
+  const devRef = useRef(conversation);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed conversation to the dev console API
+  useLayoutEffect(() => {
+    devRef.current = conversation;
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the open thread's conversation for the dev console API
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const read = () => devRef.current;
+    devConversation = read;
+    return () => {
+      if (devConversation === read) devConversation = null;
+    };
+  }, []);
+
+  return conversation;
+}
