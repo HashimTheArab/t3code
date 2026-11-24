@@ -383,6 +383,14 @@ export type ModelPreferences = {
 export const VoiceShortcutMode = Schema.Literals(["auto", "hold", "toggle"]);
 export type VoiceShortcutMode = typeof VoiceShortcutMode.Type;
 
+/** How a voice conversation opens utterances: on detected speech, or only while held. */
+export const VoiceConversationListen = Schema.Literals(["hands-free", "push-to-talk"]);
+export type VoiceConversationListen = typeof VoiceConversationListen.Type;
+export const VOICE_CONVERSATION_CAPTIONS_ONLY = "none";
+export const VoiceConversationRate = Schema.Number.check(
+  Schema.isBetween({ minimum: 0.5, maximum: 2 }),
+);
+
 export const VoiceMicrophoneEntry = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("default") }),
   Schema.Struct({ kind: Schema.Literal("device"), deviceId: Schema.String, label: Schema.String }),
@@ -579,6 +587,12 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
   voiceShortcutMode: VoiceShortcutMode.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
+  voiceConversationListen: VoiceConversationListen.pipe(
+    Schema.withDecodingDefault(Effect.succeed("hands-free" as const)),
+  ),
+  // An installed voice's id, "" for the best one for the language, or captions only.
+  voiceConversationVoice: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  voiceConversationRate: VoiceConversationRate.pipe(Schema.withDecodingDefault(Effect.succeed(1))),
   speechLanguage: SpeechLanguage.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
   speechTranslateToEnglish: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   speechCustomWords: SpeechCustomWords.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
@@ -2143,6 +2157,9 @@ export const ClientSettingsPatch = Schema.Struct({
   voiceMicrophone: Schema.optionalKey(Schema.String),
   voiceMicrophones: Schema.optionalKey(Schema.Array(VoiceMicrophoneEntry)),
   voiceShortcutMode: Schema.optionalKey(VoiceShortcutMode),
+  voiceConversationListen: Schema.optionalKey(VoiceConversationListen),
+  voiceConversationVoice: Schema.optionalKey(Schema.String),
+  voiceConversationRate: Schema.optionalKey(VoiceConversationRate),
   speechLanguage: Schema.optionalKey(SpeechLanguage),
   speechTranslateToEnglish: Schema.optionalKey(Schema.Boolean),
   speechCustomWords: Schema.optionalKey(SpeechCustomWords),
