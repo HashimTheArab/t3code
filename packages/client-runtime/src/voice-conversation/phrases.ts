@@ -10,9 +10,9 @@ export const PHRASES = {
       "nicht senden",
       "nicht schicken",
       "nicht abschicken",
-      "stopp",
       "warte",
     ],
+    stop: ["stopp"],
     hallucinations: [
       "danke",
       "vielen dank",
@@ -36,9 +36,9 @@ export const PHRASES = {
       "do not send",
       "do not send it",
       "scratch that",
-      "stop",
       "wait",
     ],
+    stop: ["stop"],
     hallucinations: [
       "you",
       "thank you",
@@ -70,10 +70,9 @@ export const PHRASES = {
       "déjalo",
       "no lo envíes",
       "no enviar",
-      "para",
-      "alto",
       "espera",
     ],
+    stop: ["para", "alto"],
     hallucinations: [
       "gracias",
       "muchas gracias",
@@ -94,10 +93,9 @@ export const PHRASES = {
       "oublie ça",
       "n'envoie pas",
       "ne l'envoie pas",
-      "stop",
-      "arrête",
       "attends",
     ],
+    stop: ["stop", "arrête"],
     hallucinations: [
       "merci",
       "merci beaucoup",
@@ -119,10 +117,9 @@ export const PHRASES = {
       "やっぱりやめて",
       "送らないで",
       "送信しないで",
-      "ストップ",
-      "止めて",
       "待って",
     ],
+    stop: ["ストップ", "止めて"],
     hallucinations: [
       "ご視聴ありがとうございました",
       "ありがとうございました",
@@ -132,7 +129,8 @@ export const PHRASES = {
     ],
   },
   ko: {
-    cancel: ["취소", "취소해", "취소해 줘", "보내지 마", "됐어", "멈춰", "그만", "잠깐", "기다려"],
+    cancel: ["취소", "취소해", "취소해 줘", "보내지 마", "됐어", "잠깐", "기다려"],
+    stop: ["멈춰", "그만"],
     hallucinations: [
       "감사합니다",
       "시청해주셔서 감사합니다",
@@ -151,11 +149,10 @@ export const PHRASES = {
       "não envia",
       "não envie",
       "não manda",
-      "para",
-      "pare",
       "espera",
       "espere",
     ],
+    stop: ["para", "pare"],
     hallucinations: [
       "obrigado",
       "obrigada",
@@ -175,9 +172,9 @@ export const PHRASES = {
       "не отправляй",
       "забудь",
       "неважно",
-      "стоп",
       "подожди",
     ],
+    stop: ["стоп"],
     hallucinations: [
       "спасибо",
       "спасибо за просмотр",
@@ -189,7 +186,8 @@ export const PHRASES = {
     ],
   },
   sv: {
-    cancel: ["avbryt", "ångra", "glöm det", "skicka inte", "strunta i det", "stopp", "vänta"],
+    cancel: ["avbryt", "ångra", "glöm det", "skicka inte", "strunta i det", "vänta"],
+    stop: ["stopp"],
     hallucinations: [
       "tack",
       "tack för att du tittade",
@@ -211,11 +209,10 @@ export const PHRASES = {
       "別發",
       "不要發",
       "撤銷",
-      "停",
-      "停下",
       "等等",
       "等一下",
     ],
+    stop: ["停", "停下"],
     hallucinations: [
       "谢谢",
       "谢谢观看",
@@ -241,7 +238,11 @@ function normalizePhrase(text: string): string {
 const phraseSet = (phrases: ReadonlyArray<string>) => new Set(phrases.map(normalizePhrase));
 // Cancel phrases are short commands that are not ordinary words elsewhere, so every language
 // applies and a translated or auto-detected transcript still cancels.
-const CANCEL = phraseSet(Object.values(PHRASES).flatMap((entry) => entry.cancel));
+const CANCEL = phraseSet(
+  Object.values(PHRASES).flatMap((entry) => [...entry.cancel, ...entry.stop]),
+);
+// Said alone, a stop may have been meant for the agent.
+const STOP = phraseSet(Object.values(PHRASES).flatMap((entry) => entry.stop));
 const HALLUCINATIONS = new Map(
   Object.entries(PHRASES).map(([language, entry]) => [language, phraseSet(entry.hallucinations)]),
 );
@@ -305,6 +306,11 @@ const primarySubtag = (tag: string) => tag.trim().toLowerCase().split(/[-_]/)[0]
 /** Whether the whole utterance is a cancel phrase, or a bare stop or wait said to interrupt audio. */
 export function isCancelPhrase(transcript: string): boolean {
   return CANCEL.has(normalizePhrase(transcript));
+}
+
+/** Whether the whole utterance is a bare stop, in any language. */
+export function isStopPhrase(transcript: string): boolean {
+  return STOP.has(normalizePhrase(transcript));
 }
 
 export interface TranscriptLanguage {

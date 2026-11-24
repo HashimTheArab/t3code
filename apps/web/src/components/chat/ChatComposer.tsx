@@ -54,6 +54,7 @@ import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime
 import * as Schema from "effect/Schema";
 import { formatComposerModelMention } from "@t3tools/client-runtime/composer-model-mentions";
 import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
+import type { SpokenSendItem } from "@t3tools/client-runtime/voice-conversation";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { type FolderDropTarget, folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
@@ -150,6 +151,12 @@ import { useDictationShortcut } from "../../speech/useDictationShortcut";
 import { useDictationSubmissionShortcut } from "../../speech/useDictationSubmissionShortcut";
 import { useEnvironmentSpeechInput } from "../../speech/useEnvironmentSpeechInput";
 import { ComposerSpeechButton, ComposerSpeechRecordingPill } from "./ComposerSpeechButton";
+import type { VoiceConversation } from "../../speech/useVoiceConversation";
+import {
+  VoiceConversationAnnouncer,
+  VoiceConversationButton,
+  VoiceConversationStrip,
+} from "./VoiceConversationStrip";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { shortcutLabelForCommand, type ShortcutMatchContext } from "../../keybindings";
 import {
@@ -514,6 +521,8 @@ export interface ChatComposerProps {
   setThreadError: (threadId: ThreadId | null, error: string | null) => void;
   onExpandImage: (preview: ExpandedImagePreview) => void;
   onFileOpen: (attachment: ChatFileAttachment) => void;
+  /** The open thread's voice conversation; its strip and button live in this composer. */
+  voice: VoiceConversation;
 }
 
 const NO_PROVIDER_SKILLS: ServerProvider["skills"] = [];
@@ -2934,6 +2943,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return inserted;
   };
   const insertComposerTextAtEndStable = useStableCallback(insertComposerTextAtEnd);
+  const moveSpokenToComposer = (item: SpokenSendItem) => {
+    if (!insertComposerTextAtEnd(item.text, { ensureLeadingBoundary: true })) {
+      toastManager.add({
+        type: "error",
+        title: gt("Unable to add to chat"),
+        description: gt("The composer is busy; try again once it is ready."),
+      });
+      return;
+    }
+    props.voice.take(item.id);
+    focusComposer();
+  };
 
   const insertComposerFolders = async (
     folders: File[],
@@ -3685,6 +3706,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       <ComposerBanner.Dock>
         <ComposerBanner.Column>
           <ComposerBannerStack items={shelfItems} />
+          <VoiceConversationStrip
+            voice={props.voice}
+            working={phase === "running"}
+            runs={activeThreadRuns}
+            onMoveToComposer={moveSpokenToComposer}
+            moveBlocked={
+              pendingUserInputs.length > 0
+                ? gt("Answer the question on screen first")
+                : isEditingQueuedMessage
+                  ? gt("Finish editing the queued message first")
+                  : null
+            }
+          />
           {showComposerTopDrawer ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root data-chat-composer-top-drawer="true" variant="info">
@@ -3717,6 +3751,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onToggleMenu={toggleStashMenuStable}
         />
       </ComposerBanner.Dock>
+      <VoiceConversationAnnouncer state={props.voice.state} working={phase === "running"} />
       {showComposerAttachAction ? (
         <ComposerAttachInput
           ref={composerAttachInputRef}
@@ -4136,6 +4171,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         />
                       </>
                     ) : null}
+                    <VoiceConversationButton
+                      availability={props.voice.availability}
+                      active={props.voice.state !== null}
+                      onStart={props.voice.start}
+                      onEnd={props.voice.end}
+                    />
                     <VoiceInputSetup
                       environmentId={speechInput.transcriptionEnvironmentId}
                       open={speechInput.setup.open}

@@ -36,6 +36,7 @@ import {
   type TerminalMetadataStreamEvent,
   type ResolvedKeybindingsConfig,
   type ServerConfigStreamEvent,
+  type SpokenMessageRefusal,
 } from "@t3tools/contracts";
 import type {
   ConnectionAttemptError,
@@ -713,7 +714,10 @@ export function installFakeEnvironment(
 }
 
 /** Answers the oldest unanswered command with the server's rejection. */
-export async function rejectPendingCommand(message: string): Promise<void> {
+export async function rejectPendingCommand(
+  message: string,
+  refusal?: SpokenMessageRefusal,
+): Promise<void> {
   const pending = pendingDispatches.shift();
   if (!pending) throw new Error("No pending command");
   await Effect.runPromise(
@@ -723,6 +727,7 @@ export async function rejectPendingCommand(message: string): Promise<void> {
         commandId: pending.command.commandId,
         commandType: pending.command.type,
         message,
+        ...(refusal === undefined ? {} : { refusal }),
       }),
     ),
   );
