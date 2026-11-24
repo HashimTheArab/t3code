@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   resetVoiceInputGlobalsForTests,
   resolveTranscriptCommit,
+  VoiceBusyError,
   VoiceInputController,
   VOICE_RECORDING_LIMIT_SECONDS,
   type VoiceDraftSnapshot,
@@ -177,21 +178,27 @@ describe("environment voice input", () => {
     expect(harness.controller.currentState.phase).toBe("idle");
   });
 
-  it("closes a prepared stream when the microphone cannot start", async () => {
-    let signal: AbortSignal | undefined;
-    const harness = createHarness({
-      getTranscriber: () => ({
-        prepare: async (options) => {
-          signal = options.signal;
-          return preparedStreamingTranscription(async () => "unused");
-        },
-      }),
-    });
-    harness.recorder.prepareToRecordAsync.mockRejectedValue(new Error("Microphone unavailable"));
-    await harness.controller.start();
-    expect(signal?.aborted).toBe(true);
-    expect(harness.controller.currentState.phase).toBe("error");
-  });
+  it.each([
+    [new Error("Microphone unavailable"), "start-failed"],
+    [new VoiceBusyError(), "already-recording"],
+  ] as const)(
+    "closes a prepared stream when the microphone cannot start: %s",
+    async (cause, code) => {
+      let signal: AbortSignal | undefined;
+      const harness = createHarness({
+        getTranscriber: () => ({
+          prepare: async (options) => {
+            signal = options.signal;
+            return preparedStreamingTranscription(async () => "unused");
+          },
+        }),
+      });
+      harness.recorder.prepareToRecordAsync.mockRejectedValue(cause);
+      await harness.controller.start();
+      expect(signal?.aborted).toBe(true);
+      expect(harness.controller.currentState).toMatchObject({ phase: "error", errorCode: code });
+    },
+  );
 
   it("commits the raw transcript once when cleanup is skipped", async () => {
     const started = deferred<void>();

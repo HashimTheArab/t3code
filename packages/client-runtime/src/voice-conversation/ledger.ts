@@ -19,10 +19,18 @@ export interface SpokenSubmit {
 
 export type SpokenRefusal = SpokenMessageRefusal | "no-spoken-capability";
 
+/** Why a send was refused at the instant before its frame; null admits it. */
+export type SpokenAdmission = "request" | "connection-lost" | "editing" | "withdrawn" | null;
+
 export type SpokenSubmitOutcome =
   | { readonly kind: "sent" }
   | { readonly kind: "refused"; readonly reason: SpokenRefusal }
-  | { readonly kind: "failed"; readonly committed: "no" | "unknown" };
+  | {
+      readonly kind: "failed";
+      readonly committed: "no";
+      readonly cause?: "request" | "connection-lost" | "editing";
+    }
+  | { readonly kind: "failed"; readonly committed: "unknown" };
 
 export interface ConversationThreadView {
   readonly running: boolean;
@@ -50,7 +58,7 @@ export function spokenDispatchMode(
 }
 
 export type SpokenRecoveryReason =
-  | { readonly kind: "request" }
+  | { readonly kind: "request" | "connection-lost" | "editing" }
   | { readonly kind: "refused"; readonly refusal: SpokenRefusal }
   | { readonly kind: "failed" }
   | { readonly kind: "absent" }
@@ -64,14 +72,17 @@ export interface SpokenSendItem {
   readonly messageId: MessageId;
 }
 
+/** Hands one send to the server; `admit` must be called right before the frame and only once. */
+export type SpokenSlotSubmit = (admit: () => SpokenAdmission) => Promise<SpokenSubmitOutcome>;
+
 /** One utterance's place in its thread's send order, held from its onset until it sends or drops. */
 export interface SpokenSlot {
-  /** Sends when every earlier send on the thread is settled, unless it was already withdrawn. */
+  /** Submits when every earlier send on the thread is settled, unless it was already withdrawn. */
   send(input: {
     readonly text: string;
     readonly messageId: MessageId;
     readonly commandId: CommandId;
-    readonly dispatchMode: () => SpokenDispatchMode; // read when the send starts
+    readonly submit: SpokenSlotSubmit;
   }): void;
   drop(): void;
 }
@@ -83,9 +94,9 @@ export interface SpokenSlot {
  */
 export interface SpokenSendLedger {
   begin(threadId: ThreadId): SpokenSlot;
-  /** A request opened: everything not yet submitted on the thread becomes unsent. */
-  withdraw(threadId: ThreadId): void;
-  /** Stop or End: forgets everything never submitted; submitted sends keep their recovery. */
+  /** Everything on the thread not yet admitted becomes unsent with `reason`. */
+  withdraw(threadId: ThreadId, reason?: SpokenRecoveryReason): void;
+  /** Stop or End: forgets everything never admitted; admitted sends keep their outcome. */
   discard(threadId: ThreadId): void;
   items(threadId: ThreadId): ReadonlyArray<SpokenSendItem>;
   hasUnknown(threadId: ThreadId): boolean;
@@ -101,12 +112,12 @@ export interface SpokenSendLedger {
 }
 
 export interface SpokenSendLedgerDeps {
-  submit(input: SpokenSubmit): Promise<SpokenSubmitOutcome>;
   /**
    * `absent` must mean the command can no longer commit. Rejections leave the item unknown: the
-   * binding waits for a live session and retries transport failures itself.
+   * binding waits for a live session and retries transport failures itself. Without one, an
+   * unknown send settles only through `confirmSent` or `dismiss`.
    */
-  reconcile(input: {
+  reconcile?(input: {
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
     readonly messageId: MessageId;
@@ -116,19 +127,14 @@ export interface SpokenSendLedgerDeps {
 interface LedgerRecord {
   readonly id: string;
   readonly threadId: ThreadId;
-  send: {
-    readonly text: string;
-    readonly messageId: MessageId;
-    readonly commandId: CommandId;
-    readonly dispatchMode: () => SpokenDispatchMode;
-  } | null; // null while the slot's utterance is still being heard or transcribed
+  send: Parameters<SpokenSlot["send"]>[0] | null; // null while still heard or transcribed
   status: "waiting" | "sending" | "unknown" | "unsent";
   reason: SpokenRecoveryReason | null;
-  submitted: boolean;
+  admitted: boolean; // the request may have reached the server
   seen: boolean; // a live projection showed it while sending
 }
 
-export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLedger {
+export function createSpokenSendLedger(deps: SpokenSendLedgerDeps = {}): SpokenSendLedger {
   const records = new Map<string, LedgerRecord>();
   const listeners = new Set<() => void>();
   const sentCounts = new Map<ThreadId, number>();
@@ -174,14 +180,15 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
 
   function submit(record: LedgerRecord, send: NonNullable<LedgerRecord["send"]>) {
     record.status = "sending";
-    record.submitted = true;
-    const input: SpokenSubmit = {
+    const input = {
       threadId: record.threadId,
-      text: send.text,
-      messageId: send.messageId,
       commandId: send.commandId,
-      context: { spoken: true },
-      dispatchMode: send.dispatchMode(),
+      messageId: send.messageId,
+    };
+    const admit = (): SpokenAdmission => {
+      if (!live(record) || record.status !== "sending" || record.admitted) return "withdrawn";
+      record.admitted = true;
+      return null;
     };
     const unknown = () => {
       if (!live(record) || record.status !== "sending") return;
@@ -191,7 +198,7 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
       }
       record.status = "unknown";
       notify();
-      deps.reconcile(input).then(
+      deps.reconcile?.(input).then(
         (result) => {
           if (!live(record) || record.status !== "unknown") return;
           if (result === "committed") confirm(record);
@@ -201,15 +208,31 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
         () => undefined,
       );
     };
-    deps.submit(input).then((outcome) => {
-      if (!live(record) || record.status !== "sending") return;
-      if (outcome.kind === "sent") confirm(record);
-      else if (outcome.kind === "refused")
-        unsend(record, { kind: "refused", refusal: outcome.reason });
-      else if (outcome.committed === "no") unsend(record, { kind: "failed" });
-      else return unknown();
-      notify();
-    }, unknown);
+    let outcome: Promise<SpokenSubmitOutcome>;
+    try {
+      outcome = send.submit(admit);
+    } catch (error) {
+      outcome = Promise.reject(error);
+    }
+    outcome.then(
+      (result) => {
+        if (!live(record) || record.status !== "sending") return;
+        if (result.kind === "sent") confirm(record);
+        else if (result.kind === "refused")
+          unsend(record, { kind: "refused", refusal: result.reason });
+        else if (result.committed === "no") unsend(record, { kind: result.cause ?? "failed" });
+        else return unknown();
+        notify();
+        // A rejection before admission sent nothing.
+      },
+      () => (record.admitted ? unknown() : failedBeforeAdmission(record)),
+    );
+  }
+
+  function failedBeforeAdmission(record: LedgerRecord) {
+    if (!live(record) || record.status !== "sending") return;
+    unsend(record, { kind: "failed" });
+    notify();
   }
 
   return {
@@ -220,7 +243,7 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
         send: null,
         status: "waiting",
         reason: null,
-        submitted: false,
+        admitted: false,
         seen: false,
       };
       records.set(record.id, record);
@@ -238,12 +261,14 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
         },
       };
     },
-    withdraw(threadId) {
+    withdraw(threadId, reason = { kind: "request" }) {
       let changed = false;
       for (const record of onThread(threadId)) {
-        if (record.status !== "waiting") continue;
+        if (record.admitted || (record.status !== "waiting" && record.status !== "sending")) {
+          continue;
+        }
         record.status = "unsent";
-        record.reason = { kind: "request" };
+        record.reason = reason;
         changed = true;
       }
       if (changed) notify();
@@ -251,7 +276,7 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
     discard(threadId) {
       let changed = false;
       for (const record of onThread(threadId)) {
-        if (record.submitted) continue;
+        if (record.admitted) continue;
         records.delete(record.id);
         changed = true;
       }

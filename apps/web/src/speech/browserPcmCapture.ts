@@ -560,6 +560,7 @@ export function createBrowserConversationCapture(input: {
       listener.endpoint({
         endSample: Math.max(energyEnd.endSample, takeover),
         voicedMs: energyEnd.voicedMs,
+        source: "fallback",
       });
     const enterFallback = () => {
       if (fallback) return;
@@ -671,7 +672,11 @@ export function createBrowserConversationCapture(input: {
             },
             onSpeechStart: () => listener.speechStart("server"),
             onEndpoint: ({ endSample, voicedMs }) =>
-              listener.endpoint({ endSample: (base ?? from) + endSample, voicedMs }),
+              listener.endpoint({
+                endSample: (base ?? from) + endSample,
+                voicedMs,
+                source: "server",
+              }),
             onNoSpeech: () => listener.noSpeech(),
             // Audio before the loss was the server's to endpoint, so the fallback ends no earlier.
             onEndpointingLost: () => {
