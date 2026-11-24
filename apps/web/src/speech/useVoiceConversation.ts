@@ -601,7 +601,7 @@ export function useVoiceConversation(input: {
   const [state, setState] = useState<ConversationState | null>(null);
   const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
   const [listen, setListen] = useState<VoiceConversationListen | null>(null);
-  const [cloudNoticeOpen, setCloudNoticeOpen] = useState(false);
+  const [cloudNoticeFor, setCloudNoticeFor] = useState<string | null>(null); // its audio grant
   const listenSetting = useClientSettings((settings) => settings.voiceConversationListen);
   const noticedGrant = useCloudNoticeGrant();
   const sessionRef = useRef<VoiceSession | null>(null);
@@ -768,7 +768,9 @@ export function useVoiceConversation(input: {
     captionsNotice,
     listen,
     cloudNotice:
-      cloudNoticeOpen && cloudNoticeProvider !== null && availability === null
+      cloudNoticeProvider !== null &&
+      cloudNoticeFor === destination.grantId &&
+      availability === null
         ? { provider: cloudNoticeProvider, listen: listenSetting }
         : null,
     start() {
@@ -776,15 +778,15 @@ export function useVoiceConversation(input: {
         toastManager.add({ type: "info", title: availability });
         return;
       }
-      if (cloudNoticeProvider !== null) setCloudNoticeOpen(true);
+      if (cloudNoticeProvider !== null) setCloudNoticeFor(destination.grantId);
       else open();
     },
     acceptCloudNotice() {
       if (destination.grantId !== null) markCloudNoticeShown(destination.grantId);
-      setCloudNoticeOpen(false);
+      setCloudNoticeFor(null);
       open();
     },
-    dismissCloudNotice: () => setCloudNoticeOpen(false),
+    dismissCloudNotice: () => setCloudNoticeFor(null),
     end: () => sessionRef.current?.end("user"),
     resume: () => {
       if (resumeBlocked === null) sessionRef.current?.resume(syncedSession);
