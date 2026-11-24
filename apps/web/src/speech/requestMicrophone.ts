@@ -1,8 +1,22 @@
+/** Conversation capture states these explicitly: browser defaults differ, and so would its levels. */
+export interface MicrophoneProcessing {
+  readonly echoCancellation: boolean;
+  readonly noiseSuppression: boolean;
+  readonly autoGainControl: boolean;
+}
+
 export async function requestMicrophone(
   microphoneId: string,
   signal?: AbortSignal,
+  processing?: MicrophoneProcessing,
 ): Promise<MediaStream> {
-  const constraints = { audio: microphoneId ? { deviceId: { exact: microphoneId } } : true };
+  const constraints = {
+    audio: microphoneId
+      ? { deviceId: { exact: microphoneId }, ...processing }
+      : processing
+        ? { ...processing }
+        : true,
+  };
   const open = async () => {
     let stream: MediaStream;
     try {
@@ -12,7 +26,9 @@ export async function requestMicrophone(
       if (!microphoneId || (name !== "OverconstrainedError" && name !== "NotFoundError"))
         throw error;
       signal?.throwIfAborted();
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: processing ? { ...processing } : true,
+      });
     }
     if (signal?.aborted) {
       stream.getTracks().forEach((track) => track.stop());
