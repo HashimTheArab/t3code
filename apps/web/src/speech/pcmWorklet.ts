@@ -71,19 +71,20 @@ class ListenCapture extends AudioWorkletProcessor {
   }
 
   private command(command: ListenCommand) {
+    if ("gen" in command) {
+      this.tick();
+      this.gen = command.gen;
+    }
     switch (command.t) {
       case "gate":
-        this.tick();
-        this.gen = command.gen;
         if (!command.open) {
           this.ringLength = 0;
-          if (this.mode === "delivering") this.stopDelivery();
+          // What was staged goes, and so does a pending end's acknowledgement.
+          if (this.mode === "delivering") this.seal(this.count, this.endAt !== null);
         } else if (!this.gateOpen) this.resampler.clearHistory();
         this.gateOpen = command.open;
         break;
       case "cut":
-        this.tick();
-        this.gen = command.gen;
         this.ringLength = 0;
         this.staged = 0;
         this.endAt = null;
@@ -120,28 +121,18 @@ class ListenCapture extends AudioWorkletProcessor {
       case "cancel":
         if (command.id === this.id && this.mode === "delivering") {
           this.staged = 0;
-          this.endAt = null;
-          this.stopDelivery();
+          this.seal(this.count, false);
         }
     }
   }
 
-  // Posts the staged samples below `through`, then the acknowledgement.
-  private seal(through: number) {
+  // Posts the staged samples below `through`, then the acknowledgement when `ack`.
+  private seal(through: number, ack = true) {
     this.publish(Math.max(0, Math.min(this.staged, through - this.stagedFrom)));
     this.mode = "sealed";
     this.deliveredEnd = through;
     this.endAt = null;
-    this.post({ t: "ended", id: this.id, through });
-  }
-
-  // The gate closed under an utterance: what was staged goes, and so does a pending end's ack.
-  private stopDelivery() {
-    this.publish(this.staged);
-    this.mode = "sealed";
-    this.deliveredEnd = this.count;
-    if (this.endAt !== null) this.post({ t: "ended", id: this.id, through: this.count });
-    this.endAt = null;
+    if (ack) this.post({ t: "ended", id: this.id, through });
   }
 
   private publish(length: number) {
