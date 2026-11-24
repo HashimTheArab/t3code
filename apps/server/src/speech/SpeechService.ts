@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -36,7 +37,8 @@ import {
   SPEECH_MODELS,
   type SpeechModel,
 } from "./model.ts";
-import { listNativeSpeechGpuDevices, loadNativeSpeechModel } from "./native.ts";
+import { createEndpointer, type EndpointerEvent } from "./endpointer.ts";
+import { listNativeSpeechGpuDevices, loadNativeSpeechModel, loadNativeVad } from "./native.ts";
 import { nativeSpeechLanguage } from "./nativeLanguage.ts";
 import { SILERO_VAD } from "./silero.ts";
 import { isSpeechPlatformSupported } from "./platform.ts";
@@ -125,12 +127,28 @@ const isSpeechError = Schema.is(
 );
 
 type LoadedModel = Awaited<ReturnType<typeof loadNativeSpeechModel>>;
+type LoadedVad = Awaited<ReturnType<typeof loadNativeVad>>;
 type SpeechModels = { readonly models: ReadonlyArray<EnvironmentSpeechModel> };
 
 export type SpeechStream = {
   readonly feed: (
     pcm: Uint8Array,
   ) => Effect.Effect<Awaited<ReturnType<LoadedModel["feed"]>>, SpeechError>;
+  readonly finish: Effect.Effect<string, SpeechError>;
+};
+
+/** Conversation-mode stream: Silero scores audio as it arrives; ASR runs once, in `finish`. */
+export type EndpointingStream = {
+  /** False when Silero could not start; the stream still buffers and transcribes at finish. */
+  readonly endpointing: boolean;
+  /** Events to send before this chunk's acknowledgement; audio after an endpoint is discarded. */
+  readonly feed: (
+    pcm: Uint8Array,
+  ) => Effect.Effect<
+    ReadonlyArray<EndpointerEvent | { readonly type: "endpointing-lost" }>,
+    SpeechError
+  >;
+  /** Transcribes audio up to the endpoint, or everything received without one. */
   readonly finish: Effect.Effect<string, SpeechError>;
 };
 
@@ -155,6 +173,9 @@ export class SpeechService extends Context.Service<
     readonly startStream: (
       options: SpeechTranscriptionOptions,
     ) => Effect.Effect<SpeechStream, SpeechError, Scope.Scope>;
+    readonly startEndpointingStream: (
+      options: SpeechTranscriptionOptions,
+    ) => Effect.Effect<EndpointingStream, SpeechError, Scope.Scope>;
     readonly updateAcceleration: (
       acceleration: SpeechAcceleration,
     ) => Effect.Effect<EnvironmentSpeechStatus, SpeechError>;
@@ -172,6 +193,11 @@ const UNLOAD_MILLISECONDS: Record<Exclude<SpeechModelUnloadTimeout, "never">, nu
   min_15: 15 * 60_000,
   hour_1: 60 * 60_000,
 };
+
+// A VAD request that misses its deadline kills the worker, so a late reply can never reach another stream.
+const VAD_LOAD_DEADLINE = "5 seconds";
+const VAD_RESET_DEADLINE = "1 second";
+const VAD_FEED_DEADLINE = "2 seconds";
 
 const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
@@ -191,6 +217,7 @@ const make = Effect.gen(function* () {
   let loadedAcceleration: string | undefined;
   let autoCpuModel: string | undefined;
   let loading: Promise<LoadedModel> | undefined;
+  let vad: LoadedVad | undefined;
   const discoverGpuDevices = yield* Effect.tryPromise({
     try: () => listNativeSpeechGpuDevices(),
     catch: (cause) => new SpeechOperationError({ operation: "discover GPU devices", cause }),
@@ -218,7 +245,7 @@ const make = Effect.gen(function* () {
   const clearUnloadTimer = () => Queue.offerUnsafe(unloadRequests, null);
   const scheduleUnload = (minimumDelayMs = 0) => {
     clearUnloadTimer();
-    if (!model || closing || unloadTimeout === "never") return;
+    if (!(model || vad) || closing || unloadTimeout === "never") return;
     Queue.offerUnsafe(unloadRequests, {
       deadline: now() + Math.max(minimumDelayMs, UNLOAD_MILLISECONDS[unloadTimeout]),
     });
@@ -235,6 +262,15 @@ const make = Effect.gen(function* () {
     if (!target) return;
     forgetModel(target);
     await target.dispose();
+  };
+  const disposeVad = async () => {
+    const target = vad;
+    vad = undefined;
+    await target?.dispose();
+  };
+  const dropVad = (target: LoadedVad) => {
+    if (vad === target) vad = undefined;
+    void target.dispose().catch(() => undefined);
   };
   // Stops the isolated process without waiting for native work to settle.
   const dropModel = (target: LoadedModel) => {
@@ -254,7 +290,7 @@ const make = Effect.gen(function* () {
       closing = true;
       clearUnloadTimer();
       lifetime.abort();
-      await disposeModel();
+      await Promise.all([disposeModel(), disposeVad()]);
     }),
   );
 
@@ -270,9 +306,9 @@ const make = Effect.gen(function* () {
                 scheduleUnload(1000);
                 return;
               }
-              yield* Effect.promise(() => disposeModel().catch(() => undefined)).pipe(
-                Effect.uninterruptible,
-              );
+              yield* Effect.promise(() =>
+                Promise.all([disposeModel(), disposeVad()]).catch(() => undefined),
+              ).pipe(Effect.uninterruptible);
             }),
           ),
     ),
@@ -596,6 +632,97 @@ const make = Effect.gen(function* () {
     return yield* acquireSilenceModel("recording");
   });
 
+  // The batch path; callers hold the slot. Without `silero` the engine gets raw audio.
+  const transcribePcm = Effect.fnUntraced(function* (
+    pcm: Float32Array,
+    options: SpeechTranscriptionOptions,
+    settings: SettingsSnapshot,
+    silero = true,
+  ) {
+    activeTranscriptions += 1;
+    return yield* Effect.gen(function* () {
+      const definition = selectedModel(settings);
+      const language = effectiveSpeechLanguage(definition, options.speechLanguage);
+      const translateToEnglish =
+        options.speechTranslateToEnglish && definition.supportsTranslation && language !== "en";
+      const modelPath = yield* installedModelPath(definition);
+      const loaded = yield* Effect.tryPromise({
+        try: (signal) =>
+          loadModel(
+            modelPath,
+            definition,
+            AbortSignal.any([signal, lifetime.signal]),
+            settings.speechAcceleration,
+          ),
+        catch: (cause) => speechError("model preparation", cause),
+      });
+      const vadPath = silero ? yield* silenceModelPath(loaded, options, false) : undefined;
+      const dictionary = normalizeSpeechCustomWords(options.speechCustomWords);
+      const customWords = dictionary.map(({ term }) => term);
+      const recognitionWords = speechRecognitionWords(options.speechHints, customWords);
+      // The vocabulary capability guarantees plain transcription, not translation.
+      const vocabularyFor = (inference: LoadedModel) =>
+        inference.supportsVocabulary && !translateToEnglish ? recognitionWords : [];
+      const transcribeWith = (inference: LoadedModel) =>
+        Effect.tryPromise({
+          try: (signal) => {
+            // Interruption kills the isolated process; the next request reloads the model.
+            signal.addEventListener("abort", () => dropModel(inference), { once: true });
+            const hint = nativeSpeechLanguage(inference.languages, language);
+            return inference.transcribe(
+              pcm,
+              {
+                timestamps: "none",
+                ...(hint ? { language: hint } : {}),
+                ...(translateToEnglish
+                  ? { task: "translate" as const, targetLanguage: "en" as const }
+                  : {}),
+                ...(vocabularyFor(inference).length > 0 ? { vocabulary: recognitionWords } : {}),
+              },
+              options.speechSilenceFiltering,
+              vadPath,
+            );
+          },
+          catch: (cause) => {
+            dropModel(inference);
+            return speechError("inference", cause);
+          },
+        });
+      let inference = loaded;
+      const result = yield* transcribeWith(loaded).pipe(
+        Effect.catch((error) => {
+          if (!canRetryOnCpu(settings.speechAcceleration, loaded)) return Effect.fail(error);
+          return Effect.tryPromise({
+            try: (signal) =>
+              loadModel(modelPath, definition, AbortSignal.any([signal, lifetime.signal]), "cpu"),
+            catch: (cause) => speechError("model preparation", cause),
+          }).pipe(
+            Effect.flatMap((cpu) => {
+              autoCpuModel = definition.id;
+              inference = cpu;
+              return transcribeWith(cpu);
+            }),
+          );
+        }),
+      );
+      const correct = makeSpeechTextCorrector(
+        vocabularyFor(inference).length > 0 ? [] : customWords,
+        dictionary,
+      );
+      return finalizeTranscript(
+        correct(result.text),
+        options,
+        translateToEnglish ? "en" : language === "auto" ? undefined : language,
+      );
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          activeTranscriptions -= 1;
+        }),
+      ),
+    );
+  });
+
   const transcribe: SpeechService["Service"]["transcribe"] = Effect.fn("SpeechService.transcribe")(
     function* (pcmBytes, options) {
       const settings = yield* readSettings("transcription");
@@ -608,107 +735,34 @@ const make = Effect.gen(function* () {
             catch: (cause) => speechError("transcription", cause),
           });
           if (pcm.length === 0) return "";
-          activeTranscriptions += 1;
-          return yield* Effect.gen(function* () {
-            const definition = selectedModel(settings);
-            const language = effectiveSpeechLanguage(definition, options.speechLanguage);
-            const translateToEnglish =
-              options.speechTranslateToEnglish &&
-              definition.supportsTranslation &&
-              language !== "en";
-            const modelPath = yield* installedModelPath(definition);
-            const loaded = yield* Effect.tryPromise({
-              try: (signal) =>
-                loadModel(
-                  modelPath,
-                  definition,
-                  AbortSignal.any([signal, lifetime.signal]),
-                  settings.speechAcceleration,
-                ),
-              catch: (cause) => speechError("model preparation", cause),
-            });
-            const vadPath = yield* silenceModelPath(loaded, options, false);
-            const dictionary = normalizeSpeechCustomWords(options.speechCustomWords);
-            const customWords = dictionary.map(({ term }) => term);
-            const recognitionWords = speechRecognitionWords(options.speechHints, customWords);
-            // The vocabulary capability guarantees plain transcription, not translation.
-            const vocabularyFor = (inference: LoadedModel) =>
-              inference.supportsVocabulary && !translateToEnglish ? recognitionWords : [];
-            const transcribeWith = (inference: LoadedModel) =>
-              Effect.tryPromise({
-                try: (signal) => {
-                  // Interruption kills the isolated process; the next request reloads the model.
-                  signal.addEventListener("abort", () => dropModel(inference), { once: true });
-                  const hint = nativeSpeechLanguage(inference.languages, language);
-                  return inference.transcribe(
-                    pcm,
-                    {
-                      timestamps: "none",
-                      ...(hint ? { language: hint } : {}),
-                      ...(translateToEnglish
-                        ? { task: "translate" as const, targetLanguage: "en" as const }
-                        : {}),
-                      ...(vocabularyFor(inference).length > 0
-                        ? { vocabulary: recognitionWords }
-                        : {}),
-                    },
-                    options.speechSilenceFiltering,
-                    vadPath,
-                  );
-                },
-                catch: (cause) => {
-                  dropModel(inference);
-                  return speechError("inference", cause);
-                },
-              });
-            let inference = loaded;
-            const result = yield* transcribeWith(loaded).pipe(
-              Effect.catch((error) => {
-                if (!canRetryOnCpu(settings.speechAcceleration, loaded)) return Effect.fail(error);
-                return Effect.tryPromise({
-                  try: (signal) =>
-                    loadModel(
-                      modelPath,
-                      definition,
-                      AbortSignal.any([signal, lifetime.signal]),
-                      "cpu",
-                    ),
-                  catch: (cause) => speechError("model preparation", cause),
-                }).pipe(
-                  Effect.flatMap((cpu) => {
-                    autoCpuModel = definition.id;
-                    inference = cpu;
-                    return transcribeWith(cpu);
-                  }),
-                );
-              }),
-            );
-            const correct = makeSpeechTextCorrector(
-              vocabularyFor(inference).length > 0 ? [] : customWords,
-              dictionary,
-            );
-            return finalizeTranscript(
-              correct(result.text),
-              options,
-              translateToEnglish ? "en" : language === "auto" ? undefined : language,
-            );
-          }).pipe(
-            Effect.ensuring(
-              Effect.sync(() => {
-                activeTranscriptions -= 1;
-              }),
-            ),
-          );
+          return yield* transcribePcm(pcm, options, settings);
         }),
       );
     },
   );
 
+  // Holds the single native slot until the stream scope closes.
+  const holdSlot = (operation: string) => {
+    const released = Promise.withResolvers<void>();
+    return Effect.acquireRelease(
+      Effect.suspend(() => {
+        if (closing || operationBusy()) return Effect.fail(new SpeechBusyError({ operation }));
+        activeOperation = released.promise;
+        return Effect.void;
+      }),
+      () =>
+        Effect.sync(() => {
+          if (activeOperation === released.promise) activeOperation = undefined;
+          scheduleUnload();
+          released.resolve();
+        }),
+    );
+  };
+
   // Stream setup shares the public startStream span.
   const openStream = Effect.fnUntraced(function* (options: SpeechTranscriptionOptions) {
     const operation = "streaming transcription";
     yield* requireSupported;
-    const released = Promise.withResolvers<void>();
     // @effect-diagnostics-next-line abortControllerInEffect:off - Stream cancellation must abort native work independently of the caller fiber.
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, lifetime.signal]);
@@ -716,19 +770,14 @@ const make = Effect.gen(function* () {
     let closed = false;
     let started = false;
     let loaded: LoadedModel | undefined;
+    yield* holdSlot(operation);
     yield* Effect.acquireRelease(
-      Effect.suspend(() => {
-        if (closing || operationBusy()) return Effect.fail(new SpeechBusyError({ operation }));
-        activeOperation = released.promise;
+      Effect.sync(() => {
         activeTranscriptions += 1;
-        return Effect.void;
       }),
       () =>
         Effect.sync(() => {
           activeTranscriptions -= 1;
-          if (activeOperation === released.promise) activeOperation = undefined;
-          scheduleUnload();
-          released.resolve();
         }),
     );
     yield* Effect.addFinalizer(() =>
@@ -893,18 +942,142 @@ const make = Effect.gen(function* () {
     };
   });
 
+  // Every VAD request settles in time or kills its worker; None means the worker is gone.
+  const vadCall = <A>(
+    target: LoadedVad,
+    run: (vad: LoadedVad) => Promise<A>,
+    deadline: Duration.Input,
+  ) =>
+    Effect.tryPromise({
+      try: (signal) => {
+        signal.addEventListener("abort", () => dropVad(target), { once: true });
+        return run(target);
+      },
+      catch: () => dropVad(target),
+    }).pipe(
+      Effect.timeoutOption(deadline),
+      Effect.catch(() => Effect.succeedNone),
+    );
+
+  const loadVad = (path: string) =>
+    Effect.tryPromise({
+      try: async (signal) => {
+        const loaded = await loadNativeVad(path, AbortSignal.any([signal, lifetime.signal]));
+        if (!closing) return loaded;
+        await loaded.dispose();
+        throw new SpeechBusyError({ operation: "voice activity detection" });
+      },
+      catch: () => undefined,
+    }).pipe(
+      Effect.timeoutOption(VAD_LOAD_DEADLINE),
+      Effect.catch(() => Effect.succeedNone),
+    );
+
+  // A fresh VAD session for one stream, or undefined when Silero cannot start.
+  const acquireVadSession = Effect.fnUntraced(function* () {
+    const path = yield* acquireSilenceModel("recording");
+    if (path === undefined) return undefined;
+    const cached = vad;
+    if (cached && Option.isSome(yield* vadCall(cached, (v) => v.reset(), VAD_RESET_DEADLINE)))
+      return cached;
+    const fresh = yield* loadVad(path);
+    if (Option.isNone(fresh)) {
+      yield* Effect.logWarning("Silero voice activity detection unavailable for this stream.");
+      return undefined;
+    }
+    vad = fresh.value;
+    return fresh.value;
+  });
+
+  const openEndpointingStream = Effect.fnUntraced(function* (options: SpeechTranscriptionOptions) {
+    yield* requireSupported;
+    yield* holdSlot("streaming transcription");
+    const settings = yield* readSettings("streaming transcription");
+    yield* installedModelPath(selectedModel(settings));
+    let session = yield* acquireVadSession();
+    const endpointing = session !== undefined;
+    let scoring: LoadedVad | undefined;
+    // Work still running when the stream closes must not outlive it into the next stream.
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (scoring) dropVad(scoring);
+      }),
+    );
+    const endpointer = createEndpointer();
+    const received: Float32Array[] = [];
+    let byteLength = 0;
+    let cutoff: number | undefined;
+    const stream: EndpointingStream = {
+      endpointing,
+      feed: Effect.fnUntraced(function* (bytes) {
+        if (cutoff !== undefined) return [];
+        if (byteLength + bytes.byteLength > MAX_SPEECH_BYTES)
+          return yield* new SpeechInvalidAudioError({
+            byteLength: bytes.byteLength,
+            message: "Speech stream audio limit exceeded.",
+          });
+        const pcm = yield* Effect.try({
+          try: () => decodeSpeechPcm(bytes),
+          catch: (cause) => speechError("streaming transcription", cause),
+        });
+        byteLength += bytes.byteLength;
+        received.push(pcm);
+        const target = session;
+        if (!target || endpointer.done) return [];
+        scoring = target;
+        const probabilities = yield* vadCall(target, (v) => v.feed(pcm), VAD_FEED_DEADLINE).pipe(
+          Effect.ensuring(Effect.sync(() => (scoring = undefined))),
+        );
+        if (Option.isNone(probabilities)) {
+          session = undefined;
+          yield* Effect.logWarning(
+            "Silero stopped responding; endpointing is off for this stream.",
+          );
+          return [{ type: "endpointing-lost" as const }];
+        }
+        const events = endpointer.push(probabilities.value);
+        for (const event of events) if (event.type === "endpoint") cutoff = event.endSample;
+        return events;
+      }),
+      finish: Effect.suspend(() => {
+        const total = received.reduce((sum, chunk) => sum + chunk.length, 0);
+        const pcm = new Float32Array(Math.min(cutoff ?? total, total));
+        let offset = 0;
+        for (const chunk of received) {
+          if (offset >= pcm.length) break;
+          pcm.set(chunk.subarray(0, pcm.length - offset), offset);
+          offset += chunk.length;
+        }
+        if (pcm.length === 0) return Effect.succeed("");
+        // A Silero failure in this stream must not repeat inside the batch engine.
+        return transcribePcm(pcm, options, settings, endpointing && session !== undefined);
+      }),
+    };
+    return stream;
+  });
+
+  // Each stream owns a child scope so a failed start releases at once.
+  const inSession = Effect.fnUntraced(function* <A>(
+    open: Effect.Effect<A, SpeechError, Scope.Scope>,
+  ) {
+    const session = yield* Scope.fork(yield* Effect.scope);
+    return yield* open.pipe(
+      Scope.provide(session),
+      Effect.onError((cause) => Scope.close(session, Exit.failCause(cause))),
+    );
+  });
+
   return SpeechService.of({
     status: freshStatus("status"),
     models: readModels,
     prepareModel,
     transcribe,
-    startStream: Effect.fn("SpeechService.startStream")(function* (options) {
-      const session = yield* Scope.fork(yield* Effect.scope);
-      return yield* openStream(options).pipe(
-        Scope.provide(session),
-        Effect.onError((cause) => Scope.close(session, Exit.failCause(cause))),
-      );
-    }),
+    startStream: Effect.fn("SpeechService.startStream")((options) =>
+      inSession(openStream(options)),
+    ),
+    startEndpointingStream: Effect.fn("SpeechService.startEndpointingStream")((options) =>
+      inSession(openEndpointingStream(options)),
+    ),
     downloadModel: Effect.fn("SpeechService.downloadModel")(function* (modelId) {
       yield* requireSupported;
       const cancelled = yield* download(modelId).pipe(

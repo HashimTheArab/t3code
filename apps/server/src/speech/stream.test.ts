@@ -2,10 +2,11 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { beforeEach, expect, vi } from "vite-plus/test";
+import { beforeEach, expect, type Mock, vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Socket from "effect/socket/Socket";
@@ -15,6 +16,7 @@ import {
   type AuthSessionId,
   SpeechStreamEvent,
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+  SPEECH_STREAM_MAX_CHUNK_BYTES,
 } from "@t3tools/contracts";
 import * as ServerConfig from "../config.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -46,10 +48,35 @@ const native = vi.hoisted(() => ({
   finish: vi.fn(async () => "hello"),
   reset: vi.fn(async () => {}),
   dispose: vi.fn(async () => {}),
+  transcribe: vi.fn(
+    async (
+      _pcm: Float32Array,
+      _options?: unknown,
+      _filterSilence?: boolean,
+      _vadPath?: string,
+    ) => ({
+      text: "utterance",
+    }),
+  ),
 }));
 const loadNative = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => native));
+const loadVad = vi.hoisted(() =>
+  vi.fn(
+    async (
+      _path: string,
+      _signal: AbortSignal,
+    ): Promise<{
+      reset: () => Promise<void>;
+      feed: (pcm: Float32Array) => Promise<number[]>;
+      dispose: () => Promise<void>;
+    }> => {
+      throw new Error("unset");
+    },
+  ),
+);
 vi.mock("./native.ts", () => ({
   loadNativeSpeechModel: loadNative,
+  loadNativeVad: loadVad,
   listNativeSpeechGpuDevices: vi.fn(async () => []),
 }));
 
@@ -76,10 +103,57 @@ const journal = (() => {
   };
 })();
 let releaseGate: Promise<void> = Promise.resolve();
+/** Raw text frames the server wrote, in order. */
+let written: string[] = [];
+let holdVadFeed: (pcm: Float32Array) => Promise<void> = async () => {};
+let holdWrite: (frame: string) => Promise<void> = async () => {};
+
+/** Silero stand-in: each complete 512-sample frame scores as its first sample. */
+type FakeVad = {
+  readonly samples: number[];
+  readonly feed: Mock<(pcm: Float32Array) => Promise<number[]>>;
+  readonly reset: Mock<() => Promise<void>>;
+  readonly dispose: Mock<() => Promise<void>>;
+};
+const vadWorkers: FakeVad[] = [];
+function fakeVad() {
+  let pending: number[] = [];
+  const worker: FakeVad = {
+    samples: [] as number[],
+    feed: vi.fn(async (pcm: Float32Array) => {
+      await holdVadFeed(pcm);
+      worker.samples.push(...pcm);
+      pending.push(...pcm);
+      const probabilities: number[] = [];
+      while (pending.length >= 512) {
+        probabilities.push(pending[0]!);
+        pending = pending.slice(512);
+      }
+      return probabilities;
+    }),
+    reset: vi.fn(async () => {
+      pending = [];
+    }),
+    dispose: vi.fn(async () => journal.record("vad-dispose")),
+  };
+  vadWorkers.push(worker);
+  return worker;
+}
+const vadDownload = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["download"]>(() =>
+  Effect.succeed("vad.onnx"),
+);
 
 beforeEach(() => {
   journal.reset();
   releaseGate = Promise.resolve();
+  written = [];
+  holdVadFeed = async () => {};
+  holdWrite = async () => {};
+  vadWorkers.length = 0;
+  loadVad.mockReset().mockImplementation(async () => fakeVad());
+  vadDownload.mockReset().mockImplementation(() => Effect.succeed("vad.onnx"));
+  native.begin.mockReset().mockImplementation(async () => {});
+  native.transcribe.mockReset().mockImplementation(async () => ({ text: "utterance" }));
   loadNative.mockReset().mockImplementation(async () => native);
   native.feed.mockReset().mockImplementation(async () => ({
     revision: 1,
@@ -92,15 +166,23 @@ beforeEach(() => {
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
 
-function client(url: string) {
+function client(url: string, endpointing = false) {
   const socket = new WebSocket(url);
   socket.addEventListener("open", () =>
-    socket.send(JSON.stringify({ type: "start", options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS })),
+    socket.send(
+      JSON.stringify({
+        type: "start",
+        options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+        ...(endpointing ? { endpointing: true } : {}),
+      }),
+    ),
   );
   const events: SpeechStreamEvent[] = [];
+  const raw: string[] = [];
   const closed = Promise.withResolvers<CloseEvent>();
   let waiter: ReturnType<typeof Promise.withResolvers<SpeechStreamEvent>> | undefined;
   socket.addEventListener("message", ({ data }) => {
+    raw.push(data);
     const event = decodeEvent(data);
     if (waiter) {
       waiter.resolve(event);
@@ -115,6 +197,7 @@ function client(url: string) {
   return {
     socket,
     events,
+    raw,
     closed: closed.promise,
     next: () => {
       const event = events.shift();
@@ -135,7 +218,10 @@ const withServer = Effect.fn("test.speech.withServer")(function* (
     Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest;
       const socket = yield* request.upgrade;
-      yield* runSpeechSocket(socket, { startStream }).pipe(Effect.scoped);
+      yield* runSpeechSocket(socket, {
+        startStream,
+        startEndpointingStream: () => Effect.die("not used"),
+      }).pipe(Effect.scoped);
       return HttpServerResponse.empty();
     }),
   );
@@ -168,16 +254,20 @@ it.live("acknowledges binary audio and returns the finalized transcript over a r
     async (url) => {
       const connection = client(url);
       try {
-        expect(await connection.next()).toEqual({ type: "ready" });
+        await connection.next();
         for (const value of [0.25, 0.5]) {
           connection.socket.send(new Float32Array([value]));
-          expect(await connection.next()).toMatchObject({
-            type: "update",
-            text: { tentative: "world" },
-          });
+          await connection.next();
         }
         connection.socket.send(JSON.stringify({ type: "finish" }));
-        expect(await connection.next()).toEqual({ type: "finished", text: "hello world" });
+        await connection.next();
+        // Dictation's wire bytes are fixed; conversation-mode fields must never leak into them.
+        expect(connection.raw).toEqual([
+          '{"type":"ready"}',
+          '{"type":"update","revision":1,"text":{"committed":"hello ","tentative":"world"}}',
+          '{"type":"update","revision":2,"text":{"committed":"hello ","tentative":"world"}}',
+          '{"type":"finished","text":"hello world"}',
+        ]);
         await closed.promise;
       } finally {
         connection.socket.close();
@@ -275,6 +365,7 @@ it.effect("releases the stream when a started client goes silent", () =>
     yield* runSpeechSocket(socket, {
       startStream: () =>
         Effect.acquireRelease(Effect.succeed(stream), () => Deferred.succeed(released, undefined)),
+      startEndpointingStream: () => Effect.die("not used"),
     }).pipe(Effect.scoped, Effect.forkChild);
 
     yield* TestClock.adjust("1 minute");
@@ -289,7 +380,7 @@ const modelStore = Layer.succeed(
   SpeechModelStore.SpeechModelStore.of({
     isReady: () => Effect.succeed(true),
     installedPath: () => Effect.succeed("model.gguf"),
-    download: () => Effect.succeed("vad.onnx"),
+    download: (model) => vadDownload(model),
     link: () => Effect.succeed([]),
     linkedFrom: () => Effect.undefined,
     remove: () => Effect.void,
@@ -301,20 +392,22 @@ const speechLayer = Layer.effect(
   SpeechService.SpeechService,
   Effect.gen(function* () {
     const speech = yield* SpeechService.SpeechService;
+    const milestones = <A, E, R>(start: Effect.Effect<A, E, R>) =>
+      Effect.gen(function* () {
+        yield* Effect.addFinalizer(() => Effect.sync(() => journal.record("released")));
+        const stream = yield* start;
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => {
+            journal.record("releasing");
+            return releaseGate;
+          }),
+        );
+        return stream;
+      });
     return SpeechService.SpeechService.of({
       ...speech,
-      startStream: (options) =>
-        Effect.gen(function* () {
-          yield* Effect.addFinalizer(() => Effect.sync(() => journal.record("released")));
-          const stream = yield* speech.startStream(options);
-          yield* Effect.addFinalizer(() =>
-            Effect.promise(() => {
-              journal.record("releasing");
-              return releaseGate;
-            }),
-          );
-          return stream;
-        }),
+      startStream: (options) => milestones(speech.startStream(options)),
+      startEndpointingStream: (options) => milestones(speech.startEndpointingStream(options)),
     });
   }),
 ).pipe(
@@ -360,7 +453,18 @@ const markQueuedAudio = HttpRouter.middleware(
                 }),
               })),
             ),
-            writer: socket.writer,
+            writer: socket.writer.pipe(
+              Effect.map((writer) => ({
+                ...writer,
+                write: (chunk: Parameters<typeof writer.write>[0]) => {
+                  if (typeof chunk !== "string") return writer.write(chunk);
+                  written.push(chunk);
+                  return Effect.promise(() => holdWrite(chunk)).pipe(
+                    Effect.andThen(writer.write(chunk)),
+                  );
+                },
+              })),
+            ),
           });
         }),
       );
@@ -385,7 +489,7 @@ const withRoute = Effect.fn("test.speech.withRoute")(
         readonly url: Effect.Effect<string>;
       }>;
       readonly revoke: (sessionId: AuthSessionId) => Effect.Effect<void>;
-      readonly connect: (url: string) => ReturnType<typeof client>;
+      readonly connect: (url: string, endpointing?: boolean) => ReturnType<typeof client>;
       /** Held work the harness lets go on teardown, so a failing test cannot hang it. */
       readonly gate: () => PromiseWithResolvers<void>;
     }) => Effect.Effect<void>,
@@ -423,8 +527,8 @@ const withRoute = Effect.fn("test.speech.withRoute")(
         Effect.orDie,
       ),
       revoke: (sessionId) => sessions.revoke(sessionId).pipe(Effect.asVoid, Effect.orDie),
-      connect: (url) => {
-        const connection = client(url);
+      connect: (url, endpointing) => {
+        const connection = client(url, endpointing);
         sockets.push(connection.socket);
         return connection;
       },
@@ -607,6 +711,288 @@ it.live("closes a revoked session's socket while a failed stream is still releas
       yield* wait(a.closed);
       expect(a.events).toEqual([]);
       disposing.resolve();
+      yield* wait(journal.seen("released"));
+      const b = route.connect(yield* other.url);
+      expect(yield* wait(b.next())).toEqual({ type: "ready" });
+    }),
+  ),
+);
+
+const samples = (count: number, value: number) => new Float32Array(count).fill(value);
+const joined = (...parts: Float32Array[]) => {
+  const all = new Float32Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    all.set(part, offset);
+    offset += part.length;
+  }
+  return all;
+};
+// 20 speech frames, then 22 silent frames that end the utterance; 0.77 starts the next
+// utterance inside the endpoint chunk and 0.66 arrives after the endpoint.
+const speech = samples(20 * 512, 0.9);
+const endpointChunk = joined(samples(22 * 512, 0), samples(1024, 0.77));
+const afterEndpoint = samples(512, 0.66);
+const endSample = 20 * 512 + 3200;
+const utterance = joined(speech, samples(endSample - speech.length, 0));
+const transcribed = () =>
+  native.transcribe.mock.calls.map(([pcm, , , vadPath]) => ({ pcm, vadPath }));
+
+it.live("acknowledges audio after Silero scoring, then transcribes only the utterance once", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const session = yield* route.pair;
+      const scoring = route.gate();
+      let feeds = 0;
+      holdVadFeed = async () => {
+        if (feeds++ !== 1) return;
+        journal.mark("endpoint-scoring");
+        await scoring.promise;
+      };
+      // The engine returns while the endpoint chunk's ack is still being written.
+      native.transcribe.mockImplementationOnce(async () => {
+        journal.mark("transcribed");
+        return { text: "utterance" };
+      });
+      holdWrite = async (frame) => {
+        if (JSON.parse(frame).revision === 2) await journal.seen("transcribed");
+      };
+      const a = route.connect(yield* session.url, true);
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
+      a.socket.send(speech);
+      expect(yield* wait(a.next())).toEqual({ type: "speech-start", startSample: 0 });
+      expect(yield* wait(a.next())).toEqual({ type: "update", revision: 1, text: null });
+      a.socket.send(endpointChunk);
+      yield* wait(journal.seen("endpoint-scoring"));
+      a.socket.send(afterEndpoint);
+      yield* wait(journal.seen("queued:3"));
+      expect(a.events).toEqual([]);
+      scoring.resolve();
+      // The post-endpoint chunk was queued before transcription finished, so its ack comes first.
+      expect([yield* wait(a.next()), yield* wait(a.next())]).toEqual([
+        { type: "endpoint", endSample, voicedMs: 20 * 32 },
+        { type: "update", revision: 2, text: null },
+      ]);
+      expect(yield* wait(a.next())).toEqual({ type: "update", revision: 3, text: null });
+      expect(yield* wait(a.next())).toEqual({ type: "finished", text: "utterance" });
+      expect(transcribed()).toEqual([{ pcm: utterance, vadPath: "vad.onnx" }]);
+      expect(vadWorkers[0]?.samples).toHaveLength(speech.length + endpointChunk.length);
+      expect(native.begin).not.toHaveBeenCalled();
+      expect(native.feed).not.toHaveBeenCalled();
+    }),
+  ),
+);
+
+it.live("sends the endpoint and acknowledgements without waiting for a slow engine", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const session = yield* route.pair;
+      const engine = route.gate();
+      let writtenAtStart: string[] | undefined;
+      native.transcribe.mockImplementationOnce(async () => {
+        writtenAtStart = [...written];
+        await engine.promise;
+        return { text: "slow" };
+      });
+      const a = route.connect(yield* session.url, true);
+      yield* wait(a.next());
+      a.socket.send(speech);
+      yield* wait(a.next());
+      yield* wait(a.next());
+      expect(loadNative).not.toHaveBeenCalled();
+      a.socket.send(endpointChunk);
+      a.socket.send(afterEndpoint);
+      expect([yield* wait(a.next()), yield* wait(a.next()), yield* wait(a.next())]).toEqual([
+        { type: "endpoint", endSample, voicedMs: 640 },
+        { type: "update", revision: 2, text: null },
+        { type: "update", revision: 3, text: null },
+      ]);
+      expect(native.transcribe).toHaveBeenCalledOnce();
+      expect(writtenAtStart?.slice(0, 4).map((frame) => JSON.parse(frame).type)).toEqual([
+        "ready",
+        "speech-start",
+        "update",
+        "endpoint",
+      ]);
+      engine.resolve();
+      expect(yield* wait(a.next())).toEqual({ type: "finished", text: "slow" });
+    }),
+  ),
+);
+
+it.live.each([
+  { case: "Silero is unavailable", ready: false, lost: [] },
+  { case: "a Silero feed fails", ready: true, lost: [{ type: "endpointing-lost" }] },
+])("transcribes all buffered raw audio at finish when $case", ({ ready, lost }) =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      if (ready) holdVadFeed = () => Promise.reject(new Error("Silero failed"));
+      else
+        vadDownload.mockImplementation(() =>
+          Effect.fail(
+            new PlatformError.PlatformError(
+              new PlatformError.SystemError({
+                _tag: "NotFound",
+                module: "FileSystem",
+                method: "open",
+              }),
+            ),
+          ),
+        );
+      const session = yield* route.pair;
+      const a = route.connect(yield* session.url, true);
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: ready });
+      a.socket.send(speech);
+      a.socket.send(endpointChunk);
+      a.socket.send(JSON.stringify({ type: "finish" }));
+      const events = [];
+      for (let index = 0; index < lost.length + 3; index++) events.push(yield* wait(a.next()));
+      expect(events).toEqual([
+        ...lost,
+        { type: "update", revision: 1, text: null },
+        { type: "update", revision: 2, text: null },
+        { type: "finished", text: "utterance" },
+      ]);
+      expect(transcribed()).toEqual([{ pcm: joined(speech, endpointChunk), vadPath: undefined }]);
+      if (ready) expect(vadWorkers[0]?.dispose).toHaveBeenCalledOnce();
+    }),
+  ),
+);
+
+it.effect("drops a Silero request that never settles and finishes over all audio", () =>
+  Effect.gen(function* () {
+    const hung = Promise.withResolvers<void>();
+    holdVadFeed = () => {
+      hung.resolve();
+      return new Promise(() => {});
+    };
+    const closed = yield* Deferred.make<void>();
+    const frames: string[] = [];
+    let pulls = 0;
+    const script: ReadonlyArray<readonly [string | Uint8Array, ...Array<string | Uint8Array>]> = [
+      [
+        JSON.stringify({
+          type: "start",
+          options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          endpointing: true,
+        }),
+      ],
+      [
+        new Uint8Array(speech.buffer),
+        new Uint8Array(endpointChunk.buffer),
+        JSON.stringify({ type: "finish" }),
+      ],
+    ];
+    const socket = Socket.make({
+      reader: Effect.succeed({
+        pull: Effect.suspend(() => {
+          const batch = script[pulls++];
+          return batch ? Effect.succeed(batch) : Effect.never;
+        }),
+        upgrade: () => Effect.void,
+      }),
+      writer: Effect.succeed({
+        write: (chunk: string | Uint8Array | Socket.CloseEvent) =>
+          typeof chunk === "string"
+            ? Effect.sync(() => frames.push(chunk))
+            : Deferred.succeed(closed, undefined).pipe(Effect.asVoid),
+        writeAll: () => Effect.void,
+      }),
+    });
+    const speechService = yield* SpeechService.SpeechService;
+    yield* runSpeechSocket(socket, speechService).pipe(Effect.scoped, Effect.forkChild);
+    yield* Effect.promise(() => hung.promise);
+    yield* TestClock.adjust("2 seconds");
+    yield* Deferred.await(closed);
+    expect(frames.map((frame) => JSON.parse(frame))).toEqual([
+      { type: "ready", endpointing: true },
+      { type: "endpointing-lost" },
+      { type: "update", revision: 1, text: null },
+      { type: "update", revision: 2, text: null },
+      { type: "finished", text: "utterance" },
+    ]);
+    expect(vadWorkers[0]?.dispose).toHaveBeenCalledOnce();
+    expect(transcribed()).toEqual([{ pcm: joined(speech, endpointChunk), vadPath: undefined }]);
+  }).pipe(Effect.provide(speechLayer.pipe(Layer.provide(NodeServices.layer)))),
+);
+
+it.live("lets no audio from a stream closed mid-scoring reach the next stream", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const session = yield* route.pair;
+      const late = Promise.withResolvers<void>();
+      holdVadFeed = async () => {
+        holdVadFeed = async () => {};
+        journal.mark("A:scoring");
+        await late.promise;
+      };
+      const a = route.connect(yield* session.url, true);
+      yield* wait(a.next());
+      a.socket.send(afterEndpoint);
+      yield* wait(journal.seen("A:scoring"));
+      a.socket.close();
+      yield* wait(journal.seen("released"));
+      expect(vadWorkers[0]?.dispose).toHaveBeenCalledOnce();
+      const b = route.connect(yield* session.url, true);
+      expect(yield* wait(b.next())).toEqual({ type: "ready", endpointing: true });
+      late.resolve();
+      b.socket.send(speech);
+      b.socket.send(JSON.stringify({ type: "finish" }));
+      expect(yield* wait(b.next())).toEqual({ type: "speech-start", startSample: 0 });
+      expect(yield* wait(b.next())).toMatchObject({ type: "update", revision: 1 });
+      expect(yield* wait(b.next())).toEqual({ type: "finished", text: "utterance" });
+      expect(loadVad).toHaveBeenCalledTimes(2);
+      expect(vadWorkers[1]?.samples).toEqual(Array.from(speech));
+      expect(transcribed()).toEqual([{ pcm: speech, vadPath: "vad.onnx" }]);
+    }),
+  ),
+);
+
+it.live("aborts the utterance transcription before releasing when a later chunk fails", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const session = yield* route.pair;
+      native.transcribe.mockImplementationOnce(() => {
+        journal.mark("transcribing");
+        return new Promise(() => {});
+      });
+      native.dispose.mockImplementationOnce(async () => journal.record("asr-dispose"));
+      const a = route.connect(yield* session.url, true);
+      yield* wait(a.next());
+      a.socket.send(speech);
+      a.socket.send(endpointChunk);
+      for (let index = 0; index < 4; index++) yield* wait(a.next());
+      yield* wait(journal.seen("transcribing"));
+      const held = route.gate();
+      releaseGate = held.promise;
+      a.socket.send(new Uint8Array(SPEECH_STREAM_MAX_CHUNK_BYTES + 4));
+      yield* wait(journal.seen("asr-dispose"));
+      expect(journal.order).not.toContain("released");
+      held.resolve();
+      expect(yield* wait(a.next())).toMatchObject({ type: "error" });
+      yield* wait(a.closed);
+      expect(journal.order.at(-1)).toBe("released");
+      expect(a.events).toEqual([]);
+    }),
+  ),
+);
+
+it.live("closes a revoked session's socket while an endpointed stream is releasing", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const [revoked, other] = [yield* route.pair, yield* route.pair];
+      const held = route.gate();
+      releaseGate = held.promise;
+      const a = route.connect(yield* revoked.url, true);
+      yield* wait(a.next());
+      a.socket.send(speech);
+      a.socket.send(endpointChunk);
+      yield* wait(journal.seen("releasing"));
+      yield* route.revoke(revoked.sessionId);
+      yield* wait(a.closed);
+      expect(journal.order).toEqual(["releasing"]);
+      expect(a.events.map((event) => event.type)).not.toContain("finished");
+      held.resolve();
       yield* wait(journal.seen("released"));
       const b = route.connect(yield* other.url);
       expect(yield* wait(b.next())).toEqual({ type: "ready" });

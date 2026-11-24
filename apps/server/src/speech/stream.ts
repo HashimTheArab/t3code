@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -28,51 +29,46 @@ const decodeCommand = Schema.decodeUnknownEffect(Schema.fromJsonString(SpeechStr
 /** One socket owns one stream. Audio is processed and acknowledged in arrival order. */
 export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   socket: Socket.Socket,
-  speech: Pick<SpeechService.SpeechService["Service"], "startStream">,
+  speech: Pick<SpeechService.SpeechService["Service"], "startStream" | "startEndpointingStream">,
 ) {
   // Forked first so it closes last: on teardown native cleanup runs only after the
   // frame processor has stopped and the transport has closed.
   const streamScope = yield* Scope.fork(yield* Scope.Scope);
+  // Allocated before the transport closer so teardown closes the transport before waiting on it.
+  const terminalScope = yield* Scope.fork(yield* Scope.Scope);
   const writer = yield* socket.writer;
   const send = (event: SpeechStreamEvent) => writer.write(JSON.stringify(event));
   let stream: SpeechService.SpeechStream | undefined;
+  let conversation: SpeechService.EndpointingStream | undefined;
+  let acknowledged = 0;
+  let endpointed = false;
+  // Transcribes the utterance after an endpoint while the processor keeps acknowledging audio.
+  let terminal: Fiber.Fiber<unknown, unknown> | undefined;
   let ended = false;
   // A client that reads a terminal event may open the next stream at once, so the slot goes first.
   const release = Scope.close(streamScope, Exit.void);
   const fail = Effect.fn("speech.failSocket")(function* (message: string, code?: "busy") {
     if (ended) return;
     ended = true;
+    if (terminal) yield* Fiber.interrupt(terminal);
     yield* release;
     yield* send({ type: "error", message, ...(code ? { code } : {}) });
     yield* writer.write(new Socket.CloseEvent(1008, "Speech stream ended"));
   });
-  const receive = (data: string | Uint8Array) => {
-    if (ended) return Effect.void;
-    return Effect.gen(function* () {
-      if (typeof data === "string") {
-        if (new TextEncoder().encode(data).byteLength > SPEECH_MAX_OPTIONS_BYTES)
-          return yield* fail("Invalid speech stream command.");
-        const command = yield* decodeCommand(data);
-        if (command.type === "start") {
-          if (stream) return yield* fail("Speech stream already started.");
-          stream = yield* speech.startStream(command.options).pipe(Scope.provide(streamScope));
-          yield* send({ type: "ready" });
-          return;
-        }
-        if (!stream) return yield* fail("Start speech transcription before finishing.");
-        const text = yield* stream.finish;
-        ended = true;
-        yield* release;
-        yield* send({ type: "finished", text });
-        yield* writer.write(new Socket.CloseEvent(1000));
-      } else {
-        if (data.byteLength > SPEECH_STREAM_MAX_CHUNK_BYTES)
-          return yield* fail("Speech audio chunk is too large.");
-        if (!stream) return yield* fail("Start speech transcription before sending audio.");
-        const update = yield* stream.feed(data);
-        yield* send({ type: "update", ...update });
-      }
-    }).pipe(
+  const finished = Effect.fn("speech.finishSocket")(function* (text: string) {
+    if (ended) return;
+    ended = true;
+    yield* release;
+    yield* send({ type: "finished", text });
+    yield* writer.write(new Socket.CloseEvent(1000));
+  });
+  const answer = (
+    effect: Effect.Effect<
+      void,
+      SpeechService.SpeechError | Schema.SchemaError | Socket.SocketError
+    >,
+  ) =>
+    effect.pipe(
       Effect.catchTags({
         SpeechBusyError: (cause) =>
           Effect.logInfo("live transcription refused while speech is busy", { cause }).pipe(
@@ -85,11 +81,76 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
         ),
       ),
     );
-  };
-  const reader = yield* socket.reader;
-  // Silence only counts while every received frame has been answered.
+  // Silence only counts while every received frame, and any transcription, is unanswered.
   let unanswered = 0;
   const activity = yield* Queue.sliding<void>(1);
+  const answered = yield* Queue.sliding<void>(1);
+  const transcribeUtterance = Effect.fn("speech.transcribeUtterance")(
+    function* (utterance: SpeechService.EndpointingStream) {
+      const text = yield* utterance.finish.pipe(
+        Effect.ensuring(Effect.sync(() => (terminal = undefined))),
+      );
+      // `finished` follows the acknowledgement of every chunk already received.
+      while (true) {
+        if (unanswered <= 1) break;
+        yield* Queue.take(answered);
+      }
+      yield* finished(text);
+    },
+    answer,
+    Effect.ensuring(
+      Effect.suspend(() => {
+        unanswered--;
+        return Queue.offer(activity, undefined);
+      }),
+    ),
+  );
+  const receive = (data: string | Uint8Array) => {
+    if (ended) return Effect.void;
+    return Effect.gen(function* () {
+      if (typeof data === "string") {
+        if (new TextEncoder().encode(data).byteLength > SPEECH_MAX_OPTIONS_BYTES)
+          return yield* fail("Invalid speech stream command.");
+        const command = yield* decodeCommand(data);
+        if (command.type === "start") {
+          if (stream || conversation) return yield* fail("Speech stream already started.");
+          if (command.endpointing) {
+            conversation = yield* speech
+              .startEndpointingStream(command.options)
+              .pipe(Scope.provide(streamScope));
+            yield* send({ type: "ready", endpointing: conversation.endpointing });
+            return;
+          }
+          stream = yield* speech.startStream(command.options).pipe(Scope.provide(streamScope));
+          yield* send({ type: "ready" });
+          return;
+        }
+        // After an endpoint the utterance is already being transcribed.
+        if (endpointed) return;
+        const active = stream ?? conversation;
+        if (!active) return yield* fail("Start speech transcription before finishing.");
+        yield* finished(yield* active.finish);
+      } else {
+        if (data.byteLength > SPEECH_STREAM_MAX_CHUNK_BYTES)
+          return yield* fail("Speech audio chunk is too large.");
+        if (conversation) {
+          const events = yield* conversation.feed(data);
+          for (const event of events) yield* send(event);
+          if (events.some((event) => event.type === "endpoint")) {
+            endpointed = true;
+            unanswered++;
+            terminal = yield* transcribeUtterance(conversation).pipe(Effect.forkIn(terminalScope));
+          }
+          yield* send({ type: "update", revision: ++acknowledged, text: null });
+          return;
+        }
+        if (!stream) return yield* fail("Start speech transcription before sending audio.");
+        const update = yield* stream.feed(data);
+        yield* send({ type: "update", ...update });
+      }
+    }).pipe(answer);
+  };
+  const reader = yield* socket.reader;
   const idle = Effect.gen(function* () {
     while (true) {
       const heard = yield* Queue.take(activity).pipe(
@@ -104,6 +165,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
       Effect.flatMap(receive),
       Effect.andThen(() => {
         unanswered--;
+        Queue.offerUnsafe(answered, undefined);
         return Queue.offer(activity, undefined);
       }),
     ),
