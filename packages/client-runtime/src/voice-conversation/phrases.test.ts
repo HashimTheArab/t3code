@@ -19,6 +19,20 @@ const INSTRUCTIONS: Record<keyof typeof PHRASES, readonly [string, string]> = {
   zh: ["运行测试", "先不要取消"],
 };
 
+// Said to interrupt audio; sent as a steer they would be noise.
+const STOP_AND_WAIT: Record<keyof typeof PHRASES, readonly [string, string]> = {
+  de: ["Stopp!", "Warte."],
+  en: ["Stop!", "Wait."],
+  es: ["¡Para!", "Espera."],
+  fr: ["Stop !", "Attends."],
+  ja: ["ストップ", "待って"],
+  ko: ["멈춰", "잠깐"],
+  pt: ["Para!", "Espera."],
+  ru: ["Стоп!", "Подожди."],
+  sv: ["Stopp!", "Vänta."],
+  zh: ["停！", "等等"],
+};
+
 describe.each(Object.keys(PHRASES) as Array<keyof typeof PHRASES>)("%s phrases", (language) => {
   const [instruction, containsCancel] = INSTRUCTIONS[language];
   const spoken = { transcript: language === "pt" ? "pt-BR" : language, ui: "en" };
@@ -30,6 +44,7 @@ describe.each(Object.keys(PHRASES) as Array<keyof typeof PHRASES>)("%s phrases",
       expect(isCancelPhrase(`${phrase} ${instruction}`)).toBe(false);
       expect(isTranscriptionHallucination(phrase, spoken)).toBe(false);
     }
+    for (const bare of STOP_AND_WAIT[language]) expect(isCancelPhrase(bare)).toBe(true);
     expect(isCancelPhrase(containsCancel)).toBe(false);
     expect(isCancelPhrase(instruction)).toBe(false);
   });
