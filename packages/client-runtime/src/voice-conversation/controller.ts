@@ -120,6 +120,7 @@ interface Current {
   heard: boolean;
   preview: string;
   released: boolean; // held only: a sealed hold's text waits for release
+  endSample: number | null; // set once an endpoint or cap bounds the audio
   transcript: UtteranceTranscript | null;
 }
 
@@ -197,11 +198,13 @@ export function createConversationController(
     sync();
   }
 
-  // No end sample bounds an abandoned utterance, so none of the audio so far reaches the next.
+  // Without an end sample, none of the audio so far may reach the next utterance.
   function abandon(entry: Current, cancel: boolean, didntCatch: boolean) {
     if (current !== entry) return;
-    floorAt = deps.now();
-    capture.cut();
+    if (entry.endSample === null) {
+      floorAt = deps.now();
+      capture.cut();
+    } else cutoff = Math.max(cutoff, entry.endSample);
     close(entry, cancel, didntCatch);
   }
 
@@ -210,6 +213,7 @@ export function createConversationController(
   function finish(entry: Current, cut: UtteranceCut) {
     if (entry.stage !== "hearing" || entry.utterance === null) return;
     entry.stage = "transcribing";
+    if ("sample" in cut) entry.endSample = cut.sample;
     emit();
     entry.utterance.end(cut).then(
       (transcript) => {
@@ -268,6 +272,7 @@ export function createConversationController(
       heard: mode === "held",
       preview: "",
       released: false,
+      endSample: null,
       transcript: null,
     };
     current = entry;

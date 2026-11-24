@@ -461,6 +461,25 @@ describe("conversation pipeline", () => {
     expect(h.onset()).not.toBeNull();
   });
 
+  it("a stream failure while hearing releases the destination and keeps its audio from the next", async () => {
+    const h = harness();
+    h.pass(100);
+    const failing = h.onset()!;
+    failing.streams[0]!.resolve("ok");
+    failing.events.speechStart();
+    h.pass(200);
+    const duringFailed = h.clock;
+    h.pass(100);
+    failing.events.failed();
+
+    expect(h.capture.log).toEqual(["cut", "rearm"]);
+    expect(h.onset({ at: duringFailed })).toBeNull();
+    expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } });
+    expect(h.items()).toEqual([]);
+    await h.say("next");
+    expect(h.texts()).toEqual(["next"]);
+  });
+
   it.each([
     ["a stream failure", async (utterance: FakeUtterance) => utterance.events.failed()],
     [
@@ -471,20 +490,23 @@ describe("conversation pipeline", () => {
         await done.promise.catch(() => undefined);
       },
     ],
-  ])("%s releases the destination and keeps its audio from the next", async (_label, fail) => {
-    const h = harness();
-    const failing = h.speak();
-    const duringFailed = h.clock;
-    h.pass(100);
-    await fail(failing);
+  ])(
+    "%s after the endpoint gives the audio after it only to the next pre-roll",
+    async (_label, fail) => {
+      const h = harness();
+      const failing = h.speak();
+      const endSample = h.pass(0);
+      h.pass(300); // speech after the endpoint, before the failure
+      await fail(failing);
 
-    expect(h.capture.log).toEqual(["cut", "rearm"]);
-    expect(h.onset({ at: duringFailed })).toBeNull();
-    expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } });
-    expect(h.items()).toEqual([]);
-    await h.say("next");
-    expect(h.texts()).toEqual(["next"]);
-  });
+      expect(h.capture.log).toEqual(["rearm"]);
+      expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } });
+      expect(h.items()).toEqual([]);
+      expect(h.onset({ onsetSample: endSample - 1 })).toBeNull();
+      const next = h.onset({ onsetSample: endSample + 1600, preRollStart: endSample - 4000 })!;
+      expect(next.start).toMatchObject({ kind: "onset", preRollStart: endSample });
+    },
+  );
 
   it.each([
     ["Stop", (h: ReturnType<typeof harness>) => h.controller.discard()],
