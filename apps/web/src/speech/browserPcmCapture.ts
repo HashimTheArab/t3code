@@ -577,9 +577,9 @@ export function createBrowserConversationCapture(input: {
       if (!endpointer || frame.sample < fedThrough) return;
       fedThrough = frame.sample + frame.samples;
       const event = endpointer.push(frame);
-      if (event?.kind === "speech") {
-        energyEnd = null;
-        if (!heardSpeech && fallback) listener.speechStart("fallback");
+      if (event?.kind === "resume") energyEnd = null;
+      else if (event?.kind === "speech") {
+        if (fallback) listener.speechStart("fallback");
         heardSpeech = true;
       } else if (event?.kind === "end") {
         energyEnd = event;

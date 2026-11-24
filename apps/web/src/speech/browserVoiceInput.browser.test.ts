@@ -1111,7 +1111,7 @@ describe("conversation capture", () => {
       fallback: fallbackScript([
         { at: 1_100 * MS, event: { kind: "speech" } },
         { at: 2_000 * MS, event: { kind: "end", endSample: 1_800 * MS, voicedMs: 600 } },
-        { at: 2_600 * MS, event: { kind: "speech" } },
+        { at: 2_600 * MS, event: { kind: "resume" } },
         { at: 4_500 * MS, event: { kind: "end", endSample: 4_200 * MS, voicedMs: 2_000 } },
       ]),
     });
@@ -1332,6 +1332,37 @@ describe("conversation capture", () => {
     expect(commands(socket).filter((command) => command.type === "finish")).toHaveLength(1);
     socket.receive({ type: "finished", text: "kept it all" });
     await vi.waitFor(() => expect(h.submits.map((submit) => submit.text)).toEqual(["kept it all"]));
+  });
+
+  it("endpointing lost while resumed speech is still unconfirmed keeps the new phrase", async () => {
+    await using h = await conversation();
+    h.play(1_000, "silence");
+    h.play(200, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    socket.receive({ type: "speech-start", startSample: 8_000 });
+    let acked = 0;
+    const ack = () => {
+      while (acked < audioFrames(socket).length)
+        socket.receive({ type: "update", revision: ++acked, text: null });
+    };
+    h.play(600, "speech");
+    h.play(1_400, "silence"); // the fallback ended at 1 800 ms while the server still listened
+    h.play(100, "speech"); // the speaker resumes; too short for the fallback to confirm
+    ack();
+    socket.receive({ type: "endpointing-lost" });
+    h.play(500, "speech");
+    ack();
+    expect(commands(socket).filter((command) => command.type === "finish")).toEqual([]);
+    h.play(1_240, "silence");
+    ack();
+    // The resumed phrase ended at 3 800 ms; positions on the socket count from the pre-roll at 500 ms.
+    await vi.waitFor(() =>
+      expect(commands(socket).filter((command) => command.type === "finish")).toEqual([
+        { type: "finish", endSample: 3_300 * MS },
+      ]),
+    );
   });
 
   it("speech right after unmuting starts the pre-roll at the unmute, and the fallback sees no muted energy", async () => {

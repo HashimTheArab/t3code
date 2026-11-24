@@ -139,13 +139,13 @@ describe("fallback endpoint", () => {
     ]);
   });
 
-  it("speech after an end withdraws it and ends again later; clicks and short blips do not", () => {
+  it("any voice after an end withdraws it and ends again later; speech is reported only once", () => {
     const events = listen([
       [1_000, QUIET],
       [800, SPEECH],
       [1_400, QUIET],
       ...Array.from({ length: 6 }, (): Segment[] => [
-        [20, SPEECH], // key clicks, never a sustained run
+        [20, SPEECH], // key clicks: enough to withdraw the end, never a confirmed run
         [140, QUIET],
       ]).flat(),
       [500, SPEECH],
@@ -154,8 +154,24 @@ describe("fallback endpoint", () => {
     expect(events).toEqual([
       { event: { kind: "speech" }, atSample: at(1_260) },
       { event: { kind: "end", endSample: at(1_800), voicedMs: 800 }, atSample: at(3_000) },
-      { event: { kind: "speech" }, atSample: at(4_420) },
+      { event: { kind: "resume" }, atSample: at(3_220) },
       { event: { kind: "end", endSample: at(4_660), voicedMs: 1_420 }, atSample: at(5_860) },
+    ]);
+  });
+
+  it("a lone blip after an end withdraws it only until one hangover past the blip", () => {
+    const events = listen([
+      [1_000, QUIET],
+      [800, SPEECH],
+      [1_400, QUIET],
+      [40, SPEECH],
+      [1_400, QUIET],
+    ]);
+    expect(events).toEqual([
+      { event: { kind: "speech" }, atSample: at(1_260) },
+      { event: { kind: "end", endSample: at(1_800), voicedMs: 800 }, atSample: at(3_000) },
+      { event: { kind: "resume" }, atSample: at(3_220) },
+      { event: { kind: "end", endSample: at(3_240), voicedMs: 840 }, atSample: at(4_440) },
     ]);
   });
 

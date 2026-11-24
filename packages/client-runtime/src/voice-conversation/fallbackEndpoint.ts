@@ -1,8 +1,9 @@
 import { type EnergyFrame, adaptFloor, levelDb, VOICED_MARGIN_DB } from "./onset.ts";
 
-/** A `speech` after an `end` withdraws that end. */
+/** `speech` is the confirmed onset, reported once; `resume` is any voice after an `end`, withdrawing it. */
 export type FallbackEvent =
   | { readonly kind: "speech" }
+  | { readonly kind: "resume" }
   | { readonly kind: "end"; readonly endSample: number; readonly voicedMs: number };
 
 /** Ends utterances no server endpointer hears, from energy alone; deliberately coarse. */
@@ -32,7 +33,8 @@ export function createFallbackEndpoint(
   let lastVoiced = fromSample; // end of the last voiced frame
   let run = 0; // voiced samples in the current run
   let voiced = 0;
-  let state: "listening" | "speaking" | "ended" = "listening";
+  let confirmed = false;
+  let ended = false;
 
   return {
     push({ rms, sample, samples }) {
@@ -45,12 +47,16 @@ export function createFallbackEndpoint(
         run += samples;
         voiced += samples;
         lastVoiced = end;
-        if (state === "speaking" || run < confirm) return null;
-        state = "speaking";
+        if (ended) {
+          ended = false;
+          return { kind: "resume" };
+        }
+        if (confirmed || run < confirm) return null;
+        confirmed = true;
         return { kind: "speech" };
       }
-      if (state === "ended" || end - lastVoiced < hangover) return null;
-      state = "ended";
+      if (ended || end - lastVoiced < hangover) return null;
+      ended = true;
       return {
         kind: "end",
         endSample: lastVoiced,
