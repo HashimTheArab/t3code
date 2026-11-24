@@ -91,7 +91,8 @@ export interface Utterance {
   cancel(): void;
 }
 
-export type ConversationGateReason = "request" | "send-unknown";
+// "playback" closes only hands-free capture: our audio or its echo tail in half-duplex.
+export type ConversationGateReason = "request" | "send-unknown" | "playback";
 export type UtteranceDropReason = "empty" | "cancel-phrase" | "hallucination" | "too-short";
 
 export type ConversationStandbyReason = "idle" | "presence";
@@ -189,6 +190,7 @@ interface Current {
   endSample: number | null; // set once an endpoint or cap bounds the audio
   transcript: UtteranceTranscript | null;
   accepted: { readonly promise: Promise<void>; resolve(): void }; // the destination took the stream
+  bargeIn: (() => void) | null; // drops the audio its onset came over, even if a segment ended since
 }
 
 const hasWords = (text: string) => /[\p{L}\p{N}]/u.test(text);
@@ -233,7 +235,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   let headphones = false;
   let wasPlaying = false;
   let echoTail: (() => void) | null = null; // half-duplex capture stays closed until it fires
-  let sending = new Set<string>(); // ledger ids last seen sending
+  let sentSeen = ledger.sent(threadId);
   let floorAt = deps.now(); // onsets captured before it never start an utterance
   let cutoff = -Infinity; // the last utterance's end sample
   let armed = true;
@@ -304,7 +306,12 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     const shown = current && (current.mode === "held" || current.heard) ? current : null;
     const state: ConversationState = {
       status: status(shown),
-      gate: ended() ? [] : gateReasons(),
+      gate: ended()
+        ? []
+        : [
+            ...gateReasons(),
+            ...(echoGated() && current?.mode !== "held" ? (["playback"] as const) : []),
+          ],
       utterance: shown && {
         mode: shown.mode,
         phase: shown.stage,
@@ -463,14 +470,15 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       endSample: null,
       transcript: null,
       accepted: { promise, resolve },
+      bargeIn: speech.playing ? speech.interruption() : null,
     };
     current = entry;
     entry.utterance = deps.utterances.open(start, {
       speechStart() {
         if (current !== entry) return;
         entry.heard = true;
-        // Only reachable in duplex: half-duplex capture is closed while anything plays.
-        if (speech.playing) speech.stop();
+        // Only set in duplex: half-duplex capture is closed while anything plays.
+        entry.bargeIn?.();
         emit();
       },
       text(preview) {
@@ -638,13 +646,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
   };
 
-  // A send leaves the ledger only once it is sent or committed.
   function ledgerChanged() {
-    const items = ledger.items(threadId);
-    for (const id of sending) {
-      if (!items.some((item) => item.id === id)) speech.sent();
-    }
-    sending = new Set(items.flatMap((item) => (item.status === "sending" ? [item.id] : [])));
+    for (const total = ledger.sent(threadId); sentSeen < total; sentSeen++) speech.sent();
     sync();
   }
 

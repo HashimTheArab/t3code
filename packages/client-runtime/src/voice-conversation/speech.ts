@@ -44,9 +44,13 @@ type Item =
   | { readonly kind: "text"; readonly text: string }
   | { readonly kind: "announce"; readonly key: string };
 
-// A missing end event must not hold the queue (and a half-duplex microphone) forever.
+// A missing end event must not hold the queue (and a half-duplex microphone) forever. The pace
+// allows CJK voices, which speak about four code points a second at rate 1.
 const WATCHDOG_MS = 5_000;
-const WATCHDOG_MS_PER_CODE_POINT = 150;
+const WATCHDOG_MS_PER_CODE_POINT = 400;
+
+// A pending request's cue or announcement, which Repeat and Read more keep.
+const isAlert = (item: Item) => item.kind !== "text" && item.key !== undefined;
 
 /** Plays one item at a time; `onChange` fires before a sound starts and after the queue drains. */
 export function createSpeechQueue(
@@ -133,7 +137,8 @@ export function createSpeechQueue(
 
   function replay(texts: ReadonlyArray<string>) {
     if (voiceOff) return;
-    stop();
+    queue = queue.filter(isAlert);
+    if (playing !== null && !isAlert(playing.item)) playing.settle();
     queue.push(...texts.flatMap(spoken));
     pump();
   }
@@ -149,6 +154,15 @@ export function createSpeechQueue(
         caption: reply?.leads.join("\n") || null,
         more: (reply?.rest.length ?? 0) > 0,
         voiceOff,
+      };
+    },
+    /** Returns a barge-in that drops only what is playing or queued now. */
+    interruption() {
+      const items = new Set(queue);
+      if (playing !== null) items.add(playing.item);
+      return () => {
+        queue = queue.filter((item) => !items.has(item));
+        if (playing !== null && items.has(playing.item)) playing.settle();
       };
     },
     /** Nothing new starts while held; a sound already playing finishes. */
@@ -180,7 +194,9 @@ export function createSpeechQueue(
           queue.push({ kind: "cue", cue: "needs-you", key: event.key });
           if (!voiceOff) queue.push({ kind: "announce", key: event.key });
         } else {
-          queue = queue.filter((item) => item.kind === "text" || item.key !== event.key);
+          const cleared = (item: Item) => item.kind !== "text" && item.key === event.key;
+          queue = queue.filter((item) => !cleared(item));
+          if (playing !== null && cleared(playing.item)) playing.settle();
         }
       }
       pump();
@@ -189,7 +205,7 @@ export function createSpeechQueue(
       queue.push({ kind: "cue", cue: "sent" });
       pump();
     },
-    /** Stop audio and barge-in: aborts the sound and drops everything queued. */
+    /** Stop audio: aborts the sound and drops everything queued. */
     stop,
     repeat: () => replay(reply?.leads ?? []),
     readMore: () => replay(reply?.rest ?? []),
