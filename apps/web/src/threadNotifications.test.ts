@@ -2,7 +2,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 const SOUND_SECONDS = 0.6;
 
-const audio = { currentTime: 0, started: 0 };
+interface FakeSource {
+  onended: (() => void) | null;
+  stopped: boolean;
+}
+
+const audio = { currentTime: 0, started: 0, sources: [] as FakeSource[] };
+
+function fakeSource() {
+  const source = {
+    buffer: null,
+    onended: null as (() => void) | null,
+    stopped: false,
+    frequency: { setValueAtTime() {} },
+    connect: (node: unknown) => node,
+    start() {
+      audio.started += 1;
+      audio.sources.push(source);
+    },
+    stop() {
+      source.stopped = true;
+    },
+  };
+  return source;
+}
 
 class FakeAudioContext {
   state = "running";
@@ -17,13 +40,14 @@ class FakeAudioContext {
     return Promise.resolve({ duration: SOUND_SECONDS });
   }
   createBufferSource() {
-    return {
-      buffer: null,
-      connect() {},
-      start() {
-        audio.started += 1;
-      },
-    };
+    return fakeSource();
+  }
+  createOscillator() {
+    return fakeSource();
+  }
+  createGain() {
+    const param = { setValueAtTime() {}, linearRampToValueAtTime() {} };
+    return { gain: param, connect: (node: unknown) => node };
   }
 }
 
@@ -37,6 +61,7 @@ beforeEach(() => {
   vi.resetModules();
   audio.currentTime = 0;
   audio.started = 0;
+  audio.sources = [];
   vi.stubGlobal("AudioContext", FakeAudioContext);
   vi.stubGlobal(
     "fetch",
@@ -100,5 +125,38 @@ describe("playNotificationSound", () => {
     await playNotificationSound("completion", () => true);
 
     expect(audio.started).toBe(1);
+  });
+});
+
+describe("playConversationCue", () => {
+  it("plays sound and tone cues on the unlocked context and settles when each ends", async () => {
+    const { playConversationCue } = await loadUnlocked();
+
+    for (const kind of ["done", "sent"] as const) {
+      const cue = playConversationCue(kind, new AbortController().signal);
+      await vi.waitFor(() => expect(audio.sources).toHaveLength(kind === "done" ? 1 : 2));
+      audio.sources.at(-1)!.onended?.();
+      await expect(cue).resolves.toBeUndefined();
+    }
+  });
+
+  it("stops a cue on abort", async () => {
+    const { playConversationCue } = await loadUnlocked();
+    const abort = new AbortController();
+    const cue = playConversationCue("error", abort.signal);
+    await vi.waitFor(() => expect(audio.sources).toHaveLength(1));
+
+    abort.abort();
+
+    await expect(cue).resolves.toBeUndefined();
+    expect(audio.sources[0]!.stopped).toBe(true);
+  });
+
+  it("plays nothing before a gesture unlocks the context", async () => {
+    const { playConversationCue } = await import("./threadNotifications");
+
+    await playConversationCue("needs-you", new AbortController().signal);
+
+    expect(audio.started).toBe(0);
   });
 });

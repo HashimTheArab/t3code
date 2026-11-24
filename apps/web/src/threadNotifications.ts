@@ -1,4 +1,6 @@
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
+import type { SpeechCue } from "@t3tools/client-runtime/voice-conversation";
+import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import { msg } from "gt-react";
 
@@ -113,16 +115,29 @@ export function unlockNotificationAudio() {
   }
 }
 
+// Threads whose conversation cues replace their ordinary sounds; one voice owner per origin.
+const conversationThreads = new Set<string>();
+
+/** Skips the thread's ordinary sounds until the returned release runs. */
+export function holdThreadSounds(thread: ScopedThreadRef): () => void {
+  const key = threadKey(thread);
+  conversationThreads.add(key);
+  return () => conversationThreads.delete(key);
+}
+
 export async function playNotificationSound(
   kind: "completion" | "input",
   shouldPlay: () => boolean,
+  thread?: ScopedThreadRef,
 ) {
   if (!audioContext || audioContext.state !== "running") return;
   const context = audioContext;
   const url = kind === "completion" ? completionUrl : inputUrl;
+  const allowed = () =>
+    shouldPlay() && (thread === undefined || !conversationThreads.has(threadKey(thread)));
   try {
     const decoded = await loadNotificationBuffer(context, url);
-    if (!shouldPlay() || context.state !== "running") return;
+    if (!allowed() || context.state !== "running") return;
     // Coalesce same-sound bursts after decode to avoid clipping; input and completion alerts keep separate slots.
     if (context.currentTime < (playingUntil.get(url) ?? 0)) return;
     const source = context.createBufferSource();
@@ -133,4 +148,70 @@ export async function playNotificationSound(
   } catch {
     // A failed load is retried on the next alert.
   }
+}
+
+// Hz per note for cues without a notification sound.
+const CUE_TONES = {
+  sent: [880],
+  screen: [660, 660],
+  error: [440, 330],
+  stopped: [523, 392],
+} satisfies Record<Exclude<SpeechCue, "done" | "needs-you">, number[]>;
+const CUE_NOTE_SECONDS = 0.09;
+const CUE_GAIN = 0.15;
+
+function startTone(context: AudioContext, notes: ReadonlyArray<number>): AudioScheduledSourceNode {
+  const start = context.currentTime;
+  const oscillator = context.createOscillator();
+  const gain = context.createGain();
+  gain.gain.setValueAtTime(0, start);
+  notes.forEach((hz, index) => {
+    const at = start + index * CUE_NOTE_SECONDS;
+    oscillator.frequency.setValueAtTime(hz, at);
+    // Short ramps keep each note from clicking.
+    gain.gain.linearRampToValueAtTime(CUE_GAIN, at + 0.01);
+    gain.gain.linearRampToValueAtTime(0, at + CUE_NOTE_SECONDS);
+  });
+  oscillator.connect(gain).connect(context.destination);
+  oscillator.start(start);
+  oscillator.stop(start + notes.length * CUE_NOTE_SECONDS);
+  return oscillator;
+}
+
+/** Plays a conversation cue on the notification context; settles when it ends or `signal` aborts. */
+export async function playConversationCue(kind: SpeechCue, signal: AbortSignal): Promise<void> {
+  const context = audioContext;
+  if (!context || context.state !== "running" || signal.aborted) return;
+  const notes = kind === "done" || kind === "needs-you" ? null : CUE_TONES[kind];
+  let decoded: AudioBuffer | null = null;
+  if (notes === null) {
+    try {
+      decoded = await loadNotificationBuffer(context, kind === "done" ? completionUrl : inputUrl);
+    } catch {
+      return;
+    }
+    if (signal.aborted || context.state !== "running") return;
+  }
+  await new Promise<void>((resolve) => {
+    let source: AudioScheduledSourceNode;
+    if (decoded === null) {
+      source = startTone(context, notes ?? []);
+    } else {
+      const buffer = context.createBufferSource();
+      buffer.buffer = decoded;
+      buffer.connect(context.destination);
+      buffer.start();
+      source = buffer;
+    }
+    const abort = () => {
+      source.onended = null;
+      source.stop();
+      resolve();
+    };
+    source.onended = () => {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    };
+    signal.addEventListener("abort", abort, { once: true });
+  });
 }
