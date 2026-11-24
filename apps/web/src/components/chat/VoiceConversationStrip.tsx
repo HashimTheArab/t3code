@@ -143,7 +143,7 @@ function noticeLabel(
   }
 }
 
-/** Starts or ends the thread's voice conversation; disabled controls stay focusable to explain why. */
+/** Starts or ends the thread's voice conversation. */
 export function VoiceConversationButton(props: {
   readonly availability: string | null;
   readonly active: boolean;
@@ -152,33 +152,50 @@ export function VoiceConversationButton(props: {
   readonly onEnd: () => void;
 }) {
   const gt = useGT();
-  const reasonId = useId();
   const reason = props.active ? null : props.availability;
+  return (
+    <ReasonedControl
+      label={props.active ? gt("End voice conversation") : gt("Start voice conversation")}
+      reason={reason}
+      render={
+        <Toggle
+          variant="ghost"
+          size="sm"
+          pressed={props.active}
+          aria-label={gt("Voice conversation")}
+          onPointerDown={keepFocus}
+          onPressedChange={() => {
+            if (props.active) props.onEnd();
+            else if (reason === null) props.onStart();
+          }}
+        />
+      }
+    >
+      <AudioLinesIcon />
+    </ReasonedControl>
+  );
+}
+
+/** A refused control stays focusable, so its tooltip and description can say why. */
+function ReasonedControl(props: {
+  readonly render: ReactElement;
+  readonly label: string;
+  readonly reason?: string | null;
+  readonly children: ReactElement;
+}) {
+  const reasonId = useId();
+  const reason = props.reason ?? null;
   return (
     <>
       <Tooltip>
         <TooltipTrigger
-          render={
-            <Toggle
-              variant="ghost"
-              size="sm"
-              pressed={props.active}
-              aria-label={gt("Voice conversation")}
-              aria-disabled={reason !== null || undefined}
-              aria-describedby={reason === null ? undefined : reasonId}
-              onPointerDown={keepFocus}
-              onPressedChange={() => {
-                if (props.active) props.onEnd();
-                else if (reason === null) props.onStart();
-              }}
-            />
-          }
+          render={props.render}
+          aria-disabled={reason !== null || undefined}
+          aria-describedby={reason === null ? undefined : reasonId}
         >
-          <AudioLinesIcon />
+          {props.children}
         </TooltipTrigger>
-        <TooltipPopup side="top">
-          {reason ?? (props.active ? gt("End voice conversation") : gt("Start voice conversation"))}
-        </TooltipPopup>
+        <TooltipPopup side="top">{reason ?? props.label}</TooltipPopup>
       </Tooltip>
       {reason === null ? null : (
         <span id={reasonId} className="sr-only">
@@ -407,40 +424,28 @@ function ActiveStrip(props: {
 
 function StripButton(props: {
   readonly label: string;
-  /** Keeps the control focusable so its tooltip can say why it does nothing. */
   readonly disabledReason?: string | null;
   readonly onClick: () => void;
   readonly children: ReactElement;
 }) {
-  const reasonId = useId();
   const reason = props.disabledReason ?? null;
   return (
-    <>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              size="icon-xs"
-              variant="ghost"
-              aria-label={props.label}
-              aria-disabled={reason !== null || undefined}
-              aria-describedby={reason === null ? undefined : reasonId}
-              onClick={() => {
-                if (reason === null) props.onClick();
-              }}
-            />
-          }
-        >
-          {props.children}
-        </TooltipTrigger>
-        <TooltipPopup side="top">{reason ?? props.label}</TooltipPopup>
-      </Tooltip>
-      {reason === null ? null : (
-        <span id={reasonId} className="sr-only">
-          {reason}
-        </span>
-      )}
-    </>
+    <ReasonedControl
+      label={props.label}
+      reason={reason}
+      render={
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          aria-label={props.label}
+          onClick={() => {
+            if (reason === null) props.onClick();
+          }}
+        />
+      }
+    >
+      {props.children}
+    </ReasonedControl>
   );
 }
 
@@ -451,22 +456,20 @@ function StripToggle(props: {
   readonly children: ReactElement;
 }) {
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Toggle
-            variant="ghost"
-            size="xs"
-            aria-label={props.label}
-            pressed={props.pressed}
-            onPressedChange={props.onPressedChange}
-          />
-        }
-      >
-        {props.children}
-      </TooltipTrigger>
-      <TooltipPopup side="top">{props.label}</TooltipPopup>
-    </Tooltip>
+    <ReasonedControl
+      label={props.label}
+      render={
+        <Toggle
+          variant="ghost"
+          size="xs"
+          aria-label={props.label}
+          pressed={props.pressed}
+          onPressedChange={props.onPressedChange}
+        />
+      }
+    >
+      {props.children}
+    </ReasonedControl>
   );
 }
 
@@ -505,7 +508,7 @@ function VoiceLevelMeter(props: {
   );
 }
 
-/** R12's timing marks for the last utterances, read when the popover opens. */
+/** The last utterances' timing marks, read when the popover opens. */
 function VoiceTimingPopover(props: { readonly timing: VoiceConversation["timing"] }) {
   const gt = useGT();
   const [snapshot, setSnapshot] = useState<ReturnType<VoiceConversation["timing"]> | null>(null);

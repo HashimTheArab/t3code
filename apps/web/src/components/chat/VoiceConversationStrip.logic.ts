@@ -70,7 +70,7 @@ export function spokenItemDelivery(item: SpokenSendItem): SpokenDelivery {
 export interface LastSpoken {
   readonly item: SpokenSendItem;
   readonly sentBefore: number;
-  readonly seen: ReadonlySet<string>;
+  readonly ledger: ReadonlySet<string>; // the ledger's ids then; an id never comes back
 }
 
 /** Follows the newest message; once it leaves the ledger, the last view of it is kept. */
@@ -79,18 +79,11 @@ export function followLastSpoken(
   sends: ReadonlyArray<SpokenSendItem>,
   sentCount: number,
 ): LastSpoken | null {
-  const fresh = sends.filter((item) => !previous?.seen.has(item.id));
+  const fresh = sends.filter((item) => !previous?.ledger.has(item.id));
   const item = fresh.at(-1) ?? sends.find((held) => held.id === previous?.item.id);
   if (item === undefined) return previous;
   if (item === previous?.item && sentCount === previous.sentBefore) return previous;
-  return {
-    item,
-    sentBefore: sentCount,
-    seen:
-      fresh.length === 0
-        ? previous!.seen
-        : new Set([...(previous?.seen ?? []), ...fresh.map((entry) => entry.id)]),
-  };
+  return { item, sentBefore: sentCount, ledger: new Set(sends.map((entry) => entry.id)) };
 }
 
 /** Null once it left the ledger without a confirmed send: Stop, Dismiss or Move to composer. */

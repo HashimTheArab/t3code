@@ -522,7 +522,7 @@ export interface ChatComposerProps {
   onExpandImage: (preview: ExpandedImagePreview) => void;
   onFileOpen: (attachment: ChatFileAttachment) => void;
   /** The open thread's voice conversation; its strip and button live in this composer. */
-  voice?: VoiceConversation | null | undefined;
+  voice: VoiceConversation;
 }
 
 const NO_PROVIDER_SKILLS: ServerProvider["skills"] = [];
@@ -2952,7 +2952,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       return;
     }
-    props.voice?.take(item.id);
+    props.voice.take(item.id);
     focusComposer();
   };
 
@@ -3706,14 +3706,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       <ComposerBanner.Dock>
         <ComposerBanner.Column>
           <ComposerBannerStack items={shelfItems} />
-          {props.voice ? (
-            <VoiceConversationStrip
-              voice={props.voice}
-              working={phase === "running"}
-              runs={activeThreadRuns}
-              onMoveToComposer={moveSpokenToComposer}
-            />
-          ) : null}
+          <VoiceConversationStrip
+            voice={props.voice}
+            working={phase === "running"}
+            runs={activeThreadRuns}
+            onMoveToComposer={moveSpokenToComposer}
+          />
           {showComposerTopDrawer ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root data-chat-composer-top-drawer="true" variant="info">
@@ -3746,9 +3744,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onToggleMenu={toggleStashMenuStable}
         />
       </ComposerBanner.Dock>
-      {props.voice ? (
-        <VoiceConversationAnnouncer state={props.voice.state} working={phase === "running"} />
-      ) : null}
+      <VoiceConversationAnnouncer state={props.voice.state} working={phase === "running"} />
       {showComposerAttachAction ? (
         <ComposerAttachInput
           ref={composerAttachInputRef}
@@ -4168,14 +4164,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                         />
                       </>
                     ) : null}
-                    {props.voice ? (
-                      <VoiceConversationButton
-                        availability={props.voice.availability}
-                        active={props.voice.state !== null}
-                        onStart={props.voice.start}
-                        onEnd={props.voice.end}
-                      />
-                    ) : null}
+                    <VoiceConversationButton
+                      availability={props.voice.availability}
+                      active={props.voice.state !== null}
+                      onStart={props.voice.start}
+                      onEnd={props.voice.end}
+                    />
                     <VoiceInputSetup
                       environmentId={speechInput.transcriptionEnvironmentId}
                       open={speechInput.setup.open}
