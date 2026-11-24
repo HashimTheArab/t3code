@@ -1,6 +1,7 @@
 // @effect-diagnostics globalTimers:off - imperative WebSocket callbacks own and clear their response deadline.
 import { msg } from "gt-i18n";
-import { translatableError } from "../errors/translatable.ts";
+import { translatableError, translatableMessage } from "../errors/translatable.ts";
+import { VoiceTranscriptionError } from "./transcription.ts";
 import {
   SPEECH_STREAM_MAX_CHUNK_BYTES,
   SPEECH_STREAM_MAX_QUEUED_BYTES,
@@ -115,7 +116,18 @@ export function openSpeechStream(input: {
           socket.close();
           break;
         case "error":
-          fail(new Error(message.message));
+          fail(
+            message.code === "busy"
+              ? new VoiceTranscriptionError({
+                  code: "busy",
+                  ...translatableMessage(
+                    msg(
+                      "Live transcription is busy with another recording. Try again in a moment.",
+                    ),
+                  ),
+                })
+              : new Error(message.message),
+          );
       }
     } catch (error) {
       fail(

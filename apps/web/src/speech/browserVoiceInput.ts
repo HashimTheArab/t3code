@@ -12,6 +12,7 @@ import {
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type {
   SpeechTranscriptionOptions,
   SpeechStreamText,
@@ -141,7 +142,7 @@ export function createBrowserVoiceInputPlatform(input: {
         options: recordingOptions,
         signal: options.signal,
         onText: input.onText,
-        onError: (error) => input.onError(error.message),
+        onError: (error) => input.onError(thrownErrorMessage(error, m) ?? error.message),
       }),
     };
   });

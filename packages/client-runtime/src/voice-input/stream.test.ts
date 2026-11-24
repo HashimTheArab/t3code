@@ -1,6 +1,7 @@
 import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { SPEECH_STREAM_MAX_QUEUED_BYTES, type SpeechStreamEvent } from "@t3tools/contracts";
+import { VoiceTranscriptionError } from "./transcription.ts";
 import { openSpeechStream } from "./stream.ts";
 
 class TestSocket extends EventTarget {
@@ -105,4 +106,41 @@ it("fails on disconnect and times out stalled inference", async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+function refuse(event: SpeechStreamEvent) {
+  const socket = new TestSocket();
+  const onError = vi.fn();
+  const stream = openSpeechStream({
+    url: "wss://environment.test/ws/voice",
+    options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    signal: new AbortController().signal,
+    canSend: () => true,
+    onText: vi.fn(),
+    onError,
+    createSocket: () => socket as unknown as WebSocket,
+  });
+  socket.dispatchEvent(new Event("open"));
+  socket.receive(event);
+  return { onError, error: stream.finish().catch((cause: unknown) => cause) };
+}
+
+it("fails a busy environment's refusal with a typed, translatable error", async () => {
+  const refused = refuse({ type: "error", code: "busy", message: "Speech is busy." });
+  const error = await refused.error;
+  expect(refused.onError).toHaveBeenCalledExactlyOnceWith(error);
+  expect(error).toBeInstanceOf(VoiceTranscriptionError);
+  expect(error).toMatchObject({
+    code: "busy",
+    message: "Live transcription is busy with another recording. Try again in a moment.",
+    i18nMessage: [expect.any(String)],
+  });
+});
+
+it("keeps an uncoded stream error as the server's plain message", async () => {
+  const refused = refuse({ type: "error", message: "Live transcription failed." });
+  const error = await refused.error;
+  expect(refused.onError).toHaveBeenCalledExactlyOnceWith(error);
+  expect(error).not.toBeInstanceOf(VoiceTranscriptionError);
+  expect(error).toMatchObject({ message: "Live transcription failed." });
 });

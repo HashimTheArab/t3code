@@ -361,6 +361,11 @@ export const SpeechStreamEvent = Schema.Union([
     text: Schema.NullOr(SpeechStreamText),
   }),
   Schema.Struct({ type: Schema.Literal("finished"), text: Schema.String }),
-  Schema.Struct({ type: Schema.Literal("error"), message: Schema.String }),
+  Schema.Struct({
+    type: Schema.Literal("error"),
+    message: Schema.String,
+    // Busy means another speech operation holds the environment's single slot.
+    code: Schema.optionalKey(Schema.Literal("busy")),
+  }),
 ]);
 export type SpeechStreamEvent = typeof SpeechStreamEvent.Type;
