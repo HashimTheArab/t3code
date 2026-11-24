@@ -504,12 +504,10 @@ export function createBrowserConversationCapture(input: {
     let base: number | null = null; // the first delivered sample; server positions count from it
     let chunks: Array<{ readonly sample: number; pcm: Float32Array<ArrayBuffer> }> = [];
     let limit = from + (start.maxMs * LISTEN_RATE) / 1000; // nothing at or past it is kept
-    let capped = false;
     let sealed: number | null = null;
     let destination: Promise<ConversationDestination> | null = null;
     let socket: ConversationStream | null = null;
     let isReady = false; // the stream accepted endpointing; audio may leave
-    let endpointed = false;
     let fallback = false;
     let uploading = false;
     const endpointer = handsFree ? input.fallbackEndpoint(from) : null;
@@ -533,7 +531,7 @@ export function createBrowserConversationCapture(input: {
       );
     };
     const feed = () => {
-      if (!socket || !isReady || endpointed) return;
+      if (!socket || !isReady) return;
       for (const chunk of chunks) socket.feed(chunk.pcm);
       chunks = [];
     };
@@ -560,11 +558,7 @@ export function createBrowserConversationCapture(input: {
     const unsubscribe = input.onConsentChange(() => input.hasAudioConsent() || fail());
 
     // Ends a stream that lost its endpointer, or a batch recording, at the fallback's end.
-    const fallbackEnd = () => {
-      if (!energyEnd || sealed !== null || done) return;
-      clip(energyEnd.endSample);
-      listener.endpoint(energyEnd);
-    };
+    const fallbackEnd = () => energyEnd && listener.endpoint(energyEnd);
     const enterFallback = () => {
       if (fallback) return;
       fallback = true;
@@ -598,7 +592,7 @@ export function createBrowserConversationCapture(input: {
       sealed = "sample" in cut ? cut.sample : (owner?.sampleOf(cut.at) ?? 0);
       clip(sealed);
       // Queued audio past the cut never leaves; the finish's end bounds what already left.
-      if (socket && isReady && !endpointed && base !== null) socket.trim(sealed - base);
+      socket?.trim(sealed - (base ?? from));
       send({ t: "end", id, through: sealed });
     };
 
@@ -638,8 +632,7 @@ export function createBrowserConversationCapture(input: {
         if (!input.hasAudioConsent()) return fail();
         heardThrough = tick.sample + tick.samples;
         if (wake && heardThrough >= wake.at) wake.resolve();
-        if (sealed === null && !capped && tick.sample + tick.samples >= limit) {
-          capped = true;
+        if (sealed === null && heardThrough >= limit) {
           listener.capped({ endSample: limit });
           return;
         }
@@ -655,8 +648,6 @@ export function createBrowserConversationCapture(input: {
           toBatch(null);
           return "ok";
         }
-        socket?.cancel();
-        socket = null;
         const ready = Promise.withResolvers<"ok" | "busy">();
         const attempt = await resolved.openStream({
           signal: abort.signal,
@@ -677,11 +668,8 @@ export function createBrowserConversationCapture(input: {
               ready.resolve("ok");
             },
             onSpeechStart: () => listener.speechStart("server"),
-            onEndpoint({ endSample, voicedMs }) {
-              endpointed = true;
-              chunks = [];
-              listener.endpoint({ endSample: (base ?? from) + endSample, voicedMs });
-            },
+            onEndpoint: ({ endSample, voicedMs }) =>
+              listener.endpoint({ endSample: (base ?? from) + endSample, voicedMs }),
             onNoSpeech: () => listener.noSpeech(),
             onEndpointingLost: enterFallback,
           },
@@ -701,7 +689,6 @@ export function createBrowserConversationCapture(input: {
           if (done || !target) throw cancelled();
           let text = "";
           if (socket) {
-            feed();
             if (base === null) socket.cancel();
             // The environment holds no endpoint of its own after losing Silero.
             else text = await socket.finishThrough(through - base);
