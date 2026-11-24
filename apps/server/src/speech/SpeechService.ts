@@ -1,10 +1,12 @@
 import {
   SPEECH_STREAM_MAX_CHUNK_BYTES,
+  type CloudSpeechError,
   type EnvironmentSpeechModel,
   type EnvironmentSpeechModelDownload,
   type EnvironmentSpeechStatus,
   type SpeechAcceleration,
   type SpeechModelUnloadTimeout,
+  type ServerSettingsError,
   type SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -137,11 +139,16 @@ export type SpeechStream = {
   readonly finish: Effect.Effect<string, SpeechError>;
 };
 
+/** Replaces the local engine for an endpointing stream's one transcription. */
+export type UtteranceTranscriber = (
+  pcm: Uint8Array,
+) => Effect.Effect<string, SpeechError | CloudSpeechError | ServerSettingsError>;
+
 /** Conversation-mode stream: Silero scores audio as it arrives; ASR runs once, in `finish`. */
 export type EndpointingStream = {
   /** False when Silero could not start; the stream still buffers and transcribes at finish. */
   readonly endpointing: boolean;
-  /** Events to send before this chunk's acknowledgement; audio after an endpoint is discarded. */
+  /** Events to send before this chunk's acknowledgement; audio after an endpoint or no-speech is discarded. */
   readonly feed: (
     pcm: Uint8Array,
   ) => Effect.Effect<
@@ -149,7 +156,7 @@ export type EndpointingStream = {
     SpeechError
   >;
   /** Transcribes audio up to the endpoint, or everything received without one. */
-  readonly finish: Effect.Effect<string, SpeechError>;
+  readonly finish: Effect.Effect<string, SpeechError | CloudSpeechError | ServerSettingsError>;
 };
 
 export class SpeechService extends Context.Service<
@@ -173,8 +180,10 @@ export class SpeechService extends Context.Service<
     readonly startStream: (
       options: SpeechTranscriptionOptions,
     ) => Effect.Effect<SpeechStream, SpeechError, Scope.Scope>;
+    /** With `transcribe`, no local speech model is needed or loaded; only Silero runs. */
     readonly startEndpointingStream: (
       options: SpeechTranscriptionOptions,
+      transcribe?: UtteranceTranscriber,
     ) => Effect.Effect<EndpointingStream, SpeechError, Scope.Scope>;
     readonly updateAcceleration: (
       acceleration: SpeechAcceleration,
@@ -513,6 +522,7 @@ const make = Effect.gen(function* () {
       supportsStreaming: definition.supportsStreaming,
       supportsBufferedStreaming: true,
       supportsModelLinking: true,
+      supportsCloudStreaming: true,
       supportsTranslation: definition.supportsTranslation,
       languages: definition.languages,
       supportsLanguageDetection: definition.supportsLanguageDetection,
@@ -989,11 +999,17 @@ const make = Effect.gen(function* () {
     return fresh.value;
   });
 
-  const openEndpointingStream = Effect.fnUntraced(function* (options: SpeechTranscriptionOptions) {
+  const openEndpointingStream = Effect.fnUntraced(function* (
+    options: SpeechTranscriptionOptions,
+    transcribe: UtteranceTranscriber | undefined,
+  ) {
     yield* requireSupported;
     yield* holdSlot("streaming transcription");
-    const settings = yield* readSettings("streaming transcription");
-    yield* installedModelPath(selectedModel(settings));
+    let settings: SettingsSnapshot | undefined;
+    if (!transcribe) {
+      settings = yield* readSettings("streaming transcription");
+      yield* installedModelPath(selectedModel(settings));
+    }
     let session = yield* acquireVadSession();
     let scoring: LoadedVad | undefined;
     // Work still running when the stream closes must not outlive it into the next stream.
@@ -1035,7 +1051,10 @@ const make = Effect.gen(function* () {
           return [{ type: "endpointing-lost" as const }];
         }
         const events = endpointer.push(probabilities.value);
-        for (const event of events) if (event.type === "endpoint") cutoff = event.endSample;
+        for (const event of events) {
+          if (event.type === "endpoint") cutoff = event.endSample;
+          if (event.type === "no-speech") cutoff = 0;
+        }
         return events;
       }),
       finish: Effect.suspend(() => {
@@ -1048,8 +1067,9 @@ const make = Effect.gen(function* () {
           offset += chunk.length;
         }
         if (pcm.length === 0) return Effect.succeed("");
+        if (transcribe) return transcribe(new Uint8Array(pcm.buffer));
         // A Silero failure in this stream must not repeat inside the batch engine.
-        return transcribePcm(pcm, options, settings, session !== undefined);
+        return transcribePcm(pcm, options, settings!, session !== undefined);
       }),
     };
     return stream;
@@ -1074,8 +1094,8 @@ const make = Effect.gen(function* () {
     startStream: Effect.fn("SpeechService.startStream")((options) =>
       inSession(openStream(options)),
     ),
-    startEndpointingStream: Effect.fn("SpeechService.startEndpointingStream")((options) =>
-      inSession(openEndpointingStream(options)),
+    startEndpointingStream: Effect.fn("SpeechService.startEndpointingStream")(
+      (options, transcribe) => inSession(openEndpointingStream(options, transcribe)),
     ),
     downloadModel: Effect.fn("SpeechService.downloadModel")(function* (modelId) {
       yield* requireSupported;
