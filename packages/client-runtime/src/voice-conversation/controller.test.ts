@@ -114,6 +114,7 @@ async function harness(
     view?: ConversationThreadView;
     warm?: () => Promise<void>;
     open?: () => void;
+    prompt?: boolean; // capture waits on a permission prompt until `grant()`
     close?: () => Promise<void>;
     streamLog?: string[];
     log?: string[];
@@ -121,7 +122,7 @@ async function harness(
   } = {},
 ) {
   const shared = options.shared ?? sharedLedger();
-  let listener!: { onset(onset: StampedOnset): void; frame(): void };
+  let listener!: { onset(onset: StampedOnset): void; frame(): void; ready(): void };
   let clock = 1000;
   let sample = 16_000;
   let nextId = 0;
@@ -143,6 +144,10 @@ async function harness(
   const timers: Array<{ at: number; run: () => void; live: boolean }> = [];
   const states: ConversationState[] = [];
   let warms = 0;
+  const grant = () => {
+    capture.live = true;
+    listener.ready();
+  };
 
   const controller = await startConversation({
     threadId: THREAD,
@@ -151,11 +156,11 @@ async function harness(
       open(next, { gated }) {
         options.open?.();
         listener = next;
-        capture.live = true;
         capture.gatedAtOpen = gated;
         capture.opens++;
         sample = 0; // a fresh capture restarts its sample clock
         options.log?.push(`${options.name}:open`);
+        if (!options.prompt) grant();
       },
       close: () => {
         capture.closes++;
@@ -231,6 +236,7 @@ async function harness(
 
   const h = {
     ...shared,
+    grant,
     controller,
     capture,
     utterances,
@@ -1124,6 +1130,20 @@ describe("conversation lifecycle", () => {
     h.pass(10_000);
     expect(h.status()).toEqual({ kind: "paused", reason: "microphone-lost" });
     expect(h.capture.closes).toBe(2);
+  });
+
+  it("a slow permission prompt is not a lost microphone; the first-frame bound starts once granted", async () => {
+    const h = await harness({ prompt: true });
+    h.pass(MINUTE);
+    expect(h.status()).toEqual({ kind: "listening" });
+    expect(h.capture.closes).toBe(0);
+
+    h.capture.silent = true;
+    h.grant();
+    h.pass(9_999);
+    expect(h.status()).toEqual({ kind: "listening" });
+    h.pass(1);
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-lost" });
   });
 
   it("a capture that fails to open releases the voice session lock so a retry can start", async () => {

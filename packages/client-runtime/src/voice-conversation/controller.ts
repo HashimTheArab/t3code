@@ -25,7 +25,7 @@ const IDLE_STANDBY_MS = 5 * 60_000;
 const PRESENCE_MS = 30 * 60_000;
 const PRESENCE_SENDS = 10;
 const FRAMES_LOST_MS = 2_000;
-const FIRST_FRAME_MS = 10_000; // long enough for a permission prompt
+const FIRST_FRAME_MS = 10_000; // from a granted source: audio graph startup
 
 /** `at`: capture time of `onsetSample` on the controller's clock, not its delivery time. */
 export interface StampedOnset extends Onset {
@@ -34,9 +34,12 @@ export interface StampedOnset extends Onset {
 
 /** The microphone side of a conversation; it runs the onset gate over its own frames. */
 export interface ConversationCapture {
-  /** Each open is a fresh capture whose sample clock may restart; `frame` fires gated or not. */
+  /**
+   * Each open is a fresh capture whose sample clock may restart; `frame` fires gated or not.
+   * `ready` fires once the microphone is granted, after any permission prompt.
+   */
   open(
-    listener: { onset(onset: StampedOnset): void; frame(): void },
+    listener: { onset(onset: StampedOnset): void; frame(): void; ready(): void },
     options: { readonly gated: boolean },
   ): void;
   /** Settles once the microphone is released. */
@@ -508,7 +511,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       () => shut({ kind: "standby", reason: "presence" }),
     );
     framed = false;
-    stopFrames = deps.timer(FIRST_FRAME_MS, lost);
     warm();
     gateOpen = handsFree();
     try {
@@ -569,6 +571,11 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         preRollStart: Math.max(preRollStart, cutoff),
         maxMs: HANDS_FREE_CAP_MS,
       });
+    },
+    // A permission prompt can take any time; frames are due only once it is answered.
+    ready() {
+      if (session === null || framed || stopFrames) return;
+      stopFrames = deps.timer(FIRST_FRAME_MS, lost);
     },
     frame() {
       if (session === null) return;
