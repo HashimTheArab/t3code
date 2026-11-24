@@ -595,6 +595,12 @@ export function createEnvironmentThreadDetailAtoms<E>(
       Atom.withLabel(`environment-thread-status:${key}`),
     ),
   );
+  const syncedSessionAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => get(threadStateValueAtomFamily(key)).syncedSession ?? null).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`environment-thread-synced-session:${key}`),
+    ),
+  );
   const sequenceAtomFamily = Atom.family((key: string) =>
     Atom.make((get) => get(threadStateValueAtomFamily(key)).sequence).pipe(
       Atom.setIdleTTL(0),
@@ -647,6 +653,8 @@ export function createEnvironmentThreadDetailAtoms<E>(
     assistantMessageTextAtom: (ref: ScopedThreadRef, itemId: string) =>
       assistantMessageTextAtomFamily(`${threadKey(ref)}\u0000${itemId}`),
     statusAtom: (ref: ScopedThreadRef) => statusAtomFamily(threadKey(ref)),
+    /** The session a send may be pinned to: the one this thread last synchronized on. */
+    syncedSessionAtom: (ref: ScopedThreadRef) => syncedSessionAtomFamily(threadKey(ref)),
     sequenceAtom: (ref: ScopedThreadRef) => sequenceAtomFamily(threadKey(ref)),
     errorAtom: (ref: ScopedThreadRef) => errorAtomFamily(threadKey(ref)),
     historyAtom: (ref: ScopedThreadRef) => historyAtomFamily(threadKey(ref)),

@@ -34,6 +34,8 @@ export interface ThreadEventReducer {
   childApprovals(approvals: ReadonlyArray<ChildThreadApproval>): ReadonlyArray<VoiceThreadEvent>;
   /** Read when the announcement plays: an approval's card can land after its request. */
   requestSummary(key: string): string | null | undefined;
+  /** The request gate: a request of the thread or one of its children is open. */
+  pendingRequest(): boolean;
 }
 
 type Run = ThreadStructure["runs"][number];
@@ -246,5 +248,6 @@ export function createThreadEventReducer(): ThreadEventReducer {
       return diffRequests();
     },
     requestSummary: (key) => announced.get(key),
+    pendingRequest: () => announced.size > 0,
   };
 }

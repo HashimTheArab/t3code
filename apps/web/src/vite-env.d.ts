@@ -1,6 +1,9 @@
 /// <reference types="vite-plus/client" />
 
+import type { ConversationState, SpokenSendItem } from "@t3tools/client-runtime/voice-conversation";
 import type { DesktopBridge, ThreadId } from "@t3tools/contracts";
+
+import type { voiceTiming } from "./speech/useVoiceConversation";
 
 interface ImportMetaEnv {
   readonly VITE_HTTP_URL: string;
@@ -29,6 +32,18 @@ declare global {
     t3dev?: {
       readonly replayScenarios: () => ReadonlyArray<string>;
       readonly replay: (scenario?: string) => Promise<ThreadId>;
+      /** The open thread's voice conversation; `start` outside a gesture may not prime speech. */
+      readonly voice: {
+        readonly start: () => void;
+        readonly end: () => void;
+        readonly headphones: (on: boolean) => void;
+        readonly state: () => ConversationState | null;
+        /** The open thread's spoken sends; an unknown one gates voice and queued edits. */
+        readonly sends: () => ReadonlyArray<SpokenSendItem>;
+        /** Releases an unknown or unsent send without sending anything. */
+        readonly dismiss: (id: string) => void;
+        readonly marks: typeof voiceTiming;
+      };
     };
   }
 }

@@ -88,6 +88,11 @@ export function pendingCloudAudioChoice(
   };
 }
 
+/** Fires on any change that may revoke a bound grant; read it again through `bindAudioGrant`. */
+export function subscribeAudioGrant(listener: () => void): () => void {
+  return subscribeLocalStorageKey(AUDIO_KEY, listener);
+}
+
 // Bind this recording to this act of consent, even if the user later reselects the same destination.
 export function bindAudioGrant(id: string) {
   try {

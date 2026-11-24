@@ -12,6 +12,7 @@ import {
 import {
   type openSpeechStream,
   type SpeechStreamEndpointing,
+  VoiceBusyError,
   VoiceTranscriptionError,
   type PreparedVoiceTranscription,
   type VoiceRecorder,
@@ -27,6 +28,33 @@ import { msg } from "gt-react";
 import { m } from "../i18n/messages";
 
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
+
+interface VoiceLock {
+  readonly release: () => void;
+}
+
+// The origin's one voice lock, taken before any microphone without waiting: null without Web
+// Locks, and a grant that lands after `signal` aborted is never kept.
+async function takeVoiceLock(signal: AbortSignal): Promise<VoiceLock | null> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (locks === undefined) return null;
+  const granted = Promise.withResolvers<VoiceLock | null>();
+  locks
+    .request("t3code:voice", { ifAvailable: true }, (lock) => {
+      if (lock === null) return granted.resolve(null);
+      const held = Promise.withResolvers<void>();
+      granted.resolve({ release: () => held.resolve() });
+      return held.promise;
+    })
+    .catch(granted.reject);
+  const lock = await granted.promise;
+  if (lock === null) throw new VoiceBusyError();
+  if (signal.aborted) {
+    lock.release();
+    signal.throwIfAborted();
+  }
+  return lock;
+}
 
 // An unanswered prompt rejects at once on abort; a stream granted later is stopped.
 function awaitMicrophone(
@@ -77,6 +105,7 @@ export function createBrowserPcmCapture(
   let signal: AbortSignal | undefined;
   let stopAcceptingAudio: (() => void) | undefined;
   let feed: ((pcm: Float32Array) => void) | undefined;
+  let voiceLock: VoiceLock | null = null; // held from the microphone request until cleanup
   let stopped:
     | { readonly resolve: () => void; readonly reject: (error: Error) => void }
     | undefined;
@@ -97,6 +126,8 @@ export function createBrowserPcmCapture(
     stopAcceptingAudio?.();
     stopAcceptingAudio = undefined;
     feed = undefined;
+    voiceLock?.release();
+    voiceLock = null;
     input.onLevel(0);
   };
 
@@ -111,11 +142,20 @@ export function createBrowserPcmCapture(
       if (recordingUri) URL.revokeObjectURL(recordingUri);
       recordingUri = null;
       chunks = [];
-      const microphoneId = await input.getMicrophoneId();
-      captureSignal.throwIfAborted();
-      const captured = await awaitMicrophone(microphoneId, captureSignal);
+      voiceLock?.release();
+      voiceLock = await takeVoiceLock(captureSignal);
+      let captured: MediaStream;
+      try {
+        const microphoneId = await input.getMicrophoneId();
+        captureSignal.throwIfAborted();
+        captured = await awaitMicrophone(microphoneId, captureSignal);
+      } catch (error) {
+        cleanupCapture(); // a microphone that never opened keeps no lock
+        throw error;
+      }
       if (captureSignal.aborted) {
         captured.getTracks().forEach((track) => track.stop());
+        cleanupCapture();
         captureSignal.throwIfAborted();
       }
       stream = captured;
@@ -296,6 +336,7 @@ type Tick = Extract<ListenMessage, { t: "tick" }>;
 class OpenCapture {
   readonly abort = new AbortController();
   readonly onset = createOnsetGate(LISTEN_RATE);
+  lock: VoiceLock | null = null;
   media?: MediaStream;
   context?: AudioContext;
   node?: AudioWorkletNode;
@@ -405,6 +446,7 @@ export function createBrowserConversationCapture(input: {
   }
 
   function teardown(open: OpenCapture) {
+    open.lock?.release(); // also a lock assigned after an earlier teardown aborted its open
     if (open.abort.signal.aborted) return;
     open.abort.abort();
     if (active?.owner === open) active.cancel();
@@ -455,6 +497,8 @@ export function createBrowserConversationCapture(input: {
       bump();
       const signal = open.abort.signal;
       try {
+        // Taken after the gate is recorded: a setGate while it waits still decides the graph.
+        open.lock = await takeVoiceLock(signal);
         const microphoneId = await input.getMicrophoneId();
         signal.throwIfAborted();
         open.media = await awaitMicrophone(microphoneId, signal, PROCESSING);
@@ -560,6 +604,7 @@ export function createBrowserConversationCapture(input: {
       listener.endpoint({
         endSample: Math.max(energyEnd.endSample, takeover),
         voicedMs: energyEnd.voicedMs,
+        source: "fallback",
       });
     const enterFallback = () => {
       if (fallback) return;
@@ -671,7 +716,11 @@ export function createBrowserConversationCapture(input: {
             },
             onSpeechStart: () => listener.speechStart("server"),
             onEndpoint: ({ endSample, voicedMs }) =>
-              listener.endpoint({ endSample: (base ?? from) + endSample, voicedMs }),
+              listener.endpoint({
+                endSample: (base ?? from) + endSample,
+                voicedMs,
+                source: "server",
+              }),
             onNoSpeech: () => listener.noSpeech(),
             // Audio before the loss was the server's to endpoint, so the fallback ends no earlier.
             onEndpointingLost: () => {

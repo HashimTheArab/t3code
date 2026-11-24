@@ -1,0 +1,442 @@
+import { createMemoryHistory } from "@tanstack/react-router";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { type OrchestrationV2Command, ThreadId } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import type * as Context from "effect/Context";
+import { expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import { AppRoot } from "~/AppRoot";
+// The route loads ChatView lazily, and its first transform takes seconds; see ChatView tests.
+import "~/components/ChatView";
+import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { environmentCatalog } from "~/connection/catalog";
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { getRouter } from "~/router";
+import {
+  assistantItem,
+  dispatchedCommands,
+  dropSession,
+  emitThreadEvent,
+  ENVIRONMENT_ID,
+  installFakeEnvironment,
+  PROJECT_ID,
+  projectionOf,
+  rejectPendingCommand,
+  runningRun,
+  threadSubscriptionsOpened,
+  threadWithHistory,
+  threadWithQuestion,
+  userItem,
+  type FakeDriver,
+  type FakeThread,
+} from "../../test/fakeEnvironment";
+import {
+  type FakeVoiceSocket,
+  installVoiceDevices,
+  type VoiceDevices,
+} from "../../test/fakeVoiceDevices";
+import { render } from "../../test/render";
+import { devVoiceConversation } from "./useVoiceConversation";
+import { chooseAudioDestination } from "./voiceConsent";
+
+// The socket and the devices are the only fake layers; see test/appScenarios.renders.tsx.
+vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
+  const [actual, { fakeDriver }, Layer] = await Promise.all([
+    importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
+    import("../../test/fakeEnvironment"),
+    import("effect/Layer"),
+  ]);
+  return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
+});
+
+vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
+  ...(await original()),
+  trackRpcRequestSent: () => {},
+}));
+
+const VOICE = { voiceTranscription: true, spokenMessages: true };
+const voice = () => devVoiceConversation();
+const spokenSends = () =>
+  dispatchedCommands().filter(
+    (command): command is Extract<OrchestrationV2Command, { type: "message.dispatch" }> =>
+      command.type === "message.dispatch" && command.context?.spoken === true,
+  );
+const voiceLockHeld = async () =>
+  ((await navigator.locks.query()).held ?? []).some((lock) => lock.name === "t3code:voice");
+
+// Every test serves every thread: the app caches the environment's shell across tests, and a
+// reconnect that reads it must still list the open thread.
+const QUEUED_BASE = threadWithHistory("queued", 1);
+const THREADS = {
+  voice: threadWithHistory("voice", 1),
+  reconnect: threadWithHistory("reconnect", 1),
+  resync: threadWithHistory("resync", 1),
+  gated: threadWithQuestion("gated", "Which file should change?"),
+  lock: threadWithHistory("lock", 1),
+  leaving: threadWithHistory("leaving", 1),
+  elsewhere: threadWithHistory("elsewhere", 1),
+  queued: {
+    ...QUEUED_BASE,
+    runs: [
+      ...QUEUED_BASE.runs,
+      {
+        ...runningRun(QUEUED_BASE.id, "queued-later", 2, "queued-later-user"),
+        status: "queued" as const,
+        startedAt: null,
+      },
+    ],
+  },
+  aside: threadWithHistory("aside", 1),
+} satisfies Record<string, FakeThread>;
+
+/** The app on `open`, with voice consent for its environment and faked devices. */
+async function openApp(
+  open: FakeThread,
+  options: Parameters<typeof installFakeEnvironment>[1] = {},
+) {
+  const threads = [open, ...Object.values(THREADS).filter((thread) => thread.id !== open.id)];
+  const resources = new AsyncDisposableStack();
+  resources.use(
+    installFakeEnvironment(threads, {
+      acceptCommands: true,
+      ...options,
+      capabilities: { ...VOICE, ...options.capabilities },
+    }),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  chooseAudioDestination({ kind: "environment", environmentId: ENVIRONMENT_ID });
+  resources.defer(() => localStorage.removeItem("t3code:voice-audio-grant:v1"));
+  const devices = resources.use(installVoiceDevices());
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${open.id}`] }),
+  );
+  await router.load();
+  const screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  resources.defer(() => screen[Symbol.asyncDispose]());
+  resources.defer(() => voice()?.end());
+  await expect.element(page.getByText(`Answer 0 for ${open.id}.`)).toBeVisible();
+  return { router, devices, [Symbol.asyncDispose]: () => resources.disposeAsync() };
+}
+
+/** Starts the conversation and waits until it listens with the microphone open. */
+async function startListening(devices: VoiceDevices) {
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  voice()!.start();
+  await vi.waitFor(() => expect(devices.listening).toBe(true));
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
+  voice()!.headphones(true); // no half-duplex pause after cues
+  await vi.waitFor(() => expect(voice()?.state?.headphones).toBe(true));
+}
+
+/** The server's single transcription of the endpointed utterance. */
+function transcribe(socket: FakeVoiceSocket, text: string) {
+  socket.receive({ type: "finished", text });
+}
+
+/** Speaks one phrase until the server endpoints it; returns its socket. */
+async function speak(devices: VoiceDevices) {
+  devices.play(1_000, "silence");
+  devices.play(800, "speech");
+  await vi.waitFor(() => expect(devices.sockets.filter((s) => !s.closed)).toHaveLength(1));
+  const socket = devices.sockets.findLast((s) => !s.closed)!;
+  socket.ready();
+  socket.receive({ type: "speech-start", startSample: 8_000 });
+  devices.play(400, "silence");
+  socket.receive({ type: "endpoint", endSample: 8_000 + 800 * 16, voicedMs: 780 });
+  devices.play(2_000, "silence"); // capture delivers through the endpoint
+  return socket;
+}
+
+it("one utterance sends once through the thread's send, leaves the draft, and reads the answer's lead", async () => {
+  const thread = THREADS.voice;
+  await using app = await openApp(thread);
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.type(editor, "typed draft");
+  await startListening(app.devices);
+
+  // A gate onset that ends in no speech sends nothing and changes nothing visible.
+  const before = JSON.stringify(voice()!.state);
+  app.devices.play(1_000, "silence");
+  app.devices.play(300, "speech");
+  await vi.waitFor(() => expect(app.devices.sockets).toHaveLength(1));
+  app.devices.sockets[0]!.ready();
+  app.devices.sockets[0]!.receive({ type: "no-speech" });
+  await vi.waitFor(() => expect(app.devices.sockets[0]!.closed).toBe(true));
+  expect(JSON.stringify(voice()!.state)).toBe(before);
+
+  const socket = await speak(app.devices);
+  await vi.waitFor(() =>
+    expect(voice()!.state?.utterance).toEqual({
+      mode: "hands-free",
+      phase: "transcribing",
+      text: "",
+    }),
+  );
+  transcribe(socket, "run the tests");
+  await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
+  expect(spokenSends()[0]).toMatchObject({
+    threadId: thread.id,
+    text: "run the tests",
+    attachments: [],
+    context: { version: 1, spoken: true, records: [] },
+    dispatchMode: { type: "start_immediately" },
+    deliveryIntent: "auto",
+  });
+  expect(spokenSends()[0]).not.toHaveProperty("modelSelection");
+  await vi.waitFor(() => expect(voice()!.state?.transcript?.text).toBe("run the tests"));
+  await expect.element(editor).toHaveTextContent("typed draft");
+
+  const runId = `${thread.id}-voice-run`;
+  const run = runningRun(thread.id, runId, 2, String(spokenSends()[0]!.messageId));
+  await emitThreadEvent(thread.id, { type: "run.created", payload: run });
+  await emitThreadEvent(thread.id, {
+    type: "turn-item.updated",
+    payload: userItem(thread.id, run.id, String(spokenSends()[0]!.messageId), 2, "run the tests"),
+  });
+  await emitThreadEvent(thread.id, {
+    type: "turn-item.updated",
+    payload: assistantItem(
+      thread.id,
+      run.id,
+      `${runId}-answer`,
+      3,
+      "All tests pass.\n\nDetails follow.",
+    ),
+  });
+  await emitThreadEvent(thread.id, {
+    type: "run.updated",
+    payload: { ...run, status: "completed", completedAt: run.startedAt },
+  });
+  await vi.waitFor(() =>
+    expect(app.devices.spoken.map((segment) => segment.text)).toContain("All tests pass."),
+  );
+  expect(spokenSends()).toHaveLength(1);
+});
+
+it("a new draft cannot talk and voice loads nothing for its reserved thread", async () => {
+  using _environment = installFakeEnvironment(Object.values(THREADS), { capabilities: VOICE });
+  using fetchSpy = vi.spyOn(globalThis, "fetch");
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const draftId = DraftId.make("draft-voice");
+  const threadId = ThreadId.make("thread-draft-voice");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, { threadId });
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+  // The shell snapshot has arrived once the sidebar lists the project, so the connection is up.
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  await vi.waitFor(() => expect(voice()?.availability).toBe("Send a first message to talk"));
+
+  expect(threadSubscriptionsOpened()).not.toContain(threadId);
+  const threadRequests = fetchSpy.mock.calls
+    .map(([input]) => String(input instanceof Request ? input.url : input))
+    .filter((url) => url.includes(`/api/orchestration/threads/${threadId}/`));
+  expect(threadRequests).toEqual([]);
+});
+
+const SERVER_LACKS_SPOKEN = "This server cannot take spoken messages. Update it to talk.";
+
+it("a dropped connection pauses voice with capture gated until Resume on the new session; one without spoken messages refuses it", async () => {
+  const thread = THREADS.reconnect;
+  await using app = await openApp(thread);
+  await startListening(app.devices);
+
+  await dropSession();
+  await vi.waitFor(() =>
+    expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" }),
+  );
+  app.devices.play(1_000, "silence");
+  app.devices.play(800, "speech");
+  expect(app.devices.sockets).toEqual([]);
+  await vi.waitFor(() => expect(voice()?.resumeBlocked).toBeNull());
+  voice()!.resume();
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
+  transcribe(await speak(app.devices), "after the reconnect");
+  await vi.waitFor(() =>
+    expect(spokenSends().map((send) => send.text)).toEqual(["after the reconnect"]),
+  );
+
+  // A second loss backs off for seconds; the app's Reconnect skips the wait.
+  await dropSession({ spokenMessages: false });
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
+  await vi.waitFor(() =>
+    expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" }),
+  );
+  await vi.waitFor(() => expect(voice()?.resumeBlocked).toBe(SERVER_LACKS_SPOKEN));
+  voice()!.resume();
+  app.devices.play(1_000, "silence");
+  app.devices.play(800, "speech");
+  expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" });
+  voice()!.end();
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+  expect(voice()?.availability).toBe(SERVER_LACKS_SPOKEN);
+  voice()!.start();
+  expect(app.devices.microphone).toHaveBeenCalledOnce();
+  expect(spokenSends()).toHaveLength(1);
+});
+
+it("a thread resync on the same socket keeps voice listening and sending", async () => {
+  const thread = THREADS.resync;
+  await using app = await openApp(thread);
+  await startListening(app.devices);
+  const opened = () => threadSubscriptionsOpened().filter((id) => id === thread.id).length;
+  const before = opened();
+
+  // Returning to the tab resubscribes the open thread without replacing the socket.
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.waitFor(() => expect(opened()).toBe(before + 1));
+  await vi.waitFor(() => expect(voice()?.resumeBlocked).toBeNull());
+  expect(voice()?.state?.status).toEqual({ kind: "listening" });
+  transcribe(await speak(app.devices), "after the resync");
+  await vi.waitFor(() =>
+    expect(spokenSends().map((send) => send.text)).toEqual(["after the resync"]),
+  );
+});
+
+it("a pending question gates capture, and the composer's Stop drops an utterance being heard", async () => {
+  const thread = THREADS.gated;
+  await using app = await openApp(thread);
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(voice()?.state?.gate).toEqual(["request"]));
+  app.devices.play(1_000, "silence");
+  app.devices.play(800, "speech");
+  expect(app.devices.sockets).toEqual([]);
+
+  const request = thread.runtimeRequests![0]!;
+  await emitThreadEvent(thread.id, {
+    type: "runtime-request.updated",
+    payload: { ...request, status: "resolved", resolvedAt: request.createdAt },
+  });
+  await vi.waitFor(() => expect(voice()?.state?.gate).toEqual([]));
+  const run = runningRun(thread.id, `${thread.id}-run-1`, 2, `${thread.id}-user-1`);
+  await emitThreadEvent(thread.id, { type: "run.created", payload: run });
+  const stop = page.getByRole("button", { name: "Stop generation" });
+  await expect.element(stop).toBeVisible();
+
+  app.devices.play(1_000, "silence");
+  app.devices.play(800, "speech");
+  await vi.waitFor(() => expect(app.devices.sockets).toHaveLength(1));
+  const socket = app.devices.sockets[0]!;
+  socket.ready();
+  socket.receive({ type: "speech-start", startSample: 8_000 });
+  await stop.click();
+  await vi.waitFor(() =>
+    expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "stopped" }),
+  );
+  expect(socket.closed).toBe(true);
+  expect(spokenSends()).toEqual([]);
+});
+
+it("another tab owning voice keeps the microphone closed; End and unload give the lock back", async () => {
+  await using app = await openApp(THREADS.lock);
+  const taken = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  void navigator.locks.request("t3code:voice", () => {
+    taken.resolve();
+    return held.promise;
+  });
+  await taken.promise;
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  voice()!.start();
+  await vi.waitFor(() =>
+    expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "microphone-busy" }),
+  );
+  expect(app.devices.microphone).not.toHaveBeenCalled();
+  voice()!.end();
+  held.resolve();
+
+  await startListening(app.devices);
+  expect(await voiceLockHeld()).toBe(true);
+  voice()!.end();
+  await vi.waitFor(async () => expect(await voiceLockHeld()).toBe(false));
+
+  await startListening(app.devices);
+  window.dispatchEvent(new PageTransitionEvent("pagehide"));
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+  await vi.waitFor(async () => expect(await voiceLockHeld()).toBe(false));
+});
+
+it("leaving the thread and archiving it end the conversation and release the microphone", async () => {
+  const thread = THREADS.leaving;
+  const other = THREADS.elsewhere;
+  await using app = await openApp(thread);
+  await startListening(app.devices);
+  await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
+  await vi.waitFor(() => expect(app.devices.stopTrack).toHaveBeenCalledOnce());
+  await vi.waitFor(async () => expect(await voiceLockHeld()).toBe(false));
+
+  await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${thread.id}` });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await startListening(app.devices);
+  const { thread: shell } = projectionOf(thread);
+  await emitThreadEvent(thread.id, {
+    type: "thread.metadata-updated",
+    payload: { ...shell, archivedAt: shell.updatedAt },
+  });
+  await vi.waitFor(() => expect(app.devices.stopTrack).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+  expect(voice()?.availability).not.toBeNull();
+});
+
+it("a voice send and a queued edit never overlap, and an unknown send outlives the route until dismissed", async () => {
+  const thread = THREADS.queued;
+  const other = THREADS.aside;
+  await using app = await openApp(thread, {
+    holdCommand: (command) => command.type === "message.dispatch",
+  });
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.type(editor, "typed draft");
+  const edit = page.getByRole("button", { name: "Edit queued message" });
+  await expect.element(edit).toBeEnabled();
+  await startListening(app.devices);
+
+  transcribe(await speak(app.devices), "held in flight");
+  await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
+  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["sending"]));
+  await expect.element(edit).toBeDisabled();
+  // The server may have committed it: a failure after the frame left is unknown.
+  await rejectPendingCommand("The connection dropped.");
+  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["unknown"]));
+  await vi.waitFor(() => expect(voice()?.state?.gate).toContain("send-unknown"));
+  voice()!.end();
+
+  await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
+  await expect.element(page.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
+  await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${thread.id}` });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["unknown"]));
+  await expect.element(edit).toBeDisabled();
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(voice()?.state?.gate).toContain("send-unknown"));
+  // The dev console is an entry point too, so it offers the way out of an unknown send.
+  const [unknown] = window.t3dev!.voice.sends();
+  window.t3dev!.voice.dismiss(unknown!.id);
+  await vi.waitFor(() => expect(voice()?.state?.gate).toEqual([]));
+
+  await edit.click();
+  await vi.waitFor(() => expect(voice()?.state?.gate).toEqual(["editing"]));
+  app.devices.play(1_000, "silence");
+  app.devices.play(800, "speech");
+  await page.getByRole("button", { name: "Cancel editing queued message" }).click();
+  await vi.waitFor(() => expect(voice()?.state?.gate).toEqual([]));
+  await expect.element(editor).toHaveTextContent("typed draft");
+  expect(spokenSends()).toHaveLength(1);
+  expect(app.devices.sockets.filter((socket) => !socket.closed)).toEqual([]);
+});

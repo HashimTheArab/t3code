@@ -154,8 +154,11 @@ export function beginDeviceConversation(thread: ScopedThreadRef) {
   return holdThreadSounds(thread);
 }
 
-/** System speech with installed voices; cues play on the notification AudioContext. */
-export function createDeviceSpeechOutput(): SpeechOutput {
+/**
+ * System speech with installed voices; cues play on the notification AudioContext.
+ * `onAudioStart` fires when the engine starts a segment's audio, not when it was queued.
+ */
+export function createDeviceSpeechOutput(onAudioStart: () => void = () => {}): SpeechOutput {
   return {
     kind: "device",
     async speak(segment, { voice, rate, signal }) {
@@ -170,6 +173,7 @@ export function createDeviceSpeechOutput(): SpeechOutput {
         utterance.rate = rate;
         const finish = (error?: unknown) => {
           signal.removeEventListener("abort", abort);
+          utterance.onstart = null;
           utterance.onend = null;
           utterance.onerror = null;
           if (error === undefined) return resolve();
@@ -177,6 +181,7 @@ export function createDeviceSpeechOutput(): SpeechOutput {
           reject(error);
         };
         const abort = () => finish(signal.reason);
+        utterance.onstart = onAudioStart;
         utterance.onend = () => finish();
         utterance.onerror = (event) => finish(new Error(`System speech failed: ${event.error}`));
         signal.addEventListener("abort", abort, { once: true });

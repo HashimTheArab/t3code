@@ -4,6 +4,7 @@ import {
   type ConversationThreadView,
   createSpokenSendLedger,
   type SpeechVoice,
+  type SpokenAdmission,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
   spokenDispatchMode,
@@ -21,6 +22,7 @@ import {
   acquireVoiceSession,
   releaseVoiceSession,
   resetVoiceInputGlobalsForTests,
+  VoiceBusyError,
   VoiceInputController,
 } from "../voice-input/controller.ts";
 import { resetConversationGlobalsForTests } from "./controller.ts";
@@ -91,21 +93,35 @@ const idle = (overrides: Partial<ConversationThreadView> = {}): ConversationThre
   ...overrides,
 });
 
-// Fakes the server boundary: the submit command and the reconcile query.
+// Fakes the server boundary: the submit command and the reconcile query. A submit admits at
+// once, as a send that reaches its frame does, unless `hold()` keeps it in preflight.
 function sharedLedger() {
   const submits: SpokenSubmit[] = [];
   const outcomes: Deferred<SpokenSubmitOutcome>[] = [];
+  const preflight: Array<() => SpokenAdmission> = [];
+  let holding = false;
   const reconciles: Array<{
     readonly messageId: MessageId;
     readonly result: Deferred<"committed" | "absent">;
   }> = [];
+  const submit = (input: SpokenSubmit, admit: () => SpokenAdmission) => {
+    const outcome = deferred<SpokenSubmitOutcome>();
+    outcomes.push(outcome);
+    const send = () => {
+      const refused = admit();
+      if (refused === null) submits.push(input);
+      else
+        outcome.resolve({
+          kind: "failed",
+          committed: "no",
+          ...(refused === "withdrawn" ? {} : { cause: refused }),
+        });
+    };
+    if (holding) preflight.push(() => (send(), null));
+    else send();
+    return outcome.promise;
+  };
   const ledger = createSpokenSendLedger({
-    submit(input) {
-      submits.push(input);
-      const outcome = deferred<SpokenSubmitOutcome>();
-      outcomes.push(outcome);
-      return outcome.promise;
-    },
     reconcile({ messageId }) {
       const result = deferred<"committed" | "absent">();
       reconciles.push({ messageId, result });
@@ -114,8 +130,18 @@ function sharedLedger() {
   });
   return {
     ledger,
+    submit,
     submits,
     reconciles,
+    settled: (index: number) => outcomes[index]!.promise,
+    /** Later submits wait in preflight, before admission, until `release()`. */
+    hold() {
+      holding = true;
+    },
+    release() {
+      holding = false;
+      for (const send of preflight.splice(0)) send();
+    },
     async settle(index: number, outcome: SpokenSubmitOutcome) {
       outcomes[index]!.resolve(outcome);
       await outcomes[index]!.promise;
@@ -187,12 +213,14 @@ async function harness(
     await opened.promise;
     if (!capture.silent) listener.frame(clock);
   };
-  const deny = async () => {
-    opened.reject(new DOMException("Permission denied", "NotAllowedError"));
+  const deny = async (
+    error: unknown = new DOMException("Permission denied", "NotAllowedError"),
+  ) => {
+    opened.reject(error);
     await opened.promise.catch(() => undefined);
   };
 
-  const controller = await startConversation({
+  const started = await startConversation({
     threadId: THREAD,
     view: options.view ?? idle(),
     capture: {
@@ -269,6 +297,7 @@ async function harness(
       },
     },
     ledger: shared.ledger,
+    submit: shared.submit,
     speech: {
       output: {
         kind: "device",
@@ -295,6 +324,7 @@ async function harness(
       states.push(state);
     },
   });
+  const controller = started!;
 
   const advance = (to: number) => {
     sample += (to - clock) * 16;
@@ -369,7 +399,7 @@ async function harness(
       const utterance = h.onset()!;
       utterance.streams[0]!.resolve("ok");
       utterance.events.speechStart("server");
-      utterance.events.endpoint({ endSample: h.pass(voicedMs), voicedMs });
+      utterance.events.endpoint({ endSample: h.pass(voicedMs), voicedMs, source: "server" });
       return utterance;
     },
     /** Waits until the controller sealed the utterance's audio. */
@@ -548,7 +578,7 @@ describe("conversation filters", () => {
     h.pass(100);
     const utterance = h.onset()!;
     utterance.streams[0]!.resolve("ok");
-    utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200 });
+    utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200, source: "server" });
 
     expect(utterance.ends).toEqual([]);
     expect(utterance.cancelled).toBe(true);
@@ -569,7 +599,7 @@ describe("conversation filters", () => {
       const utterance = h.onset()!;
       utterance.streams[0]!.resolve("ok");
       utterance.events.speechStart(by);
-      utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200 });
+      utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200, source: "server" });
 
       expect(utterance.cancelled).toBe(!kept);
       expect(h.state().notice?.kind ?? null).toBe(kept ? null : "too-short");
@@ -602,7 +632,7 @@ describe("conversation filters", () => {
       expect(h.state().utterance).toEqual({ mode: "held", phase: "hearing", text: "" });
       expect(h.controller.hold.start()).toBe(false);
       held.streams[0]!.resolve("ok");
-      held.events.endpoint({ endSample: h.pass(400), voicedMs: 100 });
+      held.events.endpoint({ endSample: h.pass(400), voicedMs: 100, source: "server" });
       held.events.noSpeech();
       expect(held.ends).toEqual([]);
       expect(held.cancelled).toBe(false);
@@ -666,7 +696,7 @@ describe("conversation pipeline", () => {
     h.pass(100);
     expect(h.onset()).toBeNull(); // still hearing
     expect(third.ends).toEqual([]);
-    third.events.endpoint({ endSample: h.pass(500), voicedMs: 500 });
+    third.events.endpoint({ endSample: h.pass(500), voicedMs: 500, source: "server" });
     await h.finish(third, "third");
 
     expect(h.utterances.map((utterance) => utterance.ends.length)).toEqual([1, 1, 1]);
@@ -814,7 +844,7 @@ describe("conversation request gate", () => {
       utterance.streams[0]!.resolve("ok");
       utterance.events.speechStart("server");
       if (stage === "transcribing")
-        utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 600 });
+        utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 600, source: "server" });
       h.pass(100);
       h.controller.request(true);
 
@@ -860,13 +890,18 @@ describe("conversation request gate", () => {
 
   it("a start on a live snapshot that confirms an unknown send and shows a request sends nothing queued behind it", async () => {
     const shared = sharedLedger();
-    const seed = (text: string, n: number) =>
+    const seed = (text: string, n: number) => {
+      const ids = { messageId: MessageId.make(`seed${n}`), commandId: CommandId.make(`seed${n}`) };
       shared.ledger.begin(THREAD).send({
         text,
-        messageId: MessageId.make(`seed${n}`),
-        commandId: CommandId.make(`seed${n}`),
-        dispatchMode: () => "auto",
+        ...ids,
+        submit: (admit) =>
+          shared.submit(
+            { threadId: THREAD, text, ...ids, context: { spoken: true }, dispatchMode: "auto" },
+            admit,
+          ),
       });
+    };
     seed("first", 1);
     await shared.settle(0, { kind: "failed", committed: "unknown" });
     seed("second", 2);
@@ -924,6 +959,17 @@ describe("conversation request gate", () => {
 });
 
 describe("spoken send ledger", () => {
+  it("returns the same items array until it notifies, so a store snapshot is stable", async () => {
+    const h = await harness();
+    const before = h.ledger.items(THREAD);
+    expect(h.ledger.items(THREAD)).toBe(before);
+    await h.say("rename the file");
+    const after = h.ledger.items(THREAD);
+    expect(after).not.toBe(before);
+    expect(after.map((item) => item.text)).toEqual(["rename the file"]);
+    expect(h.ledger.items(THREAD)).toBe(after);
+  });
+
   it("keeps an unknown send unknown and gated until a live projection shows its message", async () => {
     const h = await harness();
     await h.say("rename the file");
@@ -1572,6 +1618,138 @@ describe("conversation lifecycle", () => {
     expect(h.onset()).not.toBeNull();
   });
 
+  it("a start whose signal aborts while the previous conversation ends opens nothing", async () => {
+    const released = deferred<void>();
+    const first = await harness({ close: () => released.promise });
+    const abort = new AbortController();
+    let opened = 0;
+    const second = startConversation(
+      {
+        threadId: THREAD,
+        view: idle(),
+        capture: {
+          open: async () => {
+            opened++;
+          },
+          close: async () => {},
+          setGate() {},
+          cut() {},
+          rearm() {},
+        },
+        utterances: { open: () => first.utterances[0] as never },
+        ledger: createSpokenSendLedger(),
+        submit: async () => ({ kind: "sent" }),
+        speech: {
+          output: { kind: "device", speak: async () => {}, cue: async () => {} },
+          voice: () => ({ id: null, language: "en", rate: 1 }),
+          requestSummary: () => undefined,
+        },
+        ids: () => ({ messageId: MessageId.make("m"), commandId: CommandId.make("c") }),
+        now: () => 0,
+        timer: () => () => {},
+        uiLocale: () => "en",
+        onStateChange() {},
+      },
+      abort.signal,
+    );
+    abort.abort(); // the thread left while the first conversation released the microphone
+    released.resolve();
+
+    expect(await second).toBeNull();
+    expect(opened).toBe(0);
+    expect(first.status()).toEqual({ kind: "ended", reason: "replaced" });
+  });
+
+  it("another tab owning voice pauses with microphone busy and frees the in-tab lock", async () => {
+    const h = await harness({ prompt: true });
+    await h.deny(new VoiceBusyError());
+
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-busy" });
+    expect(h.capture.closed).toBe(true);
+    await h.controller.end();
+    const lock = acquireVoiceSession();
+    expect(lock).not.toBeNull();
+    releaseVoiceSession(lock);
+  });
+
+  it("connection loss drops the utterance, offers waiting speech back, and outranks Stop and a lost microphone until Resume", async () => {
+    const h = await harness();
+    await h.say("first");
+    await h.say("second");
+    h.pass(100);
+    const hearing = h.onset()!;
+    h.controller.pause("connection-lost");
+
+    expect(hearing.cancelled).toBe(true);
+    expect(h.items()).toEqual([
+      ["first", "sending", null],
+      ["second", "unsent", "connection-lost"],
+    ]);
+    expect(h.status()).toEqual({ kind: "paused", reason: "connection-lost" });
+    expect(h.capture.gate.at(-1)).toBe(false);
+    expect(h.controller.hold.start()).toBe(false);
+
+    h.controller.stop(); // a reconnect snapshot that replays a Stop
+    expect(h.status()).toEqual({ kind: "paused", reason: "connection-lost" });
+    h.capture.silent = true;
+    h.pass(2_100); // past the lost-frames bound
+    expect(h.capture.closed).toBe(true);
+    expect(h.status()).toEqual({ kind: "paused", reason: "connection-lost" });
+
+    h.capture.silent = false;
+    await h.controller.resume();
+    expect(h.status()).toEqual({ kind: "sending" }); // "first" was admitted before the loss
+    h.pass(100);
+    expect(h.onset()).not.toBeNull();
+  });
+
+  it("a transcription host lost with the connection keeps the connection-lost reason", async () => {
+    const h = await harness();
+    h.controller.pause("connection-lost");
+    h.controller.pause("transcription-lost");
+    expect(h.status()).toEqual({ kind: "paused", reason: "connection-lost" });
+  });
+
+  it("an edit suspends capture, drops speech already heard without sending it, and reopens when it closes", async () => {
+    const h = await harness();
+    h.pass(100);
+    const heard = h.onset()!;
+    heard.streams[0]!.resolve("ok");
+    heard.events.speechStart("server");
+    h.controller.suspend("editing", true);
+
+    expect(heard.cancelled).toBe(true);
+    expect(heard.seals).toEqual([]);
+    expect(h.state().gate).toEqual(["editing"]);
+    expect(h.controller.hold.start()).toBe(false);
+
+    h.controller.suspend("editing", false);
+    expect(h.state().gate).toEqual([]);
+    h.pass(100);
+    expect(h.onset()).not.toBeNull();
+    expect(h.submits).toEqual([]);
+  });
+
+  it.each<[string, (h: Harness) => void, ReadonlyArray<ReadonlyArray<string | null>>]>([
+    [
+      "an edit opened",
+      (h) => h.controller.suspend("editing", true),
+      [["first", "unsent", "editing"]],
+    ],
+    ["Stop", (h) => h.controller.stop(), []],
+    ["End", (h) => void h.controller.end(), []],
+  ])("%s while a send is in preflight sends nothing", async (_label, act, items) => {
+    const h = await harness();
+    h.hold();
+    await h.say("first");
+    act(h);
+    h.release();
+    await h.settled(0);
+
+    expect(h.submits).toEqual([]);
+    expect(h.items()).toEqual(items);
+  });
+
   it("after Stop a hold still sends, and hands-free stays paused until Resume", async () => {
     const h = await harness();
     h.controller.stop();
@@ -1611,7 +1789,7 @@ describe("conversation speech", () => {
     expect(h.state().speech).toMatchObject({ replyReady: true, caption: "Done. Tests pass." });
 
     const endSample = h.pass(25_000);
-    utterance.events.endpoint({ endSample, voicedMs: 29_000 });
+    utterance.events.endpoint({ endSample, voicedMs: 29_000, source: "server" });
     h.controller.threadEvents([answer("run-2", "Second.")]);
     expect(h.status()).toEqual({ kind: "transcribing" });
     expect(h.sounds).toEqual([]);
@@ -1630,7 +1808,7 @@ describe("conversation speech", () => {
       "a cancel phrase",
       async (h, utterance) => {
         utterance.events.speechStart("server");
-        utterance.events.endpoint({ endSample: h.pass(800), voicedMs: 800 });
+        utterance.events.endpoint({ endSample: h.pass(800), voicedMs: 800, source: "server" });
         await h.finish(utterance, "never mind");
       },
     ],
@@ -1644,7 +1822,8 @@ describe("conversation speech", () => {
     ],
     [
       "a too-short endpoint",
-      (h, utterance) => utterance.events.endpoint({ endSample: h.pass(100), voicedMs: 100 }),
+      (h, utterance) =>
+        utterance.events.endpoint({ endSample: h.pass(100), voicedMs: 100, source: "server" }),
     ],
     ["no speech after a gate onset", (_h, utterance) => utterance.events.noSpeech()],
   ])("%s releases a held reply at once", async (_label, drop) => {
@@ -1718,7 +1897,7 @@ describe("conversation speech", () => {
       expect(speaking.signal.aborted).toBe(true);
 
       if (fallback) utterance.streams[0]!.resolve("ok");
-      utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500 });
+      utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500, source: "server" });
       await h.finish(utterance, text);
       expect(h.texts()).toEqual(sent);
       expect(h.heard()).toEqual(["cue:done", "Done."]);
@@ -1737,7 +1916,7 @@ describe("conversation speech", () => {
     h.controller.threadEvents([answer("run-2", "Second.")]);
     utterance.events.speechStart("server");
 
-    utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500 });
+    utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500, source: "server" });
     await h.finish(utterance, "stop");
     expect(h.texts()).toEqual([]);
     expect(await h.drain()).toEqual(["cue:done", "Done.", "cue:done", "Second."]);

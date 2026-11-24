@@ -95,6 +95,13 @@ function resolveThreadProviderSession(projection: Projection): ProviderSession |
   );
 }
 
+/** The turn capabilities of the session the thread's next message reaches; null before one attaches. */
+export function threadTurnCapabilities(
+  projection: Projection,
+): OrchestrationV2ProviderCapabilities["turns"] | null {
+  return resolveThreadProviderSession(projection)?.capabilities.turns ?? null;
+}
+
 export function threadSteersDuringCompaction(projection: Projection | null | undefined): boolean {
   if (projection == null) return false;
   return (

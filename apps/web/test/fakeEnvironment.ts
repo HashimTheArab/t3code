@@ -35,6 +35,7 @@ import {
   type OrchestrationV2TurnItem,
   type TerminalMetadataStreamEvent,
   type ResolvedKeybindingsConfig,
+  type ServerConfigStreamEvent,
 } from "@t3tools/contracts";
 import type {
   ConnectionAttemptError,
@@ -111,11 +112,12 @@ const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
 const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
   supportsIssues = false,
+  capabilities: Record<string, unknown> = {},
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
       ...descriptor,
-      capabilities: { ...descriptor.capabilities, issues: supportsIssues },
+      capabilities: { ...descriptor.capabilities, issues: supportsIssues, ...capabilities },
     },
     auth,
     cwd: "/workspace/render",
@@ -362,7 +364,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
   };
 }
 
-function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
+export function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
   const shell = shellOf(thread);
   const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = thread.items.map(
     (item, position) => ({
@@ -426,6 +428,7 @@ let terminalMetadataSubscriber: Queue.Queue<TerminalMetadataStreamEvent> | null 
 let shellSubscriber: Queue.Queue<OrchestrationV2ShellStreamItem> | null = null;
 let threads: ReadonlyArray<FakeThread> = [];
 let dispatched: OrchestrationV2Command[] = [];
+let threadSubscriptionRequests: ThreadId[] = [];
 let acceptCommands = false;
 let projects: ReadonlyArray<OrchestrationProjectShell> = [project];
 let holdCommand: (command: OrchestrationV2Command) => boolean = () => false;
@@ -436,6 +439,18 @@ let pendingDispatches: Array<{
 let pendingAssetUrls: Array<Deferred.Deferred<AssetCreateUrlResult>> = [];
 let sequence = 1;
 let vcsStatusSubscriber: Queue.Queue<VcsStatusStreamEvent> | null = null;
+// Live config streams: a scenario's config reaches a connection an earlier test opened.
+const configSubscribers = new Set<Queue.Queue<ServerConfigStreamEvent>>();
+const configSnapshot = (): ServerConfigStreamEvent => ({
+  version: 1,
+  type: "snapshot",
+  config: serverConfig(),
+});
+const subscribeConfig = () =>
+  subscribe([configSnapshot()], (queue) => {
+    configSubscribers.add(queue);
+    return () => configSubscribers.delete(queue);
+  });
 
 const subscribe = <A>(first: ReadonlyArray<A>, register?: (queue: Queue.Queue<A>) => () => void) =>
   Stream.unwrap(
@@ -516,6 +531,7 @@ const handlers: Record<string, (input: never) => unknown> = {
       },
     ),
   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input: { readonly threadId: ThreadId }) => {
+    threadSubscriptionRequests.push(input.threadId);
     const thread = threads.find((candidate) => candidate.id === input.threadId);
     if (!thread) return Stream.never;
     return subscribe<OrchestrationV2ThreadStreamItem>(
@@ -550,8 +566,7 @@ const handlers: Record<string, (input: never) => unknown> = {
         if (vcsStatusSubscriber === queue) vcsStatusSubscriber = null;
       };
     }),
-  [WS_METHODS.subscribeServerConfig]: () =>
-    subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
+  [WS_METHODS.subscribeServerConfig]: subscribeConfig,
 };
 
 // Unanswered calls stay pending, like a server that has not replied yet.
@@ -564,23 +579,50 @@ const client = new Proxy(handlers, {
     }),
 });
 
-const session: EnvironmentConnectionLease["session"] = {
-  client: client as unknown as WsRpcProtocolClient,
-  initialConfig: Effect.sync(serverConfig),
-  subscribeServerConfig: () =>
-    subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
-  ready: Effect.void,
-  probe: Effect.void,
-  inboundFrames: Effect.succeed(0),
-  closed: Effect.never,
-};
+// Each connection gets its own session, so a reconnect is a new session to everything above.
+let closeSession: Deferred.Deferred<never, ConnectionAttemptError> | null = null;
+function openSession(): EnvironmentConnectionLease["session"] {
+  const closed = Deferred.makeUnsafe<never, ConnectionAttemptError>();
+  closeSession = closed;
+  return {
+    client: client as unknown as WsRpcProtocolClient,
+    initialConfig: Effect.sync(serverConfig),
+    subscribeServerConfig: subscribeConfig,
+    ready: Effect.void,
+    probe: Effect.void,
+    inboundFrames: Effect.succeed(0),
+    closed: Deferred.await(closed),
+  };
+}
 
-/** Stands in for client-runtime's ConnectionDriver: every connection opens the session above. */
+/** Drops the live session; the app reconnects to a server with `capabilities` merged in. */
+export async function dropSession(capabilities: Record<string, unknown> = {}): Promise<void> {
+  const closed = closeSession;
+  if (closed === null) throw new Error("No live session");
+  baseServerConfig = {
+    ...baseServerConfig,
+    environment: {
+      ...baseServerConfig.environment,
+      capabilities: { ...baseServerConfig.environment.capabilities, ...capabilities },
+    },
+  };
+  closeSession = null;
+  // Loaded late: the connection module imports the driver this file stands in for.
+  const { ConnectionTransientError } = await import("@t3tools/client-runtime/connection");
+  await Effect.runPromise(
+    Deferred.fail(
+      closed,
+      new ConnectionTransientError({ reason: "transport", detail: "The socket dropped." }),
+    ),
+  );
+}
+
+/** Stands in for client-runtime's ConnectionDriver: every connection opens a fresh session. */
 export const fakeDriver = {
   connect: (
     entry: ConnectionCatalogEntry,
   ): Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope> =>
-    Effect.succeed({
+    Effect.sync(() => ({
       prepared: {
         environmentId: ENVIRONMENT_ID,
         label: descriptor.label,
@@ -589,9 +631,9 @@ export const fakeDriver = {
         httpAuthorization: null,
         target: entry.target,
       },
-      session,
+      session: openSession(),
       refusedRouteIds: [],
-    }),
+    })),
   preflight: () => Effect.succeed(true),
   checkHost: () => Effect.succeed<RouteCheck>("unchecked"),
 };
@@ -612,6 +654,8 @@ export function installFakeEnvironment(
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
+    /** Merged into the environment's advertised capabilities. */
+    readonly capabilities?: Record<string, unknown>;
   },
 ): Disposable {
   threads = fixtures;
@@ -619,10 +663,12 @@ export function installFakeEnvironment(
     ...makeServerConfig(
       options?.providers ?? [CODEX_PROVIDER],
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
+      options?.capabilities,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
   dispatched = [];
+  threadSubscriptionRequests = [];
   acceptCommands = options?.acceptCommands === true;
   projects = [
     project,
@@ -633,6 +679,7 @@ export function installFakeEnvironment(
     })),
   ];
   holdCommand = options?.holdCommand ?? (() => false);
+  for (const queue of configSubscribers) Queue.offerUnsafe(queue, configSnapshot());
   globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
     if (url.origin !== window.location.origin) return realFetch(input, init);
@@ -718,6 +765,11 @@ export function answerRpc(method: string, handler: (input: never) => unknown): D
 export async function emitTerminalMetadata(event: TerminalMetadataStreamEvent): Promise<void> {
   if (terminalMetadataSubscriber === null) throw new Error("No terminal metadata subscription");
   await Effect.runPromise(Queue.offer(terminalMetadataSubscriber, event));
+}
+
+/** Each thread subscription the app opened since install, known thread or not, in order. */
+export function threadSubscriptionsOpened(): ReadonlyArray<ThreadId> {
+  return threadSubscriptionRequests;
 }
 
 /** Whether the app holds a live subscription to the thread, so events reach it. */

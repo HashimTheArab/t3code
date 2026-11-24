@@ -598,14 +598,8 @@ async function conversation(
     ...(options.fallback ? { fallbackEndpoint: options.fallback } : {}),
     now: () => clock,
   });
-  const ledger = createSpokenSendLedger({
-    submit: async (input) => {
-      submits.push(input);
-      return { kind: "sent" };
-    },
-    reconcile: async () => "absent",
-  });
-  const controller = await startConversation({
+  const ledger = createSpokenSendLedger();
+  const started = await startConversation({
     threadId: ThreadId.make("thread-voice"),
     view: {
       running: false,
@@ -618,6 +612,11 @@ async function conversation(
     capture,
     utterances,
     ledger,
+    submit: async (input, admit) => {
+      if (admit() !== null) return { kind: "failed", committed: "no" };
+      submits.push(input);
+      return { kind: "sent" };
+    },
     speech: {
       output: { kind: "device", speak: async () => {}, cue: async () => {} },
       voice: () => ({ id: "voice", language: "en", rate: 1 }),
@@ -638,6 +637,7 @@ async function conversation(
     uiLocale: () => "en",
     onStateChange: (state) => states.push(state),
   });
+  const controller = started!;
   resources.defer(() => controller.end());
   await vi.waitFor(() => expect(processor).not.toBeNull());
 

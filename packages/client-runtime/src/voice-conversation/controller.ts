@@ -2,8 +2,11 @@ import type { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 
 import {
   type ConversationThreadView,
+  type SpokenAdmission,
   type SpokenSendLedger,
   type SpokenSlot,
+  type SpokenSubmit,
+  type SpokenSubmitOutcome,
   spokenDispatchMode,
 } from "./ledger.ts";
 import type { VoiceThreadEvent } from "./events.ts";
@@ -13,6 +16,7 @@ import { createSpeechQueue, type SpeechDeps, type SpeechState } from "./speech.t
 import {
   acquireVoiceSession,
   releaseVoiceSession,
+  isVoiceBusyError,
   type VoiceSession,
 } from "../voice-input/controller.ts";
 
@@ -39,7 +43,8 @@ export interface StampedOnset extends Onset {
 export interface ConversationCapture {
   /**
    * Each open is a fresh capture whose sample clock may restart; `frame` fires gated or not.
-   * Resolves once the microphone is granted, after any permission prompt; rejects if it cannot open.
+   * Resolves once the microphone is granted, after any permission prompt; rejects if it cannot
+   * open, with `VoiceBusyError` while another tab owns voice.
    */
   open(
     listener: {
@@ -80,7 +85,11 @@ export interface UtteranceTranscript {
 export interface UtteranceListener {
   /** Speech confirmed by the server's Silero, or by the fallback endpoint's sustained onset. */
   speechStart(by: "server" | "fallback"): void;
-  endpoint(endpoint: { readonly endSample: number; readonly voicedMs: number }): void;
+  endpoint(endpoint: {
+    readonly endSample: number;
+    readonly voicedMs: number;
+    readonly source: "server" | "fallback";
+  }): void;
   noSpeech(): void;
   capped(at: { readonly endSample: number }): void; // terminal: `maxMs` reached
   failed(): void; // terminal; the destination is already released
@@ -99,12 +108,24 @@ export interface Utterance {
 }
 
 // "playback" closes only hands-free capture: our audio or its echo tail in half-duplex.
-export type ConversationGateReason = "request" | "send-unknown" | "playback";
+export type ConversationGateReason =
+  | "request"
+  | "send-unknown"
+  | "playback"
+  | ConversationSuspension;
+/** Capture closes while one holds and reopens when it lifts, with no Resume. */
+export type ConversationSuspension = "editing" | "background";
 export type UtteranceDropReason = "empty" | "cancel-phrase" | "hallucination" | "too-short";
 
 export type ConversationStandbyReason = "idle" | "presence";
-export type ConversationPauseReason = "stopped" | "microphone-lost" | "microphone-busy";
-export type ConversationEndReason = "user" | "replaced" | "left";
+export type ConversationPauseReason =
+  | "stopped"
+  | "microphone-lost"
+  | "microphone-busy"
+  | ConversationHeldPause;
+/** Outranks Stop, a lost microphone and standby until an explicit `resume`. */
+export type ConversationHeldPause = "connection-lost" | "transcription-lost";
+export type ConversationEndReason = "user" | "replaced" | "left" | "consent";
 
 export type ConversationStatus =
   | { readonly kind: "listening" | "muted" | "capturing" | "transcribing" | "sending" }
@@ -138,6 +159,8 @@ export interface ConversationControllerDeps {
     open(start: UtteranceStart, listener: UtteranceListener): Utterance;
   };
   readonly ledger: SpokenSendLedger;
+  /** Sends one spoken message; `admit` is the last check before its frame and gates nothing else. */
+  submit(input: SpokenSubmit, admit: () => SpokenAdmission): Promise<SpokenSubmitOutcome>;
   readonly speech: SpeechDeps;
   ids(): { readonly messageId: MessageId; readonly commandId: CommandId };
   now(): number; // monotonic, the clock capture stamps `at` with
@@ -157,6 +180,13 @@ export interface ConversationController {
   stop(): void;
   /** Gates capture without releasing the microphone. */
   mute(muted: boolean): void;
+  /** Drops the open utterance and gates capture; connection loss also withdraws unsent speech. */
+  pause(reason: ConversationHeldPause): void;
+  /**
+   * Drops the open utterance, never sealing it, and gates capture until lifted; an edit also
+   * withdraws unsent speech.
+   */
+  suspend(reason: ConversationSuspension, on: boolean): void;
   /** The voice reducer's events: replies, cues and request announcements. */
   threadEvents(events: ReadonlyArray<VoiceThreadEvent>): void;
   /** Taps: none of them dispatches a command. */
@@ -207,12 +237,17 @@ type Phase = { readonly kind: "open" } | Extract<ConversationStatus, { readonly 
 let active: ConversationController | null = null;
 let starting: Promise<unknown> = Promise.resolve();
 
-/** Starts the client's only conversation; a previous one ends before this one opens capture. */
+/**
+ * Starts the client's only conversation; a previous one ends before this one opens capture.
+ * Resolves null, opening nothing, when `signal` aborted meanwhile.
+ */
 export function startConversation(
   deps: ConversationControllerDeps,
-): Promise<ConversationController> {
+  signal?: AbortSignal,
+): Promise<ConversationController | null> {
   const started = starting.then(async () => {
     await active?.end("replaced");
+    if (signal?.aborted) return null;
     active = createConversation(deps);
     return active;
   });
@@ -254,6 +289,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   let stopPresence: (() => void) | null = null;
   let stopFrames: (() => void) | null = null;
   let notice: ConversationState["notice"] = null;
+  const suspended = new Set<ConversationSuspension>();
   let transcript: ConversationState["transcript"] = null;
   let lastState = "";
   const speech = createSpeechQueue({
@@ -266,11 +302,18 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   const gateReasons = (): ConversationGateReason[] => [
     ...(requestOpen ? (["request"] as const) : []),
     ...(ledger.hasUnknown(threadId) ? (["send-unknown"] as const) : []),
+    ...suspended,
   ];
   const show = (kind: NonNullable<ConversationState["notice"]>["kind"]) => {
     notice = { kind, seq: (notice?.seq ?? 0) + 1 };
   };
   const ended = () => phase.kind === "ended";
+  const held = () =>
+    phase.kind === "paused" &&
+    (phase.reason === "connection-lost" || phase.reason === "transcription-lost");
+  // Read at the instant before a send's frame. Stop, a lost connection and an edit already
+  // withdrew what was not admitted; the binding refuses on its live connection and edit.
+  const blocked = (): SpokenAdmission => (ended() ? "withdrawn" : requestOpen ? "request" : null);
   const listening = () => session !== null && !muted && gateReasons().length === 0;
   const echoGated = () => !headphones && (speech.playing || echoTail !== null);
   const handsFree = () => listening() && phase.kind === "open" && !echoGated();
@@ -451,7 +494,22 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       entry.slot.drop();
       show(reason);
     } else {
-      entry.slot.send({ text, ...deps.ids(), dispatchMode: () => spokenDispatchMode(view) });
+      const ids = deps.ids();
+      entry.slot.send({
+        text,
+        ...ids,
+        submit: (admit) =>
+          deps.submit(
+            {
+              threadId,
+              text,
+              ...ids,
+              context: { spoken: true },
+              dispatchMode: spokenDispatchMode(view),
+            },
+            () => blocked() ?? admit(),
+          ),
+      });
       if (entry.mode === "hands-free" && ++sends >= PRESENCE_SENDS) {
         return shut({ kind: "standby", reason: "presence" });
       }
@@ -578,8 +636,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
           stopFrames = deps.timer(FIRST_FRAME_MS, lost);
         }
       },
-      () => {
-        if (session === token) lost();
+      (error: unknown) => {
+        if (session !== token) return;
+        if (isVoiceBusyError(error)) shut({ kind: "paused", reason: "microphone-busy" });
+        else lost();
       },
     );
   }
@@ -607,7 +667,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
 
   // Standby, a lost microphone or End: closes capture and sends nothing still open.
   function shut(next: Phase) {
-    phase = next;
+    if (!held() || next.kind === "ended") phase = next;
     closeMic();
     dropCurrent();
     emit();
@@ -673,7 +733,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     stop() {
       if (ended()) return;
       // Even with capture closed: a fresh phase also cancels a Resume waiting on teardown.
-      phase = { kind: "paused", reason: "stopped" };
+      if (!held()) phase = { kind: "paused", reason: "stopped" };
       dropCurrent();
       ledger.discard(threadId);
       sync();
@@ -686,6 +746,24 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         if (entry.stage === "hearing") close(entry, true);
         else if (entry.utterance.mute()) close(entry, false);
       }
+      sync();
+    },
+    pause(reason) {
+      if (ended()) return;
+      // The host usually drops with the connection; Resume must still wait for the new session.
+      if (phase.kind === "paused" && phase.reason === "connection-lost") return;
+      phase = { kind: "paused", reason };
+      dropCurrent();
+      if (reason === "connection-lost") ledger.withdraw(threadId, { kind: "connection-lost" });
+      sync();
+    },
+    suspend(reason, on) {
+      if (ended() || suspended.has(reason) === on) return;
+      if (on) {
+        suspended.add(reason);
+        dropCurrent();
+        if (reason === "editing") ledger.withdraw(threadId, { kind: "editing" });
+      } else suspended.delete(reason);
       sync();
     },
     threadEvents(events) {

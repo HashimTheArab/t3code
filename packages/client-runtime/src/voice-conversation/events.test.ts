@@ -213,6 +213,7 @@ describe("thread events for voice", () => {
     expect(reducer.requestSummary("secret:secret")).toBe("GitHub token");
     // A reconnect snapshot with the same requests says nothing new.
     expect(reducer.view(opened.projection, 50)).toEqual([]);
+    expect(reducer.pendingRequest()).toBe(true);
 
     const resolved = applyFixtureEvents(
       [
@@ -229,6 +230,7 @@ describe("thread events for voice", () => {
       { kind: "request-cleared", key: "secret:secret" },
     ]);
     expect(reducer.requestSummary("request:approval")).toBeUndefined();
+    expect(reducer.pendingRequest()).toBe(false);
   });
 
   it("announces requests already pending in the first live view", () => {
@@ -264,7 +266,9 @@ describe("thread events for voice", () => {
       firstSequence: 21,
     });
     expect(feed(reducer, after.applied)).toEqual([]);
+    expect(reducer.pendingRequest()).toBe(true);
     expect(reducer.view(snapshot, 20)).toEqual([{ kind: "request-cleared", key: "secret:secret" }]);
+    expect(reducer.pendingRequest()).toBe(false);
   });
 
   it("announces a child thread's approval once and clears it", () => {
@@ -285,6 +289,9 @@ describe("thread events for voice", () => {
     ]);
     expect(reducer.requestSummary("child:env\u0000child:child-request")).toBe("Fix the flaky test");
     expect(reducer.childApprovals(approvals)).toEqual([]);
+    // A parent view without requests keeps the gate while the child's approval is open.
+    expect(reducer.view(applyFixtureEvents([]).projection, 1)).toEqual([]);
+    expect(reducer.pendingRequest()).toBe(true);
     expect(reducer.childApprovals([])).toEqual([
       { kind: "request-cleared", key: "child:env\u0000child:child-request" },
     ]);

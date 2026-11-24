@@ -212,6 +212,10 @@ export function resolveTranscriptCommit(
   };
 }
 
+/** Another tab of this origin owns voice, so this one may not open the microphone. */
+export class VoiceBusyError extends Schema.TaggedError<VoiceBusyError>()("VoiceBusyError", {}) {}
+export const isVoiceBusyError = Schema.is(VoiceBusyError);
+
 /** The in-tab voice microphone lock: dictation and a conversation never hold it together. */
 export type VoiceSession = {
   abandoned: boolean; // releasing: a dictation start waits for `released` instead of failing
@@ -446,7 +450,13 @@ export class VoiceInputController {
       this.dependencies.recorder.record({ forDuration: VOICE_RECORDING_LIMIT_SECONDS });
       this.setState({ phase: "recording", error: null, errorAction: null });
     } catch (error) {
-      if (this.isCurrent(operationToken))
+      if (this.isCurrent(operationToken) && isVoiceBusyError(error))
+        this.setError(
+          this.text(msg("Voice is in use in another tab.")),
+          "retry",
+          "already-recording",
+        );
+      else if (this.isCurrent(operationToken))
         this.setError(
           isMicrophonePermissionError(error)
             ? this.text(MICROPHONE_PERMISSION_ERROR)
