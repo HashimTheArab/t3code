@@ -248,6 +248,19 @@ describe("loadCaptionsOnlyNotice", () => {
     expect(synthesis.spoken).toHaveLength(0);
   });
 
+  it("names the missing browser speech API, not a missing voice, and speak refuses with it", async () => {
+    vi.stubGlobal("speechSynthesis", undefined);
+    const { createDeviceSpeechOutput, loadCaptionsOnlyNotice } = await load();
+
+    const notice = await loadCaptionsOnlyNotice(english, new AbortController().signal);
+
+    expect(notice).toMatch(/browser/);
+    expect(notice).not.toMatch(/install|add a voice/i);
+    await expect(createDeviceSpeechOutput().speak("Hello", speakOptions())).rejects.toThrow(
+      notice!,
+    );
+  });
+
   it("reports captions only when the engine never lists a voice", async () => {
     const { loadCaptionsOnlyNotice } = await load();
     vi.useFakeTimers();

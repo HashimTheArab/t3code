@@ -105,9 +105,18 @@ function captionsOnlyNotice() {
 // Playback and the start check share this, so every refusal to speak has a notice explaining it.
 async function loadDeviceVoice(wanted: SpeechVoice, signal: AbortSignal) {
   const speech = synthesis();
-  const voices = speech === null ? [] : await loadVoices(speech, signal);
+  if (speech === null) {
+    return {
+      notice: m(
+        msg(
+          "This browser has no system speech, so replies show as captions. Use a browser that supports speech synthesis to hear them.",
+        ),
+      ),
+    };
+  }
+  const voices = await loadVoices(speech, signal);
   const voice = pickDeviceVoice(voices, wanted);
-  if (speech !== null && voice !== null) return { speech, voice };
+  if (voice !== null) return { speech, voice };
   if (installedVoices(voices).length === 0) return { notice: captionsOnlyNotice() };
   return {
     notice: m(
