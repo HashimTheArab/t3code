@@ -1,5 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import type { OrchestrationV2Command } from "@t3tools/contracts";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { type OrchestrationV2Command, ThreadId } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
@@ -8,6 +9,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform takes seconds; see ChatView tests.
 import "~/components/ChatView";
+import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { environmentCatalog } from "~/connection/catalog";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -20,9 +22,11 @@ import {
   emitThreadEvent,
   ENVIRONMENT_ID,
   installFakeEnvironment,
+  PROJECT_ID,
   projectionOf,
   rejectPendingCommand,
   runningRun,
+  threadSubscriptionsOpened,
   threadWithHistory,
   threadWithQuestion,
   userItem,
@@ -216,6 +220,33 @@ it("one utterance sends once through the thread's send, leaves the draft, and re
     expect(app.devices.spoken.map((segment) => segment.text)).toContain("All tests pass."),
   );
   expect(spokenSends()).toHaveLength(1);
+});
+
+it("a new draft cannot talk and voice loads nothing for its reserved thread", async () => {
+  using _environment = installFakeEnvironment(Object.values(THREADS), { capabilities: VOICE });
+  using fetchSpy = vi.spyOn(globalThis, "fetch");
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const draftId = DraftId.make("draft-voice");
+  const threadId = ThreadId.make("thread-draft-voice");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, { threadId });
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+  // The shell snapshot has arrived once the sidebar lists the project, so the connection is up.
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  await vi.waitFor(() => expect(voice()?.availability).toBe("Send a first message to talk"));
+
+  expect(threadSubscriptionsOpened()).not.toContain(threadId);
+  const threadRequests = fetchSpy.mock.calls
+    .map(([input]) => String(input instanceof Request ? input.url : input))
+    .filter((url) => url.includes(`/api/orchestration/threads/${threadId}/`));
+  expect(threadRequests).toEqual([]);
 });
 
 const SERVER_LACKS_SPOKEN = "This server cannot take spoken messages. Update it to talk.";

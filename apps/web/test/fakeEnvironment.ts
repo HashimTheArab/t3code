@@ -428,6 +428,7 @@ let terminalMetadataSubscriber: Queue.Queue<TerminalMetadataStreamEvent> | null 
 let shellSubscriber: Queue.Queue<OrchestrationV2ShellStreamItem> | null = null;
 let threads: ReadonlyArray<FakeThread> = [];
 let dispatched: OrchestrationV2Command[] = [];
+let threadSubscriptionRequests: ThreadId[] = [];
 let acceptCommands = false;
 let projects: ReadonlyArray<OrchestrationProjectShell> = [project];
 let holdCommand: (command: OrchestrationV2Command) => boolean = () => false;
@@ -530,6 +531,7 @@ const handlers: Record<string, (input: never) => unknown> = {
       },
     ),
   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input: { readonly threadId: ThreadId }) => {
+    threadSubscriptionRequests.push(input.threadId);
     const thread = threads.find((candidate) => candidate.id === input.threadId);
     if (!thread) return Stream.never;
     return subscribe<OrchestrationV2ThreadStreamItem>(
@@ -666,6 +668,7 @@ export function installFakeEnvironment(
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
   dispatched = [];
+  threadSubscriptionRequests = [];
   acceptCommands = options?.acceptCommands === true;
   projects = [
     project,
@@ -762,6 +765,11 @@ export function answerRpc(method: string, handler: (input: never) => unknown): D
 export async function emitTerminalMetadata(event: TerminalMetadataStreamEvent): Promise<void> {
   if (terminalMetadataSubscriber === null) throw new Error("No terminal metadata subscription");
   await Effect.runPromise(Queue.offer(terminalMetadataSubscriber, event));
+}
+
+/** Each thread subscription the app opened since install, known thread or not, in order. */
+export function threadSubscriptionsOpened(): ReadonlyArray<ThreadId> {
+  return threadSubscriptionRequests;
 }
 
 /** Whether the app holds a live subscription to the thread, so events reach it. */

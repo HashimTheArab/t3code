@@ -206,6 +206,8 @@ function threadView(
 const NO_CONNECTION: ReturnType<typeof environmentConnectionAtom> = Atom.make(
   AsyncResult.success(null),
 );
+// A draft's reserved thread does not exist yet: loading it would poll the server until it does.
+const NO_SYNCED_SESSION = Atom.make<RpcSession | null>(null);
 const connectionAtom = (environmentId: EnvironmentId | null) =>
   environmentId === null
     ? NO_CONNECTION
@@ -493,7 +495,9 @@ export function useVoiceConversation(input: {
   const destination = useVoiceTranscriptionDestination();
   const config = useEnvironment(threadRef.environmentId)?.serverConfig;
   const spokenMessages = config?.environment.capabilities.spokenMessages === true;
-  const syncedSession = useAtomValue(environmentThreadDetails.syncedSessionAtom(threadRef));
+  const syncedSession = useAtomValue(
+    input.serverThread ? environmentThreadDetails.syncedSessionAtom(threadRef) : NO_SYNCED_SESSION,
+  );
   const currentSession = useAtomValue(connectionAtom(threadRef.environmentId), connectedSession);
   const transcriptionHost = useAtomValue(
     connectionAtom(destination.device ? null : destination.environmentId),
@@ -555,6 +559,7 @@ export function useVoiceConversation(input: {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- confirms an unknown send from any live view, with or without a conversation
   useEffect(() => {
+    if (!input.serverThread) return;
     const quiet = environmentThreadDetails.quietThreadAtom({ environmentId, threadId });
     const status = environmentThreadDetails.statusAtom({ environmentId, threadId });
     const confirm = () => {
@@ -570,7 +575,7 @@ export function useVoiceConversation(input: {
     ];
     confirm();
     return () => unsubscribe.forEach((stop) => stop());
-  }, [ledger, environmentId, threadId]);
+  }, [ledger, environmentId, threadId, input.serverThread]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- leaving the thread or unmounting ends the conversation and releases the microphone
   useEffect(() => {
