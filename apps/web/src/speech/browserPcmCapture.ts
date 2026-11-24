@@ -293,8 +293,9 @@ export interface ConversationDestination {
     readonly onError: (error: Error) => void;
     readonly endpointing: Omit<SpeechStreamEndpointing, "cloud">;
   }) => Promise<ConversationStream>;
+  /** `pcm`: 16 kHz float samples as bytes. */
   readonly transcribe: (
-    pcm: Float32Array<ArrayBuffer>,
+    pcm: Uint8Array,
     signal: AbortSignal,
     canSend: () => boolean,
   ) => Promise<string>;
@@ -615,7 +616,7 @@ export function createBrowserConversationCapture(input: {
     };
 
     // Retries a transient busy slot on capture time, which runs in hidden tabs too.
-    const upload = async (target: ConversationDestination, pcm: Float32Array<ArrayBuffer>) => {
+    const upload = async (target: ConversationDestination, pcm: Uint8Array) => {
       for (let retry = 0; ; retry++) {
         try {
           return await target.transcribe(pcm, abort.signal, canSend);
@@ -732,7 +733,7 @@ export function createBrowserConversationCapture(input: {
             await refused;
             if (!canSend()) throw cancelled();
             uploading = true;
-            text = await upload(target, pcm);
+            text = await upload(target, new Uint8Array(pcm.buffer));
           }
           // The grant may have changed while the transcriber worked with no tick in between.
           if (!canSend()) throw cancelled();
