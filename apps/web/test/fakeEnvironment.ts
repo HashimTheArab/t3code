@@ -35,6 +35,7 @@ import {
   type OrchestrationV2TurnItem,
   type TerminalMetadataStreamEvent,
   type ResolvedKeybindingsConfig,
+  type ServerConfigStreamEvent,
 } from "@t3tools/contracts";
 import type {
   ConnectionAttemptError,
@@ -437,6 +438,18 @@ let pendingDispatches: Array<{
 let pendingAssetUrls: Array<Deferred.Deferred<AssetCreateUrlResult>> = [];
 let sequence = 1;
 let vcsStatusSubscriber: Queue.Queue<VcsStatusStreamEvent> | null = null;
+// Live config streams: a scenario's config reaches a connection an earlier test opened.
+const configSubscribers = new Set<Queue.Queue<ServerConfigStreamEvent>>();
+const configSnapshot = (): ServerConfigStreamEvent => ({
+  version: 1,
+  type: "snapshot",
+  config: serverConfig(),
+});
+const subscribeConfig = () =>
+  subscribe([configSnapshot()], (queue) => {
+    configSubscribers.add(queue);
+    return () => configSubscribers.delete(queue);
+  });
 
 const subscribe = <A>(first: ReadonlyArray<A>, register?: (queue: Queue.Queue<A>) => () => void) =>
   Stream.unwrap(
@@ -551,8 +564,7 @@ const handlers: Record<string, (input: never) => unknown> = {
         if (vcsStatusSubscriber === queue) vcsStatusSubscriber = null;
       };
     }),
-  [WS_METHODS.subscribeServerConfig]: () =>
-    subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
+  [WS_METHODS.subscribeServerConfig]: subscribeConfig,
 };
 
 // Unanswered calls stay pending, like a server that has not replied yet.
@@ -573,8 +585,7 @@ function openSession(): EnvironmentConnectionLease["session"] {
   return {
     client: client as unknown as WsRpcProtocolClient,
     initialConfig: Effect.sync(serverConfig),
-    subscribeServerConfig: () =>
-      subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
+    subscribeServerConfig: subscribeConfig,
     ready: Effect.void,
     probe: Effect.void,
     inboundFrames: Effect.succeed(0),
@@ -665,6 +676,7 @@ export function installFakeEnvironment(
     })),
   ];
   holdCommand = options?.holdCommand ?? (() => false);
+  for (const queue of configSubscribers) Queue.offerUnsafe(queue, configSnapshot());
   globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
     if (url.origin !== window.location.origin) return realFetch(input, init);

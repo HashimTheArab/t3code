@@ -257,11 +257,6 @@ it("a dropped connection pauses voice with capture gated until Resume on the new
   voice()!.start();
   expect(app.devices.microphone).toHaveBeenCalledOnce();
   expect(spokenSends()).toHaveLength(1);
-
-  // The connection outlives this test; later ones expect a server that takes spoken messages.
-  await dropSession({ spokenMessages: true });
-  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
-  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
 });
 
 it("a pending question gates capture, and the composer's Stop drops an utterance being heard", async () => {
