@@ -9,7 +9,10 @@ interface FakeVoiceSocket {
   readonly wasOpen: boolean;
   readonly samples: number;
   readonly readyState: number;
-  emit(event: SpeechStreamEvent): void;
+  /** Silero's verdicts; after an endpoint the environment sends `finished` on its own. */
+  speechStart(): void;
+  endpoint(voicedMs: number): void;
+  noSpeech(): void;
 }
 
 declare global {
@@ -17,6 +20,8 @@ declare global {
     voiceFake: {
       readonly sockets: ReadonlyArray<FakeVoiceSocket>;
       readonly spoken: ReadonlyArray<string>;
+      /** What the environment transcribes from an utterance it heard speech in. */
+      transcript: string;
       /** Where the app's capture worklet has ticked through, in 16 kHz samples. */
       readonly captured: number;
       /** The microphone hears speech-level noise for `ms`; settles once it has played. */
@@ -116,6 +121,7 @@ test(
         },
       });
 
+      // Answers as apps/server/src/speech/stream.ts does for an endpointing, non-cloud stream.
       const sockets: VoiceSocket[] = [];
       class VoiceSocket extends EventTarget {
         readonly commands: Array<{ readonly type: string }> = [];
@@ -124,6 +130,7 @@ test(
         wasOpen = false;
         binaryType = "arraybuffer";
         private revision = 0;
+        private verdict: "endpoint" | "no-speech" | null = null;
         constructor() {
           super();
           sockets.push(this);
@@ -139,14 +146,37 @@ test(
             const command = JSON.parse(data) as { readonly type: string };
             this.commands.push(command);
             if (command.type === "start") this.emit({ type: "ready", endpointing: true });
+            // Past an endpoint the utterance is already being transcribed; no-speech leaves nothing.
+            else if (this.verdict !== "endpoint")
+              this.finished(this.verdict === "no-speech" ? "" : fake.transcript);
           } else {
             this.samples += data.byteLength / 4;
             this.emit({ type: "update", revision: ++this.revision, text: null });
           }
           changed();
         }
-        emit(event: SpeechStreamEvent) {
-          this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+        speechStart() {
+          this.emit({ type: "speech-start", startSample: 0 });
+        }
+        endpoint(voicedMs: number) {
+          this.verdict = "endpoint";
+          this.emit({ type: "endpoint", endSample: this.samples, voicedMs });
+          this.finished(fake.transcript);
+        }
+        noSpeech() {
+          this.verdict = "no-speech";
+          this.emit({ type: "no-speech" });
+        }
+        private finished(text: string) {
+          this.emit({ type: "finished", text });
+          queueMicrotask(() => this.close());
+        }
+        // Delivered after the call that caused it, as a network reply is.
+        private emit(event: SpeechStreamEvent) {
+          queueMicrotask(() => {
+            if (this.readyState !== 1) return;
+            this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+          });
         }
         close() {
           if (this.readyState === 3) return;
@@ -191,6 +221,7 @@ test(
       const fake: Window["voiceFake"] = {
         sockets,
         spoken,
+        transcript: "",
         get captured() {
           return captured;
         },
@@ -226,32 +257,23 @@ test(
     await browser.evaluate(async () => {
       await window.voiceFake.say(300);
       await window.voiceFake.opened(0);
-      window.voiceFake.sockets[0]!.emit({ type: "no-speech" });
+      window.voiceFake.sockets[0]!.noSpeech();
       return null;
     });
 
     // Speech: the environment confirms it, ends it, and transcribes it once.
-    const burstCommands = await browser.evaluate(async (text) => {
+    await browser.evaluate(async (text) => {
       const fake = window.voiceFake;
+      fake.transcript = text;
       const said = fake.say(1_200);
-      // One utterance at a time: the burst's stream was settled before this one opened.
+      // The app drops the burst's stream on no-speech, so this utterance opens the next socket.
       await fake.opened(1);
-      const burst = fake.sockets[0]!.commands.map((command) => command.type);
-      fake.sockets[1]!.emit({ type: "speech-start", startSample: 0 });
+      fake.sockets[1]!.speechStart();
       await said;
       await fake.heard(1, 16_000);
-      fake.sockets[1]!.emit({
-        type: "endpoint",
-        endSample: fake.sockets[1]!.samples,
-        voicedMs: 1_200,
-      });
-      // Like the environment, the transcript follows its own endpoint without a `finish`.
-      fake.sockets[1]!.emit({ type: "finished", text });
-      return burst;
+      fake.sockets[1]!.endpoint(1_200);
+      return null;
     }, SAID);
-    expect(burstCommands, "The noise burst is never sent for transcription").not.toContain(
-      "finish",
-    );
     await screen.getByText("Sent", { exact: true }).waitFor();
     await app.screenshot("voice-message-sent");
 
@@ -282,7 +304,12 @@ test(
     // With the strip gone, the thread holds the one message: the burst and playback sent none.
     await screen.getByRole("button", "End voice conversation").tap();
     await expect(screen.getByText(SAID, { exact: true })).toHaveCount(1);
-    const streams = await browser.evaluate(() => window.voiceFake.sockets.length);
-    expect(streams, "Nothing opened a stream after the reply played").toBe(2);
+    const streams = await browser.evaluate(() =>
+      window.voiceFake.sockets.map((socket) => socket.commands.map((command) => command.type)),
+    );
+    expect(streams, "The burst is never finished and nothing opened after the reply").toEqual([
+      ["start"],
+      ["start"],
+    ]);
   },
 );
