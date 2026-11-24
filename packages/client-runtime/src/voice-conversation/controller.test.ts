@@ -1618,7 +1618,7 @@ describe("conversation speech", () => {
     expect(h.state().headphones).toBe(true);
     expect(h.gateOpen()).toBe(true);
 
-    h.controller.deviceChange();
+    h.controller.headphones(false); // the adapter's devicechange listener
     expect(h.state().headphones).toBe(false);
     expect(h.gateOpen()).toBe(false);
     h.pass(100);

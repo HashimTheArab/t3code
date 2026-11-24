@@ -160,11 +160,10 @@ export interface ConversationController {
   };
   /**
    * Declares that our audio cannot reach the microphone, so capture stays open while it plays and
-   * confirmed speech stops it. Web and desktop only: browsers report no output route.
+   * confirmed speech stops it. Web and desktop only: browsers report no output route, so the
+   * adapter clears it on devicechange.
    */
   headphones(on: boolean): void;
-  /** A media device changed: the output route is unknown again. */
-  deviceChange(): void;
   /** A tap, key or hold. Visibility is neither presence nor absence. */
   presence(): void;
   /** Leaves standby or a pause; settles once capture reopened or could not. */
@@ -643,7 +642,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   function ledgerChanged() {
     const items = ledger.items(threadId);
     for (const id of sending) {
-      if (!items.some((item) => item.id === id)) speech.sent(id);
+      if (!items.some((item) => item.id === id)) speech.sent();
     }
     sending = new Set(items.flatMap((item) => (item.status === "sending" ? [item.id] : [])));
     sync();
@@ -699,11 +698,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     headphones(on) {
       if (ended()) return;
       headphones = on;
-      sync();
-    },
-    deviceChange() {
-      if (ended()) return;
-      headphones = false;
       sync();
     },
     presence: touch,

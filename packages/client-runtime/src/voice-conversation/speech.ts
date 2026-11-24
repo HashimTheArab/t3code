@@ -59,8 +59,7 @@ export function createSpeechQueue(
   const translate = deps.translate ?? mFallback;
   const played = new Set<string>();
   let queue: Item[] = [];
-  let playing: { readonly item: Item; readonly abort: AbortController; unwatch(): void } | null =
-    null;
+  let playing: { readonly item: Item; settle(): void } | null = null;
   let held = false;
   let voiceOff = false;
   let ended = false;
@@ -99,15 +98,17 @@ export function createSpeechQueue(
   function pump(): boolean {
     while (!ended && !held && playing === null && queue.length > 0) {
       const item = queue.shift()!;
-      if (item.kind === "announce" && deps.requestSummary(item.key) === undefined) continue;
       const abort = new AbortController();
-      const entry = { item, abort, unwatch: () => {} };
-      const settle = () => {
-        if (playing !== entry) return;
-        entry.unwatch();
-        abort.abort();
-        playing = null;
-        if (!pump()) deps.onChange();
+      let unwatch = () => {};
+      const entry = {
+        item,
+        settle() {
+          if (playing !== entry) return;
+          unwatch();
+          abort.abort();
+          playing = null;
+          if (!pump()) deps.onChange();
+        },
       };
       playing = entry;
       deps.onChange(); // a half-duplex microphone closes before the sound starts
@@ -118,8 +119,8 @@ export function createSpeechQueue(
         playing = null;
         continue;
       }
-      entry.unwatch = deps.timer(started.ms, settle);
-      started.promise.then(settle, settle);
+      unwatch = deps.timer(started.ms, entry.settle);
+      started.promise.then(entry.settle, entry.settle);
       return true;
     }
     return false;
@@ -127,12 +128,7 @@ export function createSpeechQueue(
 
   function stop() {
     queue = [];
-    const entry = playing;
-    if (entry === null) return;
-    entry.unwatch();
-    entry.abort.abort();
-    playing = null;
-    deps.onChange();
+    playing?.settle();
   }
 
   function replay(texts: ReadonlyArray<string>) {
@@ -189,8 +185,8 @@ export function createSpeechQueue(
       }
       pump();
     },
-    sent(id: string) {
-      if (once(`sent:${id}`)) queue.push({ kind: "cue", cue: "sent" });
+    sent() {
+      queue.push({ kind: "cue", cue: "sent" });
       pump();
     },
     /** Stop audio and barge-in: aborts the sound and drops everything queued. */
@@ -202,12 +198,7 @@ export function createSpeechQueue(
       voiceOff = off;
       if (!off) return;
       queue = queue.filter((item) => item.kind === "cue");
-      if (playing !== null && playing.item.kind !== "cue") {
-        const rest = queue;
-        stop();
-        queue = rest;
-        pump();
-      }
+      if (playing !== null && playing.item.kind !== "cue") playing.settle();
     },
     end() {
       ended = true;
