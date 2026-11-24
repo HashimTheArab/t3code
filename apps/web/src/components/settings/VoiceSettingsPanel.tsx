@@ -28,6 +28,7 @@ import {
   type SpeechBenchmarkTier,
   type SpeechCustomWords,
   type SpeechModelUnloadTimeout,
+  VOICE_CONVERSATION_AUTOMATIC,
   VOICE_CONVERSATION_CAPTIONS_ONLY,
   type VoiceConversationListen,
   type VoiceShortcutMode,
@@ -104,6 +105,7 @@ import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProviderPackageIcon } from "../chat/ProviderPackageIcon";
 import { TraitsPicker } from "../chat/TraitsPicker";
+import { ReasonedControl } from "../chat/VoiceConversationStrip";
 import { VoiceInputSetup } from "../chat/VoiceInputSetup";
 import { Badge } from "../ui/badge";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -193,7 +195,6 @@ const LISTEN_MODES: Record<VoiceConversationListen, { label: string; hint: strin
   },
 };
 const CONVERSATION_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
-const AUTOMATIC_VOICE = "";
 const UNLOAD_LABELS: Record<SpeechModelUnloadTimeout, string> = {
   never: msg("Never", { $context: "unload the speech model" }),
   immediately: msg("Immediately"),
@@ -1349,15 +1350,17 @@ function ConversationSettings() {
   useEffect(() => () => testing?.abort(), [testing]);
   const chosen = settings.voiceConversationVoice;
   const captionsOnly = chosen === VOICE_CONVERSATION_CAPTIONS_ONLY;
+  const automaticLabel = gt("Automatic", {
+    $context: "voice choice: best installed voice for the language",
+  });
   const chosenLabel =
-    chosen === AUTOMATIC_VOICE
-      ? gt("Automatic", { $context: "voice choice: best installed voice for the language" })
+    chosen === VOICE_CONVERSATION_AUTOMATIC
+      ? automaticLabel
       : captionsOnly
         ? gt("Captions only")
         : (voices.find((voice) => voice.voiceURI === chosen)?.name ??
           gt("Unavailable voice: the automatic one is used"));
   const testVoice = () => {
-    testing?.abort();
     const controller = new AbortController();
     setTesting(controller);
     const { rate, ...voice } = agentVoice();
@@ -1427,11 +1430,7 @@ function ConversationSettings() {
                 </SelectValue>
               </SelectTrigger>
               <SelectPopup align="end" alignItemWithTrigger={false}>
-                <SelectItem value={AUTOMATIC_VOICE}>
-                  {gt("Automatic", {
-                    $context: "voice choice: best installed voice for the language",
-                  })}
-                </SelectItem>
+                <SelectItem value={VOICE_CONVERSATION_AUTOMATIC}>{automaticLabel}</SelectItem>
                 <SelectItem value={VOICE_CONVERSATION_CAPTIONS_ONLY}>
                   {gt("Captions only")}
                 </SelectItem>
@@ -1445,32 +1444,24 @@ function ConversationSettings() {
                 ))}
               </SelectPopup>
             </Select>
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon-sm"
-                    aria-label={testing ? gt("Stop test voice") : gt("Test voice")}
-                    aria-disabled={captionsOnly || undefined}
-                    onClick={() => {
-                      if (testing) testing.abort();
-                      else if (!captionsOnly) testVoice();
-                    }}
-                  >
-                    {testing ? <SquareIcon /> : <PlayIcon />}
-                  </Button>
-                }
-              />
-              <TooltipPopup>
-                {captionsOnly
-                  ? gt("Captions only has no voice to test")
-                  : testing
-                    ? gt("Stop test voice")
-                    : gt("Test voice")}
-              </TooltipPopup>
-            </Tooltip>
+            <ReasonedControl
+              label={testing ? gt("Stop test voice") : gt("Test voice")}
+              reason={captionsOnly ? gt("Captions only has no voice to test") : null}
+              render={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon-sm"
+                  aria-label={testing ? gt("Stop test voice") : gt("Test voice")}
+                  onClick={() => {
+                    if (testing) testing.abort();
+                    else if (!captionsOnly) testVoice();
+                  }}
+                />
+              }
+            >
+              {testing ? <SquareIcon /> : <PlayIcon />}
+            </ReasonedControl>
           </div>
         }
       />

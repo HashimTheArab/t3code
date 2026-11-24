@@ -386,6 +386,7 @@ export type VoiceShortcutMode = typeof VoiceShortcutMode.Type;
 /** How a voice conversation opens utterances: on detected speech, or only while held. */
 export const VoiceConversationListen = Schema.Literals(["hands-free", "push-to-talk"]);
 export type VoiceConversationListen = typeof VoiceConversationListen.Type;
+export const VOICE_CONVERSATION_AUTOMATIC = ""; // the best installed voice for the language
 export const VOICE_CONVERSATION_CAPTIONS_ONLY = "none";
 export const VoiceConversationRate = Schema.Number.check(
   Schema.isBetween({ minimum: 0.5, maximum: 2 }),
@@ -590,8 +591,10 @@ export const ClientSettingsSchema = Schema.Struct({
   voiceConversationListen: VoiceConversationListen.pipe(
     Schema.withDecodingDefault(Effect.succeed("hands-free" as const)),
   ),
-  // An installed voice's id, "" for the best one for the language, or captions only.
-  voiceConversationVoice: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  // An installed voice's id, automatic or captions only.
+  voiceConversationVoice: Schema.String.pipe(
+    Schema.withDecodingDefault(Effect.succeed(VOICE_CONVERSATION_AUTOMATIC)),
+  ),
   voiceConversationRate: VoiceConversationRate.pipe(Schema.withDecodingDefault(Effect.succeed(1))),
   speechLanguage: SpeechLanguage.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
   speechTranslateToEnglish: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),

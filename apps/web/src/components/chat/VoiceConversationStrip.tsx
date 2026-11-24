@@ -186,7 +186,7 @@ export function VoiceConversationButton(props: {
 }
 
 /** A refused control stays focusable, so its tooltip and description can say why. */
-function ReasonedControl(props: {
+export function ReasonedControl(props: {
   readonly render: ReactElement;
   readonly label: string;
   readonly reason?: string | null;

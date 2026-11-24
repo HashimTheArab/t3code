@@ -35,6 +35,7 @@ import {
   type EnvironmentId,
   type ScopedThreadRef,
   type SpeechTranscriptionOptions,
+  VOICE_CONVERSATION_AUTOMATIC,
   VOICE_CONVERSATION_CAPTIONS_ONLY,
   type VoiceConversationListen,
 } from "@t3tools/contracts";
@@ -196,7 +197,10 @@ export function agentVoice() {
   const settings = getClientSettings();
   const { speechLanguage: language, voiceConversationVoice: voice } = settings;
   return {
-    id: voice === "" || voice === VOICE_CONVERSATION_CAPTIONS_ONLY ? null : voice,
+    id:
+      voice === VOICE_CONVERSATION_AUTOMATIC || voice === VOICE_CONVERSATION_CAPTIONS_ONLY
+        ? null
+        : voice,
     language: language === "auto" ? (preferredSpeechLanguages()[0] ?? "") : language,
     rate: settings.voiceConversationRate,
   };

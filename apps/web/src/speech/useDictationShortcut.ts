@@ -6,6 +6,7 @@ import { isCommandPaletteOpen } from "../commandPaletteBus";
 import { useClientSettings } from "../hooks/useSettings";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings";
 import { getTerminalFocusOwner } from "../lib/terminalFocus";
+import type { VoiceConversation } from "./useVoiceConversation";
 
 const HOLD_THRESHOLD_MS = 300;
 
@@ -42,7 +43,7 @@ type ShortcutInput = {
   /** Receives handlers that replay keys an outside editor relayed, as if typed here. */
   subscribeKeys?: (handlers: DictationKeyHandlers) => () => void;
   /** An open voice conversation: the chord holds to talk, whatever the shortcut mode. */
-  conversation?: { start(): boolean; release(): void; cancel(): void } | null;
+  conversation?: VoiceConversation["hold"] | null;
 };
 
 // Several editors can bind the chord; the busy one, then the focused one, then the untargeted one wins.
@@ -99,15 +100,13 @@ export function useDictationShortcut(input: ShortcutInput) {
     current.current = input;
   });
   const generation = useRef(0);
-  const pressed = useRef<{
-    generation: number;
-    code: string;
-    modifiers: string[];
-    startedAt: number;
-    mode: typeof mode;
-    starting: Promise<void>;
-    hold: NonNullable<ShortcutInput["conversation"]> | null;
-  } | null>(null);
+  const pressed = useRef<
+    | ({ generation: number; code: string; modifiers: string[] } & (
+        | { hold: VoiceConversation["hold"] }
+        | { hold?: never; startedAt: number; mode: typeof mode; starting: Promise<void> }
+      ))
+    | null
+  >(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- owns the window keyboard listeners and dictation target registry entry
   useEffect(() => {
@@ -167,22 +166,17 @@ export function useDictationShortcut(input: ShortcutInput) {
         },
       });
       if (command !== "composer.dictation") return;
+      const chord = () => ({
+        generation: generation.current,
+        code: event.code || event.key,
+        modifiers: ["Alt", "Control", "Meta", "Shift"].filter((key) => event.getModifierState(key)),
+      });
       const { conversation } = current.current;
       if (conversation) {
         event.preventDefault();
         event.stopPropagation();
         if (event.repeat || pressed.current !== null || !conversation.start()) return;
-        pressed.current = {
-          generation: generation.current,
-          code: event.code || event.key,
-          modifiers: ["Alt", "Control", "Meta", "Shift"].filter((key) =>
-            event.getModifierState(key),
-          ),
-          startedAt: performance.now(),
-          mode,
-          starting: Promise.resolve(),
-          hold: conversation,
-        };
+        pressed.current = { ...chord(), hold: conversation };
         return;
       }
       const canStart = speech.state.phase === "idle" || speech.state.phase === "error";
@@ -198,13 +192,10 @@ export function useDictationShortcut(input: ShortcutInput) {
         return;
       }
       pressed.current = {
-        generation: generation.current,
-        code: event.code || event.key,
-        modifiers: ["Alt", "Control", "Meta", "Shift"].filter((key) => event.getModifierState(key)),
+        ...chord(),
         startedAt: performance.now(),
         mode,
         starting: speech.start(),
-        hold: null,
       };
     };
     const onBlur = () => finish(null);
