@@ -120,6 +120,15 @@ export function voiceTiming(): {
   return { marks: [...timing.marks], noSpeech: timing.noSpeech };
 }
 
+// The strip's meter reads capture levels here, outside React state.
+const levelListeners = new Set<(rms: number) => void>();
+const subscribeLevel = (listener: (rms: number) => void) => {
+  levelListeners.add(listener);
+  return () => {
+    levelListeners.delete(listener);
+  };
+};
+
 type Capture = ReturnType<typeof createBrowserConversationCapture>;
 
 // An utterance's marks wait until its transcript; a no-speech end drops them for a count.
@@ -302,6 +311,9 @@ function openSession(input: SessionInput) {
     hasAudioConsent,
     onConsentChange: subscribeAudioGrant,
     onDeviceChange: () => controller?.headphones(false),
+    onLevel: (rms) => {
+      for (const listener of levelListeners) listener(rms);
+    },
     destination: (mode, signal) => {
       const transcriber = input.transcriber();
       return transcriber === null
@@ -456,6 +468,8 @@ export interface VoiceConversation {
   readonly availability: string | null;
   readonly state: ConversationState | null;
   readonly sends: ReadonlyArray<SpokenSendItem>;
+  /** How many spoken sends on the thread were confirmed, ever. */
+  readonly sentCount: number;
   /** A send may still reach the thread, so a queued edit must not open. */
   readonly sending: boolean;
   /** Why Resume would be refused while a held pause lasts. */
@@ -469,6 +483,12 @@ export interface VoiceConversation {
   /** The composer's Stop: also drops everything voice has not yet sent. */
   readonly stop: () => void;
   readonly headphones: (on: boolean) => void;
+  readonly mute: (on: boolean) => void;
+  /** Taps on our audio; none of them dispatches a command. */
+  readonly audio: ConversationController["speech"];
+  /** Raw microphone RMS per capture frame, for a meter drawn outside React. */
+  readonly subscribeLevel: (listener: (rms: number) => void) => () => void;
+  readonly timing: typeof voiceTiming;
   readonly dismiss: (id: string) => void;
   /** An unsent transcript's text for the composer, or null. */
   readonly take: (id: string) => string | null;
@@ -506,6 +526,7 @@ export function useVoiceConversation(input: {
     connectedSession,
   );
   const sends = useSyncExternalStore(ledger.subscribe, () => ledger.items(threadId));
+  const sentCount = useSyncExternalStore(ledger.subscribe, () => ledger.sent(threadId));
   const [state, setState] = useState<ConversationState | null>(null);
   const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
   const sessionRef = useRef<VoiceSession | null>(null);
@@ -624,6 +645,7 @@ export function useVoiceConversation(input: {
     availability,
     state,
     sends,
+    sentCount,
     sending: sends.some(unresolved),
     resumeBlocked,
     captionsNotice,
@@ -662,6 +684,15 @@ export function useVoiceConversation(input: {
     },
     stop: () => sessionRef.current?.controller?.stop(),
     headphones: (on) => sessionRef.current?.controller?.headphones(on),
+    mute: (on) => sessionRef.current?.controller?.mute(on),
+    audio: {
+      stop: () => sessionRef.current?.controller?.speech.stop(),
+      repeat: () => sessionRef.current?.controller?.speech.repeat(),
+      readMore: () => sessionRef.current?.controller?.speech.readMore(),
+      voiceOff: (off) => sessionRef.current?.controller?.speech.voiceOff(off),
+    },
+    subscribeLevel,
+    timing: voiceTiming,
     dismiss: (id) => ledger.dismiss(id),
     take: (id) => ledger.take(id),
   };

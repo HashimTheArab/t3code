@@ -398,6 +398,7 @@ export function createBrowserConversationCapture(input: {
   readonly fallbackEndpoint?: (fromSample: number, floorDb: number) => FallbackEndpoint;
   /** The controller's monotonic clock in milliseconds; ticks and onsets are stamped on it. */
   readonly now?: () => number;
+  readonly onLevel?: (rms: number) => void; // each frame's raw RMS, gated or not
 }) {
   const now = input.now ?? (() => performance.now());
   const fallbackEndpoint =
@@ -434,6 +435,7 @@ export function createBrowserConversationCapture(input: {
         return;
       case "tick": {
         open.listener.frame(open.atOf(message.sample + message.samples));
+        input.onLevel?.(message.rms);
         const live = message.live && message.gen === gen;
         if (live) {
           if (energy.push(message) > ENERGY_FRAMES) energy.shift();
