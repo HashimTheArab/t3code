@@ -53,7 +53,6 @@ class ListenCapture extends AudioWorkletProcessor {
   private deliverFrom = 0;
   private endAt: number | null = null; // a pending `end` waits for this sample
   private deliveredEnd = 0;
-  private frameStart = 0;
   private frameLength = 0;
   private frameEnergy = 0;
   private originSent = false;
@@ -145,13 +144,12 @@ class ListenCapture extends AudioWorkletProcessor {
     if (this.frameLength === 0) return;
     this.post({
       t: "tick",
-      sample: this.frameStart,
+      sample: this.count - this.frameLength,
       samples: this.frameLength,
       rms: Math.sqrt(this.frameEnergy / this.frameLength),
       gen: this.gen,
       live: this.gateOpen && this.mode !== "sealed",
     });
-    this.frameStart = this.count;
     this.frameLength = 0;
     this.frameEnergy = 0;
   }
