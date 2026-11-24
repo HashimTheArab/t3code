@@ -31,6 +31,7 @@ import {
   playNotificationSound,
   setNotificationBadge,
   threadNotificationTag,
+  threadSoundsHeld,
   unlockNotificationAudio,
 } from "../threadNotifications";
 import { resolveBackgroundThreadRequest } from "./backgroundThreadAnnouncement";
@@ -157,8 +158,11 @@ export function startThreadNotifications(
                 ? m(msg("Guest request"))
                 : m(msg("Input needed"));
     if (hasNotificationSound(mode)) {
-      void playNotificationSound(kind, () =>
-        hasNotificationSound(getClientSettings().notificationMode),
+      void playNotificationSound(
+        kind,
+        () =>
+          hasNotificationSound(getClientSettings().notificationMode) &&
+          !threadSoundsHeld({ environmentId, threadId: thread.id }),
       );
     }
     if (

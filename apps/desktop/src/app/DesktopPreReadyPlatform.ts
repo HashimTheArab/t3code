@@ -164,6 +164,8 @@ export const make = Effect.gen(function* () {
       if (linux.passwordStore !== null && linuxPasswordStoreCommandLine === null) {
         Electron.app.commandLine.appendSwitch("password-store", linux.passwordStore);
       }
+      // Chromium's Linux speechSynthesis connects to speech-dispatcher only behind this switch.
+      Electron.app.commandLine.appendSwitch("enable-speech-dispatcher");
       // Chromium keeps only the last --disable-features value, so pass the merged list.
       const disableFeatures = DesktopEarlyElectronStartup.resolveLinuxDisableFeaturesSwitch({
         env: process.env,
