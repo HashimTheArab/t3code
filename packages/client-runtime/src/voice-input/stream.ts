@@ -3,6 +3,8 @@ import { msg } from "gt-i18n";
 import { translatableError, translatableMessage } from "../errors/translatable.ts";
 import { VoiceTranscriptionError } from "./transcription.ts";
 import {
+  type CloudSpeechModelId,
+  type CloudSpeechProvider,
   SPEECH_STREAM_MAX_CHUNK_BYTES,
   SPEECH_STREAM_MAX_QUEUED_BYTES,
   SpeechStreamEvent,
@@ -25,6 +27,11 @@ export interface SpeechStreamEndpointing {
   }) => void;
   readonly onNoSpeech: () => void;
   readonly onEndpointingLost: () => void;
+  /**
+   * Sends the utterance to this vendor, only when `finish()` is called; until then a cancel
+   * uploads nothing. `canSend` must then require the cloud grant.
+   */
+  readonly cloud?: { readonly provider: CloudSpeechProvider; readonly model?: CloudSpeechModelId };
 }
 
 /** Audio stays bounded while the environment acknowledges a small send window. */
@@ -39,6 +46,7 @@ export function openSpeechStream(input: {
   readonly createSocket?: (url: string) => WebSocket;
 }) {
   const endpointing = input.endpointing;
+  const cloud = endpointing?.cloud;
   input.signal.throwIfAborted();
   const socket = (input.createSocket ?? ((url) => new WebSocket(url)))(input.url);
   let resolveFinal!: (text: string) => void;
@@ -78,12 +86,13 @@ export function openSpeechStream(input: {
     clearTimeout(timer);
     timer = setTimeout(
       () => fail(translatableError(msg("Live transcription stopped responding."))),
-      120_000,
+      // Outlasts the environment's two-minute vendor timeout so its error arrives first.
+      cloud ? 130_000 : 120_000,
     );
   };
   const abort = () => fail(translatableError(msg("Voice transcription was cancelled.")), false);
   const pump = () => {
-    if (!isReady || closed || finishSent || endpointed) return;
+    if (!isReady || closed || finishSent || (endpointed && !cloud)) return;
     if (!input.canSend()) return fail(translatableError(msg("Voice consent was revoked.")));
     while (inFlight.length < 2 && queue.length) {
       const chunk = queue.shift()!;
@@ -107,6 +116,7 @@ export function openSpeechStream(input: {
           type: "start",
           options: input.options,
           ...(endpointing ? { endpointing: true } : {}),
+          ...(cloud ? { cloud } : {}),
         }),
       );
   });
@@ -118,6 +128,9 @@ export function openSpeechStream(input: {
       switch (message.type) {
         case "ready":
           if (isReady) throw translatableError(msg("Unexpected speech stream response."));
+          // A server that ignored `cloud` would transcribe locally.
+          if (cloud && message.cloud !== true)
+            throw translatableError(msg("Unexpected speech stream response."));
           isReady = true;
           clearTimeout(timer);
           // An older server omits the field.
@@ -157,7 +170,7 @@ export function openSpeechStream(input: {
           endpointing.onEndpointingLost();
           break;
         case "finished":
-          if (!finishSent && !endpointed)
+          if (!finishSent && (cloud || !endpointed))
             throw translatableError(msg("Unexpected speech stream response."));
           closed = true;
           cleanup();

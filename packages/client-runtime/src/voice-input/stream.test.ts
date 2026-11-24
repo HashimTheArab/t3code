@@ -96,7 +96,16 @@ it.each(["cancel", "revoke"])("does not send queued frames after %s", async (act
   await expect(stream.finish()).rejects.toThrow(action === "cancel" ? "cancelled" : "revoked");
 });
 
-function converse(bufferedAudio?: Float32Array) {
+const router = { provider: "openrouter", model: "acme/transcribe-1" } as const;
+
+function converse(
+  bufferedAudio?: Float32Array,
+  overrides: {
+    readonly cloud?: typeof router;
+    readonly canSend?: () => boolean;
+    readonly onEndpoint?: () => void;
+  } = {},
+) {
   const socket = new TestSocket();
   const calls: unknown[][] = [];
   const onText = vi.fn();
@@ -108,15 +117,16 @@ function converse(bufferedAudio?: Float32Array) {
     url: "wss://environment.test/ws/voice",
     options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
     signal: new AbortController().signal,
-    canSend: () => true,
+    canSend: overrides.canSend ?? (() => true),
     onText,
     onError: vi.fn(),
     endpointing: {
       onReady: record("ready"),
       onSpeechStart: record("speech-start"),
-      onEndpoint: record("endpoint"),
+      onEndpoint: overrides.onEndpoint ?? record("endpoint"),
       onNoSpeech: record("no-speech"),
       onEndpointingLost: record("endpointing-lost"),
+      ...(overrides.cloud ? { cloud: overrides.cloud } : {}),
     },
     createSocket: () => socket as unknown as WebSocket,
   });
@@ -125,6 +135,7 @@ function converse(bufferedAudio?: Float32Array) {
     type: "start",
     options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
     endpointing: true,
+    ...(overrides.cloud ? { cloud: overrides.cloud } : {}),
   });
   if (bufferedAudio) stream.feed(bufferedAudio);
   return { socket, calls, onText, stream };
@@ -185,6 +196,52 @@ it("sends no finish when cancelled after no speech", async () => {
   expect(socket.closed).toBe(true);
 });
 
+const finishes = (socket: TestSocket) =>
+  socket.sent.filter((frame) => frame === '{"type":"finish"}').length;
+
+it("refuses a ready that does not confirm cloud transcription before sending audio", async () => {
+  const { socket, calls, stream } = converse(new Float32Array([0.1]), { cloud: router });
+  socket.receive({ type: "ready", endpointing: true });
+  await expect(stream.finish()).rejects.toThrow("Unexpected speech stream response.");
+  expect(socket.sent).toEqual([]);
+  expect(calls).toEqual([]);
+});
+
+it("uploads a cloud utterance only when finish is called after the endpoint", async () => {
+  const { socket, stream } = converse(new Float32Array([0.1]), { cloud: router });
+  socket.receive({ type: "ready", endpointing: true, cloud: true });
+  socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
+  socket.receive({ type: "update", revision: 1, text: null });
+  expect(finishes(socket)).toBe(0);
+  const final = stream.finish();
+  expect(socket.sent.at(-1)).toBe('{"type":"finish"}');
+  // A finished before the finish frame would be a server uploading on its own.
+  socket.receive({ type: "finished", text: "hello" });
+  await expect(final).resolves.toBe("hello");
+  expect(finishes(socket)).toBe(1);
+});
+
+it.each([
+  { case: "cancelled inside the endpoint callback", revoke: false },
+  { case: "its consent is revoked after the endpoint", revoke: true },
+])("sends no cloud finish when $case", async ({ revoke }) => {
+  let allowed = true;
+  let cancel = () => {};
+  const { socket, stream } = converse(new Float32Array([0.1]), {
+    cloud: router,
+    canSend: () => allowed,
+    onEndpoint: () => (revoke ? (allowed = false) : cancel()),
+  });
+  cancel = stream.cancel;
+  socket.receive({ type: "ready", endpointing: true, cloud: true });
+  socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
+  const final = stream.finish();
+  socket.receive({ type: "update", revision: 1, text: null });
+  await expect(final).rejects.toThrow(revoke ? "revoked" : "cancelled");
+  expect(finishes(socket)).toBe(0);
+  expect(socket.closed).toBe(true);
+});
+
 it("rejects endpointing events on a dictation stream", async () => {
   const refused = refuse({ type: "endpoint", endSample: 0, voicedMs: 0 });
   await expect(refused.error).resolves.toMatchObject({
@@ -210,6 +267,14 @@ it("fails on disconnect and times out stalled inference", async () => {
     third.socket.receive({ type: "update", revision: 1, text: null });
     await vi.advanceTimersByTimeAsync(120_000);
     await expect(third.stream.finish()).rejects.toThrow("stopped responding");
+    const cloud = converse(undefined, { cloud: router });
+    cloud.socket.receive({ type: "ready", endpointing: true, cloud: true });
+    const uploading = cloud.stream.finish();
+    expect(finishes(cloud.socket)).toBe(1);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(cloud.socket.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(uploading).rejects.toThrow("stopped responding");
   } finally {
     vi.useRealTimers();
   }
