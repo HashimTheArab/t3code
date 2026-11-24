@@ -101,7 +101,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   const transcribeUtterance = Effect.fn("speech.transcribeUtterance")(
     function* (utterance: SpeechService.EndpointingStream) {
       yield* finished(
-        yield* utterance.finish.pipe(Effect.ensuring(Effect.sync(() => (terminal = undefined)))),
+        yield* utterance.finish().pipe(Effect.ensuring(Effect.sync(() => (terminal = undefined)))),
       );
     },
     answer,
@@ -150,9 +150,9 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
         }
         // After an endpoint the utterance is already being transcribed.
         if (endpointed) return;
-        const active = stream ?? conversation;
-        if (!active) return yield* fail("Start speech transcription before finishing.");
-        yield* finished(yield* active.finish);
+        if (conversation) return yield* finished(yield* conversation.finish(command.endSample));
+        if (!stream) return yield* fail("Start speech transcription before finishing.");
+        yield* finished(yield* stream.finish);
       } else {
         if (data.byteLength > SPEECH_STREAM_MAX_CHUNK_BYTES)
           return yield* fail("Speech audio chunk is too large.");

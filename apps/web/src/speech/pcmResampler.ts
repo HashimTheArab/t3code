@@ -28,9 +28,15 @@ export class PcmResampler {
   }
 
   push(samples: Float32Array): Float32Array {
-    const output: number[] = [];
-    for (const sample of samples) {
-      this.history[this.position] = sample;
+    const output = new Float32Array(samples.length + 1);
+    return output.subarray(0, this.pushInto(samples, samples.length, output));
+  }
+
+  /** Writes the first `length` input samples' output into `output` and returns how many it wrote. */
+  pushInto(samples: Float32Array, length: number, output: Float32Array): number {
+    let written = 0;
+    for (let i = 0; i < length; i++) {
+      this.history[this.position] = samples[i]!;
       this.phase += 1;
       if (this.phase >= this.ratio) {
         this.phase -= this.ratio;
@@ -39,11 +45,16 @@ export class PcmResampler {
           const index = (this.position - tap + this.history.length) % this.history.length;
           value += this.history[index]! * this.coefficients[tap]!;
         }
-        output.push(Math.max(-1, Math.min(1, value)));
+        output[written++] = Math.max(-1, Math.min(1, value));
       }
       this.position = (this.position + 1) % this.history.length;
     }
-    return Float32Array.from(output);
+    return written;
+  }
+
+  /** Forgets earlier input so none of it reaches later output; the sample phase continues. */
+  clearHistory(): void {
+    this.history.fill(0);
   }
 
   flush(): Float32Array {

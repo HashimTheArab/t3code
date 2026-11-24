@@ -141,11 +141,59 @@ function converse(
   return { socket, calls, onText, stream };
 }
 
-it("reports an older server's ready as no endpointing before sending buffered audio", () => {
+it("sends no audio to a server that predates endpointing, and drains for one without Silero", async () => {
+  const legacy = converse(new Float32Array([0.1]));
+  legacy.socket.receive({ type: "ready" });
+  expect(legacy.socket.sent).toEqual([]);
+  expect(legacy.calls).toEqual([]);
+  await expect(legacy.stream.finish()).rejects.toMatchObject({
+    code: "unavailable",
+    message: "This environment cannot transcribe conversations.",
+  });
+
   const { socket, calls } = converse(new Float32Array([0.1]));
-  socket.receive({ type: "ready" });
+  socket.receive({ type: "ready", endpointing: false });
   expect(calls).toEqual([["ready", false, 0]]);
   expect(socket.sent).toHaveLength(1);
+});
+
+it("sends conversation audio in 100 ms chunks; dictation still merges a second", () => {
+  const { socket } = converse(new Float32Array(16_000));
+  socket.receive({ type: "ready", endpointing: true });
+  expect(socket.sent.map((frame) => (frame as Uint8Array).byteLength)).toEqual([6_400, 6_400]);
+
+  const dictation = connect(new Float32Array(16_000));
+  expect(dictation.socket.sent.map((frame) => (frame as Uint8Array).byteLength)).toEqual([
+    SPEECH_STREAM_MAX_CHUNK_BYTES,
+  ]);
+});
+
+it("checks consent before each send, so a grant lost mid-pump stops the next chunk", async () => {
+  let checks = 0;
+  const { socket, stream } = converse(new Float32Array(3_200), { canSend: () => ++checks < 4 });
+  socket.receive({ type: "ready", endpointing: true });
+  expect(socket.sent).toHaveLength(1);
+  expect(socket.closed).toBe(true);
+  await expect(stream.finish()).rejects.toThrow("revoked");
+});
+
+it("trimming drops queued audio past a sample but keeps what was sent", async () => {
+  const { socket, stream } = converse(new Float32Array(1_600 * 4).map((_, i) => i));
+  socket.receive({ type: "ready", endpointing: false });
+  expect(socket.sent).toHaveLength(2);
+  stream.trim(1_600 * 2 + 100);
+  const final = stream.finish();
+  socket.receive({ type: "update", revision: 1, text: null });
+  socket.receive({ type: "update", revision: 2, text: null });
+  socket.receive({ type: "update", revision: 3, text: null });
+  const audio = socket.sent.filter((frame) => typeof frame !== "string") as Uint8Array[];
+  const samples = audio.flatMap((frame) => [...new Float32Array(frame.slice().buffer)]);
+  expect(samples).toHaveLength(1_600 * 2 + 100);
+  expect(samples.at(-1)).toBe(1_600 * 2 + 99);
+  expect(stream.dispatched()).toBe(true);
+  expect(socket.sent.at(-1)).toBe('{"type":"finish"}');
+  socket.receive({ type: "finished", text: "hello" });
+  await expect(final).resolves.toBe("hello");
 });
 
 it("delivers endpointing events and drops unsent audio before the endpoint callback", async () => {
@@ -194,6 +242,18 @@ it("sends no finish when cancelled after no speech", async () => {
   await expect(stream.finish()).rejects.toThrow("cancelled");
   expect(socket.sent.filter((frame) => typeof frame === "string")).toEqual([]);
   expect(socket.closed).toBe(true);
+});
+
+it("a finish through a client-chosen end names that sample, and closed settles with the socket", async () => {
+  const { socket, stream } = converse(new Float32Array([0.1, 0.2]));
+  socket.receive({ type: "ready", endpointing: true });
+  socket.receive({ type: "endpointing-lost" });
+  socket.receive({ type: "update", revision: 1, text: null });
+  const final = stream.finishThrough(1);
+  expect(socket.sent.at(-1)).toBe('{"type":"finish","endSample":1}');
+  socket.receive({ type: "finished", text: "first" });
+  await expect(final).resolves.toBe("first");
+  await stream.closed;
 });
 
 const finishes = (socket: TestSocket) =>

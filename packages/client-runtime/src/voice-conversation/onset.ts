@@ -23,6 +23,8 @@ export interface OnsetGate {
   push(frame: EnergyFrame): Onset | null;
   /** Opens again on speech in frames pushed after this call. */
   rearm(): void;
+  /** Forgets speech heard so far, keeping the adapted floor: frames before it never open the gate. */
+  reset(): void;
 }
 
 const WINDOW_MS = 150;
@@ -77,6 +79,9 @@ export function createOnsetGate(sampleRate: number): OnsetGate {
     },
     rearm() {
       armed = true;
+    },
+    reset() {
+      voiced = [];
     },
   };
 }

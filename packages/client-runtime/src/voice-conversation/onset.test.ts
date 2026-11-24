@@ -29,11 +29,17 @@ function energyFrames(
   return frames;
 }
 
-// Each onset with the end sample of the frame that reported it; `rearmAt` re-arms before a frame.
-function run(gate: OnsetGate, frames: ReadonlyArray<EnergyFrame>, rearmAt: number[] = []) {
+// Each onset with the end sample of the frame that reported it; `rearmAt` and `resetAt` act before a frame.
+function run(
+  gate: OnsetGate,
+  frames: ReadonlyArray<EnergyFrame>,
+  rearmAt: number[] = [],
+  resetAt: number[] = [],
+) {
   const opened = [];
   for (const frame of frames) {
     if (rearmAt.includes(frame.sample)) gate.rearm();
+    if (resetAt.includes(frame.sample)) gate.reset();
     const onset = gate.push(frame);
     if (onset) opened.push({ ...onset, atSample: frame.sample + frame.samples });
   }
@@ -116,6 +122,18 @@ describe.each([10, 20])("onset gate with %i ms frames", (frameMs) => {
     expect(run(gate(), signal, [at(4000)]).map(({ onsetSample }) => onsetSample)).toEqual([
       at(1000),
       at(5000),
+    ]);
+  });
+
+  it("a reset drops a half-heard burst and keeps the floor adapted to steady noise", () => {
+    const burst = frames(speech([[2000, 2800]], 4000));
+    const [opened] = run(gate(), burst, [], [at(2080)]);
+    expect(opened!.onsetSample).toBeGreaterThanOrEqual(at(2080));
+
+    // The fan opens the gate once at its start; re-armed and reset later, it stays closed.
+    const fan = frames(render(5000, (seconds, noise) => room(noise) + 0.02 * noise()));
+    expect(run(gate(), fan, [at(3000)], [at(3000)]).map(({ onsetSample }) => onsetSample)).toEqual([
+      CLOCK_START,
     ]);
   });
 

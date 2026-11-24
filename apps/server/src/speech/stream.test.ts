@@ -915,6 +915,24 @@ it.live.each([
   ),
 );
 
+it.live("transcribes only up to a finish's end sample once Silero is lost", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      holdVadFeed = () => Promise.reject(new Error("Silero failed"));
+      const session = yield* route.pair;
+      const a = route.connect(yield* session.url, true);
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
+      a.socket.send(speech);
+      a.socket.send(endpointChunk);
+      a.socket.send(JSON.stringify({ type: "finish", endSample: speech.length + 512 }));
+      const events = [];
+      for (let index = 0; index < 4; index++) events.push(yield* wait(a.next()));
+      expect(events.at(-1)).toEqual({ type: "finished", text: "utterance" });
+      expect(transcribed()).toEqual([{ pcm: joined(speech, samples(512, 0)), vadPath: undefined }]);
+    }),
+  ),
+);
+
 it.effect("drops a Silero request that never settles and finishes over all audio", () =>
   Effect.gen(function* () {
     const hung = Promise.withResolvers<void>();

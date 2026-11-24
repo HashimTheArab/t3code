@@ -42,14 +42,18 @@ export interface ConversationCapture {
    * Resolves once the microphone is granted, after any permission prompt; rejects if it cannot open.
    */
   open(
-    listener: { onset(onset: StampedOnset): void; frame(): void },
+    listener: {
+      onset(onset: StampedOnset): void;
+      /** `at`: capture time of the frame's end, so a backlog of late frames proves nothing. */
+      frame(at: number): void;
+    },
     options: { readonly gated: boolean },
   ): Promise<void>;
   /** Settles once the microphone is released. */
   close(): Promise<void>;
   /** Gated audio never reaches a pre-roll or a transcriber; closing also drops the pre-roll. */
   setGate(open: boolean): void;
-  /** Audio captured so far never enters a later pre-roll. */
+  /** Audio captured so far never enters a later pre-roll; ends the capture pause an utterance's end began. */
   cut(): void;
   rearm(): void;
 }
@@ -74,9 +78,8 @@ export interface UtteranceTranscript {
 }
 
 export interface UtteranceListener {
-  /** Speech confirmed: the server's speech-start, or the fallback endpoint's sustained onset. */
-  speechStart(): void;
-  text(preview: string): void;
+  /** Speech confirmed by the server's Silero, or by the fallback endpoint's sustained onset. */
+  speechStart(by: "server" | "fallback"): void;
   endpoint(endpoint: { readonly endSample: number; readonly voicedMs: number }): void;
   noSpeech(): void;
   capped(at: { readonly endSample: number }): void; // terminal: `maxMs` reached
@@ -86,8 +89,12 @@ export interface UtteranceListener {
 /** One utterance's audio on its way to the single transcription destination. */
 export interface Utterance {
   stream(): Promise<"ok" | "busy">;
-  /** No audio after the cut reaches the text; settles once the destination is released. */
-  end(cut: UtteranceCut): Promise<UtteranceTranscript>;
+  /** Stops capture at the cut at once, even before the destination accepted; idempotent. */
+  seal(cut: UtteranceCut): void;
+  /** Transcribes through the sealed cut; settles once the destination is released. */
+  end(): Promise<UtteranceTranscript>;
+  /** The user muted: true when it withdrew, before its audio reached the transcriber. */
+  mute(): boolean;
   cancel(): void;
 }
 
@@ -115,6 +122,8 @@ export interface ConversationState {
   } | null;
   readonly headphones: boolean; // declared for this conversation: duplex
   readonly speech: SpeechState;
+  /** The last utterance's text, set once its single transcription returned, sent or dropped. */
+  readonly transcript: { readonly text: string; readonly seq: number } | null;
   readonly notice: {
     readonly kind: "didnt-catch-that" | UtteranceDropReason;
     readonly seq: number;
@@ -127,8 +136,6 @@ export interface ConversationControllerDeps {
   readonly capture: ConversationCapture;
   readonly utterances: {
     open(start: UtteranceStart, listener: UtteranceListener): Utterance;
-    /** Prepares the destination's model and endpointer; utterances stream only after it settles. */
-    warm(): Promise<void>;
   };
   readonly ledger: SpokenSendLedger;
   readonly speech: SpeechDeps;
@@ -170,7 +177,10 @@ export interface ConversationController {
   /** Leaves standby or a pause; settles once capture reopened or could not. */
   resume(): Promise<void>;
   readonly hold: {
-    /** False while an utterance is open, capture is gated or closed, or the user muted it. */
+    /**
+     * False while an utterance is open, capture is gated, closed or has not delivered its first
+     * frame, or the user muted it.
+     */
     start(): boolean;
     release(): void;
     cancel(): void;
@@ -185,7 +195,7 @@ interface Current {
   utterance: Utterance | null;
   stage: "hearing" | "transcribing";
   heard: boolean;
-  preview: string;
+  confirmed: boolean; // by Silero: only its speech-start outweighs a fallback's voiced estimate
   released: boolean; // held only: a sealed hold's text waits for release
   endSample: number | null; // set once an endpoint or cap bounds the audio
   transcript: UtteranceTranscript | null;
@@ -239,7 +249,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   let floorAt = deps.now(); // onsets captured before it never start an utterance
   let cutoff = -Infinity; // the last utterance's end sample
   let armed = true;
-  let warming: Promise<void> | null = null;
   let lastFrame = 0;
   let framed = false; // the open capture delivered a frame
   let lastPresence = 0;
@@ -248,6 +257,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   let stopPresence: (() => void) | null = null;
   let stopFrames: (() => void) | null = null;
   let notice: ConversationState["notice"] = null;
+  let transcript: ConversationState["transcript"] = null;
   let lastState = "";
   const speech = createSpeechQueue({
     ...deps.speech,
@@ -267,8 +277,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   const listening = () => session !== null && !muted && gateReasons().length === 0;
   const echoGated = () => !headphones && (speech.playing || echoTail !== null);
   const handsFree = () => listening() && phase.kind === "open" && !echoGated();
+  // A first frame proves the capture can take a hold's start and release.
   const holdable = () =>
     listening() &&
+    framed &&
     current === null &&
     (phase.kind === "open" || (phase.kind === "paused" && phase.reason === "stopped"));
   // Nothing runs, plays, waits or is queued.
@@ -303,7 +315,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   }
 
   function emit() {
-    const shown = current && (current.mode === "held" || current.heard) ? current : null;
+    const shown =
+      current && (current.mode === "held" || current.heard || current.stage === "transcribing")
+        ? current
+        : null;
     const state: ConversationState = {
       status: status(shown),
       gate: ended()
@@ -315,10 +330,11 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       utterance: shown && {
         mode: shown.mode,
         phase: shown.stage,
-        text: shown.transcript?.text ?? shown.preview,
+        text: shown.transcript?.text ?? "",
       },
       headphones,
       speech: speech.state(),
+      transcript,
       notice,
     };
     const snapshot = JSON.stringify(state);
@@ -369,22 +385,25 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     emit();
   }
 
+  // Capture paused at the utterance's end; the cut resumes it with nothing from before.
+  function release() {
+    floorAt = deps.now();
+    if (session) capture.cut();
+  }
+
   function close(entry: Current, cancel: boolean, didntCatch = false) {
     if (current !== entry) return;
     current = null;
     if (cancel) entry.utterance?.cancel();
+    release(); // before the ledger's change can re-arm
     if (didntCatch) show("didnt-catch-that");
     entry.slot.drop();
     sync();
   }
 
-  // Without an end sample, none of the audio so far may reach the next utterance.
   function abandon(entry: Current, cancel: boolean, didntCatch: boolean) {
     if (current !== entry) return;
-    if (entry.endSample === null) {
-      floorAt = deps.now();
-      capture.cut();
-    } else cutoff = Math.max(cutoff, entry.endSample);
+    if (entry.endSample !== null) cutoff = Math.max(cutoff, entry.endSample);
     close(entry, cancel, didntCatch);
   }
 
@@ -394,15 +413,16 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     if (entry.stage !== "hearing" || entry.utterance === null) return;
     entry.stage = "transcribing";
     if ("sample" in cut) entry.endSample = cut.sample;
+    entry.utterance.seal(cut);
     emit();
-    // The destination seals only a stream it accepted, after warm-up and any busy retries.
+    // The destination transcribes only a stream it accepted, after any busy retries.
     void entry.accepted.promise.then(() => {
-      if (current === entry) seal(entry, cut);
+      if (current === entry) transcribe(entry);
     });
   }
 
-  function seal(entry: Current, cut: UtteranceCut) {
-    entry.utterance!.end(cut).then(
+  function transcribe(entry: Current) {
+    entry.utterance!.end().then(
       (transcript) => {
         if (current !== entry) return;
         cutoff = Math.max(cutoff, transcript.endSample);
@@ -414,16 +434,18 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     );
   }
 
-  function handOff(entry: Current, transcript: UtteranceTranscript) {
+  function handOff(entry: Current, result: UtteranceTranscript) {
     current = null;
-    const text = transcript.text.trim().replace(/^\/+/, "").trim();
+    release();
+    const text = result.text.trim().replace(/^\/+/, "").trim();
+    transcript = { text, seq: (transcript?.seq ?? 0) + 1 };
     const reason: UtteranceDropReason | null = !hasWords(text)
       ? "empty"
       : isCancelPhrase(text)
         ? "cancel-phrase"
         : entry.mode === "hands-free" &&
             isTranscriptionHallucination(text, {
-              transcript: transcript.language,
+              transcript: result.language,
               ui: deps.uiLocale(),
             })
           ? "hallucination"
@@ -450,7 +472,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
           if (current === entry) stream(entry, retries + 1);
         });
       },
-      () => failed(entry),
+      // A failed attempt may still hold the audio it staged and its consent subscription.
+      () => abandon(entry, true, entry.heard),
     );
   }
 
@@ -465,7 +488,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       utterance: null,
       stage: "hearing",
       heard: mode === "held",
-      preview: "",
+      confirmed: false,
       released: false,
       endSample: null,
       transcript: null,
@@ -473,22 +496,21 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       bargeIn: speech.playing ? speech.interruption() : null,
     };
     current = entry;
+    // A hold from a closed gate opens it before its audio is asked for.
+    sync();
     entry.utterance = deps.utterances.open(start, {
-      speechStart() {
+      speechStart(by) {
         if (current !== entry) return;
         entry.heard = true;
+        if (by === "server") entry.confirmed = true;
         // Only set in duplex: half-duplex capture is closed while anything plays.
         entry.bargeIn?.();
         emit();
       },
-      text(preview) {
-        if (current !== entry) return;
-        entry.preview = preview;
-        emit();
-      },
       endpoint({ endSample, voicedMs }) {
         if (current !== entry || mode === "held" || entry.stage !== "hearing") return;
-        if (voicedMs >= MIN_VOICED_MS) {
+        // Silero's confirmation outlives a fallback that took over after it.
+        if (entry.confirmed || voicedMs >= MIN_VOICED_MS) {
           entry.heard = true;
           return finish(entry, { sample: endSample });
         }
@@ -507,41 +529,19 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       },
       failed: () => failed(entry),
     });
-    // Behind warm() in the destination's order, so the first utterance never meets a download.
-    const go = () => {
-      if (current === entry) stream(entry, 0);
-    };
-    if (warming) warming.then(go, go);
-    else go();
+    stream(entry, 0);
     sync();
   }
 
   // Drops the open utterance; audio captured so far never reaches a later one.
   function dropCurrent() {
-    const entry = current;
-    floorAt = deps.now();
-    if (session) capture.cut();
-    if (entry) close(entry, entry.transcript === null);
+    if (current) close(current, current.transcript === null);
+    else release();
   }
 
   function touch() {
     lastPresence = deps.now();
     sends = 0;
-  }
-
-  // A warm-up that cannot even start must not hold up the first utterance.
-  function warm() {
-    let warmed: Promise<void>;
-    try {
-      warmed = deps.utterances.warm();
-    } catch {
-      return;
-    }
-    const settled = () => {
-      if (warming === warmed) warming = null;
-    };
-    warming = warmed;
-    warmed.then(settled, settled);
   }
 
   const lost = () => shut({ kind: "paused", reason: "microphone-lost" });
@@ -566,7 +566,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       () => shut({ kind: "standby", reason: "presence" }),
     );
     framed = false;
-    warm();
     gateOpen = handsFree();
     let opened: Promise<void>;
     try {
@@ -592,7 +591,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     const token = session;
     session = null;
     gateOpen = false;
-    warming = null;
     for (const stop of [stopIdle, stopPresence, stopFrames]) stop?.();
     stopIdle = stopPresence = stopFrames = null;
     return token;
@@ -636,9 +634,9 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         maxMs: HANDS_FREE_CAP_MS,
       });
     },
-    frame() {
+    frame(at: number) {
       if (session === null) return;
-      lastFrame = deps.now();
+      lastFrame = Math.max(lastFrame, at);
       if (framed) return;
       framed = true;
       stopFrames?.();
@@ -685,6 +683,12 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
     mute(next) {
       muted = next;
+      // Mute has the last word over audio not yet with the transcriber, even after its end.
+      const entry = current;
+      if (next && entry?.utterance) {
+        if (entry.stage === "hearing") close(entry, true);
+        else if (entry.utterance.mute()) close(entry, false);
+      }
       sync();
     },
     threadEvents(events) {

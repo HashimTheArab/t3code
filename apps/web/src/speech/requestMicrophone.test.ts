@@ -61,6 +61,24 @@ it.each([
   },
 );
 
+it("states the conversation's processing on every attempt: chosen, system default and Linux retry", async () => {
+  const missing = new DOMException("Disconnected", "NotFoundError");
+  const stream = {} as MediaStream;
+  const getUserMedia = vi
+    .fn()
+    .mockRejectedValueOnce(missing)
+    .mockRejectedValueOnce(missing)
+    .mockResolvedValueOnce(stream);
+  using _env = setup({ getUserMedia, restartAudioService: async () => true });
+  const processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  expect(await requestMicrophone("usb-mic", undefined, processing)).toBe(stream);
+  expect(getUserMedia.mock.calls).toEqual([
+    [{ audio: { deviceId: { exact: "usb-mic" }, ...processing } }],
+    [{ audio: processing }],
+    [{ audio: { deviceId: { exact: "usb-mic" }, ...processing } }],
+  ]);
+});
+
 it("keeps the system-default fallback across one Linux audio recovery", async () => {
   const missing = new DOMException("Disconnected", "NotFoundError");
   const stream = {} as MediaStream;
