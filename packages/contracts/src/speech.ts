@@ -343,7 +343,12 @@ export const SPEECH_STREAM_MAX_CHUNK_BYTES = SPEECH_SAMPLE_RATE * 4;
 export const SPEECH_STREAM_MAX_QUEUED_BYTES = SPEECH_SAMPLE_RATE * 4 * 5 * 60;
 
 export const SpeechStreamCommand = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("start"), options: SpeechTranscriptionOptions }),
+  Schema.Struct({
+    type: Schema.Literal("start"),
+    options: SpeechTranscriptionOptions,
+    // Conversation mode: the server decides the end of the utterance and transcribes it once.
+    endpointing: Schema.optionalKey(Schema.Literal(true)),
+  }),
   Schema.Struct({ type: Schema.Literal("finish") }),
 ]);
 
@@ -354,7 +359,14 @@ export const SpeechStreamText = Schema.Struct({
 export type SpeechStreamText = typeof SpeechStreamText.Type;
 
 export const SpeechStreamEvent = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("ready") }),
+  // `endpointing` answers a start that asked for it; absent means off.
+  Schema.Struct({ type: Schema.Literal("ready"), endpointing: Schema.optionalKey(Schema.Boolean) }),
+  // Sample positions count from the stream's first received sample.
+  Schema.Struct({ type: Schema.Literal("speech-start"), startSample: Schema.Int }),
+  Schema.Struct({ type: Schema.Literal("endpoint"), endSample: Schema.Int, voicedMs: Schema.Int }),
+  Schema.Struct({ type: Schema.Literal("no-speech") }),
+  // Endpointing stopped for this stream; audio keeps buffering until finish.
+  Schema.Struct({ type: Schema.Literal("endpointing-lost") }),
   Schema.Struct({
     type: Schema.Literal("update"),
     revision: Schema.Int,
