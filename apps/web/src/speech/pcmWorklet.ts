@@ -16,8 +16,8 @@ export type ListenCommand =
   | { readonly t: "gate"; readonly open: boolean; readonly gen: number }
   | { readonly t: "cut"; readonly gen: number }
   | { readonly t: "begin"; readonly id: number; readonly from: number }
-  // `through` -1 cancels: the staged tail is dropped.
-  | { readonly t: "end"; readonly id: number; readonly through: number };
+  | { readonly t: "end"; readonly id: number; readonly through: number }
+  | { readonly t: "cancel"; readonly id: number }; // drops the staged tail
 
 /** Worklet to main thread; samples count the 16 kHz output, the capture clock. */
 export type ListenMessage =
@@ -31,7 +31,7 @@ export type ListenMessage =
       readonly live: boolean; // the gate was open and no utterance had ended
     }
   | { readonly t: "pcm"; readonly id: number; readonly sample: number; readonly pcm: Float32Array }
-  // Everything below `through` was posted before this; -1 after a cancel.
+  // Everything below `through` was posted before this; -1 when `id` was not the utterance.
   | { readonly t: "ended"; readonly id: number; readonly through: number };
 
 /**
@@ -39,8 +39,7 @@ export type ListenMessage =
  * time. After an utterance ends nothing is kept until a `cut`, whatever the gate does meanwhile.
  * Allocates nothing per quantum unless an utterance takes audio.
  */
-class ListenCapture {
-  private readonly port: MessagePort;
+class ListenCapture extends AudioWorkletProcessor {
   private readonly resampler = new PcmResampler(sampleRate);
   private mono = new Float32Array(128);
   private output = new Float32Array(129);
@@ -62,15 +61,16 @@ class ListenCapture {
   private frameEnergy = 0;
   private originSent = false;
 
-  constructor(port: MessagePort) {
-    this.port = port;
+  constructor() {
+    super();
+    this.port.onmessage = ({ data }: MessageEvent<ListenCommand>) => this.command(data);
   }
 
   private post(message: ListenMessage, transfer: Transferable[] = []) {
     this.port.postMessage(message, transfer);
   }
 
-  command(command: ListenCommand) {
+  private command(command: ListenCommand) {
     switch (command.t) {
       case "gate":
         this.tick();
@@ -108,11 +108,7 @@ class ListenCapture {
       }
       case "end":
         if (command.id !== this.id) this.post({ t: "ended", id: command.id, through: -1 });
-        else if (command.through < 0) {
-          this.staged = 0;
-          if (this.mode === "delivering") this.stopDelivery();
-          this.post({ t: "ended", id: command.id, through: -1 });
-        } else if (this.mode !== "delivering")
+        else if (this.mode !== "delivering")
           this.post({
             t: "ended",
             id: this.id,
@@ -120,6 +116,13 @@ class ListenCapture {
           });
         else if (command.through > this.count) this.endAt = command.through;
         else this.seal(command.through);
+        break;
+      case "cancel":
+        if (command.id === this.id && this.mode === "delivering") {
+          this.staged = 0;
+          this.endAt = null;
+          this.stopDelivery();
+        }
     }
   }
 
@@ -214,19 +217,10 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
   private levelEnergy = 0;
   private level = 0;
   private readonly meterOnly: boolean;
-  private readonly listen: ListenCapture | null;
 
-  constructor(options?: {
-    readonly processorOptions?: { readonly meterOnly?: boolean; readonly listen?: boolean };
-  }) {
+  constructor(options?: { readonly processorOptions?: { readonly meterOnly?: boolean } }) {
     super();
     this.meterOnly = options?.processorOptions?.meterOnly === true;
-    const listen = options?.processorOptions?.listen ? new ListenCapture(this.port) : null;
-    this.listen = listen;
-    if (listen) {
-      this.port.onmessage = ({ data }: MessageEvent<ListenCommand>) => listen.command(data);
-      return;
-    }
     this.port.onmessage = ({ data }) => {
       if (data === "start") this.recording = true;
       if (data === "stop") {
@@ -261,7 +255,6 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs: Float32Array[][]): boolean {
-    if (this.listen) return this.listen.process(inputs);
     if (!this.recording) return true;
     const channels = inputs[0];
     if (!channels?.[0]) return true;
@@ -289,3 +282,4 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 }
 
 registerProcessor("t3-pcm-capture", PcmCaptureProcessor);
+registerProcessor("t3-pcm-listen", ListenCapture);

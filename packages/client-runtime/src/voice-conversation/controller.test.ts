@@ -251,10 +251,10 @@ async function harness(
             options.streamLog?.push("seal");
             utterance.seals.push(cut);
           },
-          end(cut) {
+          end() {
             options.streamLog?.push("end");
             const done = deferred<UtteranceTranscript>();
-            utterance.ends.push({ cut, done });
+            utterance.ends.push({ cut: utterance.seals.at(-1)!, done });
             utterance.sealed.resolve();
             return done.promise;
           },

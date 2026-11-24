@@ -275,12 +275,7 @@ export function createConversationDestination(input: {
       const { appleSpeech, locale } = await prepareAppleSpeech(options.speechLanguage, signal);
       return {
         locale,
-        async transcribe(pcm, transcriptionSignal, canSend) {
-          if (!canSend())
-            throw new VoiceTranscriptionError({
-              code: "cancelled",
-              message: m(msg("Voice transcription was cancelled.")),
-            });
+        async transcribe(pcm, transcriptionSignal) {
           const result = await waitForAppleSpeech(
             appleSpeech.transcribe({ locale, pcm: pcmBytes(pcm) }),
             transcriptionSignal,

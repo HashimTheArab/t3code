@@ -23,16 +23,16 @@ async function loadProcessor(globals: DisposableStack, rate: number) {
     });
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
   };
-  let Processor!: Processor;
+  const processors = new Map<string, Processor>();
   setGlobal("sampleRate", rate);
   setGlobal("currentFrame", 0);
   setGlobal("AudioWorkletProcessor", Worklet);
-  setGlobal("registerProcessor", (_name: string, processor: Processor) => {
-    Processor = processor;
+  setGlobal("registerProcessor", (name: string, processor: Processor) => {
+    processors.set(name, processor);
   });
   vi.resetModules();
   await import("./pcmWorklet");
-  return { Processor, setGlobal };
+  return { Processor: processors.get("t3-pcm-capture")!, Listen: processors.get("t3-pcm-listen")! };
 }
 
 it("meters microphone-only capture like transcription without emitting PCM", async () => {
@@ -106,8 +106,8 @@ it.each([
 
 // A 16 kHz listen-mode processor whose input sample `i` is `ramp(i)`, so output names its position.
 async function listen(globals: DisposableStack, rate = 16_000) {
-  const { Processor } = await loadProcessor(globals, rate);
-  const processor = new Processor({ processorOptions: { listen: true } });
+  const { Listen } = await loadProcessor(globals, rate);
+  const processor = new Listen();
   let position = 0;
   const messages = () =>
     processor.port.postMessage.mock.calls.map(([data]) => data as ListenMessage);
@@ -244,6 +244,19 @@ it("an end while the gate is closed acknowledges at once with what was delivered
 
   expect(capture.messages().at(-1)).toEqual({ t: "ended", id: 1, through: 1_000 });
   expect(positions(capture.pcm())).toEqual(range(0, 1_000));
+});
+
+it("a cancel drops the staged tail and delivers nothing more to that utterance", async () => {
+  using globals = new DisposableStack();
+  const capture = await listen(globals);
+  capture.send({ t: "gate", open: true, gen: 1 });
+  capture.send({ t: "begin", id: 1, from: 0 });
+  capture.feed(2_000); // one full chunk out, 400 staged
+  capture.send({ t: "cancel", id: 1 });
+  capture.feed(2_000);
+
+  expect(positions(capture.pcm())).toEqual(range(0, 1_600));
+  expect(capture.messages().some((message) => message.t === "ended")).toBe(false);
 });
 
 it("reopening clears the resampler, so audio from before never colours the first samples", async () => {

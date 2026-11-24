@@ -265,7 +265,7 @@ const PROCESSING: MicrophoneProcessing = {
 const ENERGY_FRAMES = 64; // ~1.3 s of ticks: covers the worklet's PCM pre-roll
 const CLOCK_WINDOW_MS = 2_000;
 
-/** R10a's energy endpoint over the same ticks, used where no server endpointer runs. */
+/** Local energy endpoint over the same ticks, used where no server endpointer runs. */
 export interface FallbackEndpoint {
   push(
     frame: EnergyFrame,
@@ -313,6 +313,7 @@ interface OpenCapture {
 }
 
 interface ActiveUtterance {
+  readonly id: number;
   pcm(sample: number, pcm: Float32Array<ArrayBuffer>): void;
   ended(through: number): void;
   tick(tick: Tick, live: boolean): void;
@@ -354,7 +355,7 @@ export function createBrowserConversationCapture(input: {
   let gateOpen = false;
   let gen = 0;
   let nextId = 0;
-  const active = new Map<number, ActiveUtterance>();
+  let active: ActiveUtterance | null = null; // the controller admits one utterance at a time
   // Ticks the onset gate saw since the last gen change: the energy of the PCM pre-roll.
   const energy = Array.from({ length: ENERGY_FRAMES }, () => ({ sample: 0, samples: 0, rms: 0 }));
   let energyCount = 0;
@@ -390,15 +391,15 @@ export function createBrowserConversationCapture(input: {
         open.origin = message.frame / open.context!.sampleRate;
         return;
       case "pcm":
-        return active
-          .get(message.id)
-          ?.pcm(message.sample, message.pcm as Float32Array<ArrayBuffer>);
+        if (active?.id === message.id)
+          active.pcm(message.sample, message.pcm as Float32Array<ArrayBuffer>);
+        return;
       case "ended":
-        return active.get(message.id)?.ended(message.through);
+        if (active?.id === message.id) active.ended(message.through);
+        return;
       case "tick": {
         open.listener.frame(atOf(open, message.sample + message.samples));
         const live = message.live && message.gen === gen;
-        const current = active.size ? [...active.values()] : [];
         if (live) {
           if (open.fedGen !== gen) {
             open.fedGen = gen;
@@ -411,14 +412,14 @@ export function createBrowserConversationCapture(input: {
           const onset = open.onset.push(message);
           if (onset) open.listener.onset({ ...onset, at: atOf(open, onset.onsetSample) });
         }
-        for (const utterance of current) utterance.tick(message, live);
+        active?.tick(message, live);
       }
     }
   }
 
   function teardown(open: OpenCapture) {
     open.abort.abort();
-    for (const utterance of active.values()) utterance.cancel();
+    active?.cancel();
     navigator.mediaDevices.removeEventListener("devicechange", input.onDeviceChange);
     if (open.node) {
       open.node.port.onmessage = null;
@@ -459,10 +460,7 @@ export function createBrowserConversationCapture(input: {
         open.context = context;
         await context.audioWorklet.addModule(workletUrl);
         signal.throwIfAborted();
-        const node = new AudioWorkletNode(context, "t3-pcm-capture", {
-          channelCount: 1,
-          processorOptions: { listen: true },
-        });
+        const node = new AudioWorkletNode(context, "t3-pcm-listen", { channelCount: 1 });
         open.node = node;
         node.port.onmessage = ({ data }: MessageEvent<ListenMessage>) => receive(open, data);
         post({ t: "gate", open: gateOpen, gen });
@@ -512,17 +510,16 @@ export function createBrowserConversationCapture(input: {
     let capped = false;
     let sealed: number | null = null;
     let destination: Promise<ConversationDestination> | null = null;
-    let resolved: ConversationDestination | null = null;
     let socket: ConversationStream | null = null;
     let accepted = false;
     let batch = !handsFree; // records locally and uploads once
     let endpointed = false;
     let fallback = false;
     let uploading = false;
-    const shadow = handsFree ? input.fallbackEndpoint(from) : null;
-    let shadowSpeech = false;
-    let shadowEnd: { readonly endSample: number; readonly voicedMs: number } | null = null;
-    let replayed = from;
+    const endpointer = handsFree ? input.fallbackEndpoint(from) : null;
+    let heardSpeech = false;
+    let energyEnd: { readonly endSample: number; readonly voicedMs: number } | null = null;
+    let fedThrough = from;
 
     const canSend = () => !done && input.hasAudioConsent();
     const send = (command: ListenCommand) => {
@@ -543,7 +540,7 @@ export function createBrowserConversationCapture(input: {
     const finished = () => {
       done = true;
       unsubscribe();
-      active.delete(id);
+      if (active === utterance) active = null;
     };
     const cancel = () => {
       if (done) return;
@@ -551,7 +548,7 @@ export function createBrowserConversationCapture(input: {
       abort.abort();
       socket?.cancel();
       chunks = [];
-      send({ t: "end", id, through: -1 });
+      send({ t: "cancel", id });
       delivered.reject(cancelled());
     };
     const fail = () => {
@@ -566,36 +563,37 @@ export function createBrowserConversationCapture(input: {
 
     // Ends a stream that lost its endpointer, or a batch recording, at the fallback's end.
     const fallbackEnd = () => {
-      if (!shadowEnd || sealed !== null || done) return;
-      limit = Math.min(limit, shadowEnd.endSample);
+      if (!energyEnd || sealed !== null || done) return;
+      limit = Math.min(limit, energyEnd.endSample);
       trim();
-      listener.endpoint(shadowEnd);
+      listener.endpoint(energyEnd);
     };
     const enterFallback = () => {
       if (fallback) return;
       fallback = true;
-      if (shadowSpeech) listener.speechStart();
+      if (heardSpeech) listener.speechStart();
       fallbackEnd();
     };
-    const shadowPush = (frame: EnergyFrame) => {
-      if (!shadow || frame.sample < replayed) return;
-      replayed = frame.sample + frame.samples;
-      const event = shadow.push(frame);
-      if (event?.kind === "speech" && !shadowSpeech) {
-        shadowSpeech = true;
+    const pushEnergy = (frame: EnergyFrame) => {
+      if (!endpointer || frame.sample < fedThrough) return;
+      fedThrough = frame.sample + frame.samples;
+      const event = endpointer.push(frame);
+      if (event?.kind === "speech" && !heardSpeech) {
+        heardSpeech = true;
         if (fallback) listener.speechStart();
-      } else if (event?.kind === "end" && !shadowEnd) {
-        shadowEnd = event;
+      } else if (event?.kind === "end" && !energyEnd) {
+        energyEnd = event;
         if (fallback) fallbackEnd();
       }
     };
     // Voiced evidence from before admission, so a late fallback still sees the whole phrase.
     for (let i = Math.max(0, energyCount - ENERGY_FRAMES); i < energyCount; i++) {
       const frame = energy[i % ENERGY_FRAMES]!;
-      if (frame.sample + frame.samples > from) shadowPush(frame);
+      if (frame.sample + frame.samples > from) pushEnergy(frame);
     }
 
-    active.set(id, {
+    const utterance: ActiveUtterance = {
+      id,
       pcm(sample, pcm) {
         if (done) return;
         base ??= sample;
@@ -614,10 +612,11 @@ export function createBrowserConversationCapture(input: {
           listener.capped({ endSample: limit });
           return;
         }
-        if (live) shadowPush(tick);
+        if (live) pushEnergy(tick);
       },
       cancel,
-    });
+    };
+    active = utterance;
     send({ t: "begin", id, from });
 
     const seal = (cut: UtteranceCut) => {
@@ -634,7 +633,7 @@ export function createBrowserConversationCapture(input: {
       async stream() {
         if (done) throw cancelled();
         destination ??= input.destination(handsFree ? "hands-free" : "held", abort.signal);
-        resolved = await destination;
+        const resolved = await destination;
         if (done) throw cancelled();
         if (batch || !resolved.openStream) {
           batch = true;
@@ -694,11 +693,10 @@ export function createBrowserConversationCapture(input: {
         return ready.promise;
       },
       seal,
-      async end(cut) {
-        seal(cut);
+      async end() {
         try {
           const through = Math.min(sealed!, await delivered.promise);
-          const target = resolved;
+          const target = destination && (await destination);
           if (done || !target) throw cancelled();
           let text = "";
           if (socket && !batch) {

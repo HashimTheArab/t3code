@@ -91,8 +91,8 @@ export interface Utterance {
   stream(): Promise<"ok" | "busy">;
   /** Stops capture at the cut at once, even before the destination accepted; idempotent. */
   seal(cut: UtteranceCut): void;
-  /** No audio after the cut reaches the text; settles once the destination is released. */
-  end(cut: UtteranceCut): Promise<UtteranceTranscript>;
+  /** Transcribes through the sealed cut; settles once the destination is released. */
+  end(): Promise<UtteranceTranscript>;
   /** The user muted: true when it withdrew, before its audio reached the transcriber. */
   mute(): boolean;
   cancel(): void;
@@ -416,12 +416,12 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     emit();
     // The destination transcribes only a stream it accepted, after any busy retries.
     void entry.accepted.promise.then(() => {
-      if (current === entry) transcribe(entry, cut);
+      if (current === entry) transcribe(entry);
     });
   }
 
-  function transcribe(entry: Current, cut: UtteranceCut) {
-    entry.utterance!.end(cut).then(
+  function transcribe(entry: Current) {
+    entry.utterance!.end().then(
       (transcript) => {
         if (current !== entry) return;
         cutoff = Math.max(cutoff, transcript.endSample);

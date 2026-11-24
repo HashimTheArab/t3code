@@ -368,7 +368,7 @@ it.each([
 );
 
 // Conversation capture: the real worklet, capture, destination and controller; fakes stand in for
-// the microphone, the audio graph, `/ws/voice`, the environment's HTTP routes and R10a's endpoint.
+// the microphone, the audio graph, `/ws/voice`, the environment's HTTP routes and the fallback endpoint.
 
 const RATE = 16_000;
 const QUANTUM = 128;
@@ -400,16 +400,15 @@ class ProcessorBase {
   readonly port = new Port();
 }
 
-const Processor = await (async () => {
-  let registered!: new (options: unknown) => ProcessorBase & {
-    process(inputs: Float32Array[][]): boolean;
-  };
+type Processor = ProcessorBase & { process(inputs: Float32Array[][]): boolean };
+const processors = await (async () => {
+  const registered = new Map<string, new (options: unknown) => Processor>();
   Object.assign(globalThis, {
     sampleRate: RATE,
     currentFrame: ORIGIN_FRAME,
     AudioWorkletProcessor: ProcessorBase,
-    registerProcessor: (_name: string, processor: typeof registered) => {
-      registered = processor;
+    registerProcessor: (name: string, processor: new (options: unknown) => Processor) => {
+      registered.set(name, processor);
     },
   });
   await import("./pcmWorklet");
@@ -465,7 +464,7 @@ async function conversation(
   const timers: Array<{ at: number; run: () => void; live: boolean }> = [];
   const heard = [new Float32Array(RATE * 400)]; // the 16 kHz signal by capture sample
   let captured = 0;
-  let processor: InstanceType<typeof Processor> | null = null;
+  let processor: Processor | null = null;
   let held = false; // worklet messages wait until `flush()`
   const inbox: Array<{ readonly port: Port; readonly data: unknown }> = [];
   const flush = () => {
@@ -504,8 +503,8 @@ async function conversation(
       "AudioWorkletNode",
       class {
         readonly port = new Port();
-        constructor(_context: unknown, _name: string, init: unknown) {
-          const worklet = new Processor(init);
+        constructor(_context: unknown, name: string, init: unknown) {
+          const worklet = new (processors.get(name)!)(init);
           processor = worklet;
           this.port.send = (data) => worklet.port.onmessage?.({ data });
           worklet.port.send = (data) => {
@@ -698,7 +697,7 @@ async function conversation(
 type Harness = Awaited<ReturnType<typeof conversation>>;
 const status_ = status;
 
-// R10a's endpoint, scripted on capture samples: speech once at `speechAt`, the end at `endAt`.
+// The fallback endpoint, scripted on capture samples: speech once at `speechAt`, the end at `endAt`.
 function scriptedFallback(script: {
   readonly speechAt?: number;
   readonly endAt: number;
