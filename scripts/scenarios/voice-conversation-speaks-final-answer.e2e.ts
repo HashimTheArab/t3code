@@ -211,8 +211,10 @@ test(
         onstart: ((event: Event) => void) | null = null;
         onend: ((event: Event) => void) | null = null;
         onerror: ((event: Event) => void) | null = null;
-        constructor(public text = "") {
+        text: string;
+        constructor(text = "") {
           super();
+          this.text = text;
         }
       }
       Object.defineProperty(window, "SpeechSynthesisUtterance", {
@@ -299,8 +301,6 @@ test(
     // covered per provider shape by the voice event reducer's tests.
     await browser.evaluate(() => window.voiceFake.speaking().then(() => null));
     await app.screenshot("speaking-final-answer");
-    const spoken = await browser.evaluate(() => [...window.voiceFake.spoken]);
-    expect(spoken, "The reply is read aloud once").toEqual(["second fixture turn complete."]);
 
     // Our own audio on speakers: capture stays closed, so speech-level sound opens nothing.
     const sockets = await browser.evaluate(async () => {
@@ -316,6 +316,10 @@ test(
       window.voiceFake.endSpeech();
       return null;
     });
+    // Once playback drains, capture reopens; a duplicate reply would have played first.
+    await screen.getByText("Listening", { exact: true }).waitFor();
+    const spoken = await browser.evaluate(() => [...window.voiceFake.spoken]);
+    expect(spoken, "The reply is read aloud once").toEqual(["second fixture turn complete."]);
 
     // With the strip gone, the thread holds the one message: the burst and playback sent none.
     await screen.getByRole("button", "End voice conversation").tap();
