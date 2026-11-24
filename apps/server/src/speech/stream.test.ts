@@ -106,7 +106,6 @@ let releaseGate: Promise<void> = Promise.resolve();
 /** Raw text frames the server wrote, in order. */
 let written: string[] = [];
 let holdVadFeed: (pcm: Float32Array) => Promise<void> = async () => {};
-let holdWrite: (frame: string) => Promise<void> = async () => {};
 
 /** Silero stand-in: each complete 512-sample frame scores as its first sample. */
 type FakeVad = {
@@ -148,7 +147,6 @@ beforeEach(() => {
   releaseGate = Promise.resolve();
   written = [];
   holdVadFeed = async () => {};
-  holdWrite = async () => {};
   vadWorkers.length = 0;
   loadVad.mockReset().mockImplementation(async () => fakeVad());
   vadDownload.mockReset().mockImplementation(() => Effect.succeed("vad.onnx"));
@@ -457,11 +455,8 @@ const markQueuedAudio = HttpRouter.middleware(
               Effect.map((writer) => ({
                 ...writer,
                 write: (chunk: Parameters<typeof writer.write>[0]) => {
-                  if (typeof chunk !== "string") return writer.write(chunk);
-                  written.push(chunk);
-                  return Effect.promise(() => holdWrite(chunk)).pipe(
-                    Effect.andThen(writer.write(chunk)),
-                  );
+                  if (typeof chunk === "string") written.push(chunk);
+                  return writer.write(chunk);
                 },
               })),
             ),
@@ -749,14 +744,11 @@ it.live("acknowledges audio after Silero scoring, then transcribes only the utte
         journal.mark("endpoint-scoring");
         await scoring.promise;
       };
-      // The engine returns while the endpoint chunk's ack is still being written.
+      const engine = route.gate();
       native.transcribe.mockImplementationOnce(async () => {
-        journal.mark("transcribed");
+        await engine.promise;
         return { text: "utterance" };
       });
-      holdWrite = async (frame) => {
-        if (JSON.parse(frame).revision === 2) await journal.seen("transcribed");
-      };
       const a = route.connect(yield* session.url, true);
       expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
       a.socket.send(speech);
@@ -768,12 +760,12 @@ it.live("acknowledges audio after Silero scoring, then transcribes only the utte
       yield* wait(journal.seen("queued:3"));
       expect(a.events).toEqual([]);
       scoring.resolve();
-      // The post-endpoint chunk was queued before transcription finished, so its ack comes first.
-      expect([yield* wait(a.next()), yield* wait(a.next())]).toEqual([
+      expect([yield* wait(a.next()), yield* wait(a.next()), yield* wait(a.next())]).toEqual([
         { type: "endpoint", endSample, voicedMs: 20 * 32 },
         { type: "update", revision: 2, text: null },
+        { type: "update", revision: 3, text: null },
       ]);
-      expect(yield* wait(a.next())).toEqual({ type: "update", revision: 3, text: null });
+      engine.resolve();
       expect(yield* wait(a.next())).toEqual({ type: "finished", text: "utterance" });
       expect(transcribed()).toEqual([{ pcm: utterance, vadPath: "vad.onnx" }]);
       expect(vadWorkers[0]?.samples).toHaveLength(speech.length + endpointChunk.length);
@@ -808,11 +800,12 @@ it.live("sends the endpoint and acknowledgements without waiting for a slow engi
         { type: "update", revision: 3, text: null },
       ]);
       expect(native.transcribe).toHaveBeenCalledOnce();
-      expect(writtenAtStart?.slice(0, 4).map((frame) => JSON.parse(frame).type)).toEqual([
+      expect(writtenAtStart?.slice(0, 5).map((frame) => JSON.parse(frame).type)).toEqual([
         "ready",
         "speech-start",
         "update",
         "endpoint",
+        "update",
       ]);
       engine.resolve();
       expect(yield* wait(a.next())).toEqual({ type: "finished", text: "slow" });

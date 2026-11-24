@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeSea from "node:sea";
 import type { SpeechStreamText } from "@t3tools/contracts";
 import { createSpeechAudio } from "./audio.ts";
+import { VAD_FRAME_SAMPLES } from "./endpointer.ts";
 
 // Inline the small child entry so the packaged CLI does not need a separate worker artifact.
 const entry = `
@@ -31,6 +32,12 @@ const newAudio = (filterSilence) => createSpeechAudio({
   frameSamples: 512, filterSilence, nativeStreaming,
   longForm: model.supports("long_form"), maxAudioMs: model.capabilities.maxAudioMs,
 });
+const loadVad = async (path) => {
+  vadModel = await speech.TranscribeModel.load(path, { backend: "cpu" });
+  if (vadModel.vadInfo.sampleRate !== 16000 || vadModel.vadInfo.frameSamples !== 512)
+    throw new Error("Unsupported Silero model frames.");
+  vad = vadModel.createVadSession({ nThreads: 1 });
+};
 const openAsr = async () => {
   if (nativeStreaming) {
     session = model.createSession();
@@ -48,12 +55,7 @@ const begin = async (message, live) => {
     (!nativeStreaming && !model.supports("long_form")));
   if (useVad) {
     try {
-      if (!vadModel) {
-        vadModel = await speech.TranscribeModel.load(message.vadPath, { backend: "cpu" });
-        if (vadModel.vadInfo.sampleRate !== 16000 || vadModel.vadInfo.frameSamples !== 512)
-          throw new Error("Unsupported Silero model frames.");
-        vad = vadModel.createVadSession({ nThreads: 1 });
-      }
+      if (!vadModel) await loadVad(message.vadPath);
       await vad.streamReset();
     } catch {
       vad?.dispose();
@@ -172,10 +174,7 @@ process.on("message", async (message) => {
       process.send({ type: "t3-speech-reply", ok: true });
     } else if (message.kind === "vad-load") {
       speech = await loadSpeechModule(message.moduleUrl);
-      vadModel = await speech.TranscribeModel.load(message.path, { backend: "cpu" });
-      if (vadModel.vadInfo.sampleRate !== 16000 || vadModel.vadInfo.frameSamples !== 512)
-        throw new Error("Unsupported Silero model frames.");
-      vad = vadModel.createVadSession({ nThreads: 1 });
+      await loadVad(message.path);
       process.send({ type: "t3-speech-reply", ok: true });
     } else if (message.kind === "vad-reset") {
       await vad.streamReset();
@@ -422,7 +421,7 @@ export async function loadNativeVad(path: string, signal: AbortSignal, moduleUrl
       if (
         firstFrame !== frames ||
         !Array.isArray(probs) ||
-        frames + probs.length !== Math.floor(fed / 512) ||
+        frames + probs.length !== Math.floor(fed / VAD_FRAME_SAMPLES) ||
         !probs.every(
           (probability) => typeof probability === "number" && probability >= 0 && probability <= 1,
         )

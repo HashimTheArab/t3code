@@ -1,12 +1,12 @@
-import type { SpeechStreamEvent } from "@t3tools/contracts";
+import { SPEECH_SAMPLE_RATE, type SpeechStreamEvent } from "@t3tools/contracts";
 
 export type EndpointerEvent = Extract<
   SpeechStreamEvent,
   { readonly type: "speech-start" | "endpoint" | "no-speech" }
 >;
 
-const VAD_FRAME_SAMPLES = 512;
-const FRAME_MS = 32;
+export const VAD_FRAME_SAMPLES = 512;
+const FRAME_MS = (VAD_FRAME_SAMPLES / SPEECH_SAMPLE_RATE) * 1000;
 const POSITIVE = 0.5;
 const NEGATIVE = 0.35;
 // 8 positive frames (256 ms) keep every confirmed utterance above the client's minimum voiced time.

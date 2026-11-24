@@ -965,7 +965,7 @@ const make = Effect.gen(function* () {
         const loaded = await loadNativeVad(path, AbortSignal.any([signal, lifetime.signal]));
         if (!closing) return loaded;
         await loaded.dispose();
-        throw new SpeechBusyError({ operation: "voice activity detection" });
+        throw new Error("Speech is shutting down.");
       },
       catch: () => undefined,
     }).pipe(
@@ -995,7 +995,6 @@ const make = Effect.gen(function* () {
     const settings = yield* readSettings("streaming transcription");
     yield* installedModelPath(selectedModel(settings));
     let session = yield* acquireVadSession();
-    const endpointing = session !== undefined;
     let scoring: LoadedVad | undefined;
     // Work still running when the stream closes must not outlive it into the next stream.
     yield* Effect.addFinalizer(() =>
@@ -1008,7 +1007,7 @@ const make = Effect.gen(function* () {
     let byteLength = 0;
     let cutoff: number | undefined;
     const stream: EndpointingStream = {
-      endpointing,
+      endpointing: session !== undefined,
       feed: Effect.fnUntraced(function* (bytes) {
         if (cutoff !== undefined) return [];
         if (byteLength + bytes.byteLength > MAX_SPEECH_BYTES)
@@ -1040,7 +1039,7 @@ const make = Effect.gen(function* () {
         return events;
       }),
       finish: Effect.suspend(() => {
-        const total = received.reduce((sum, chunk) => sum + chunk.length, 0);
+        const total = byteLength / 4;
         const pcm = new Float32Array(Math.min(cutoff ?? total, total));
         let offset = 0;
         for (const chunk of received) {
@@ -1050,7 +1049,7 @@ const make = Effect.gen(function* () {
         }
         if (pcm.length === 0) return Effect.succeed("");
         // A Silero failure in this stream must not repeat inside the batch engine.
-        return transcribePcm(pcm, options, settings, endpointing && session !== undefined);
+        return transcribePcm(pcm, options, settings, session !== undefined);
       }),
     };
     return stream;

@@ -84,18 +84,11 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   // Silence only counts while every received frame, and any transcription, is unanswered.
   let unanswered = 0;
   const activity = yield* Queue.sliding<void>(1);
-  const answered = yield* Queue.sliding<void>(1);
   const transcribeUtterance = Effect.fn("speech.transcribeUtterance")(
     function* (utterance: SpeechService.EndpointingStream) {
-      const text = yield* utterance.finish.pipe(
-        Effect.ensuring(Effect.sync(() => (terminal = undefined))),
+      yield* finished(
+        yield* utterance.finish.pipe(Effect.ensuring(Effect.sync(() => (terminal = undefined)))),
       );
-      // `finished` follows the acknowledgement of every chunk already received.
-      while (true) {
-        if (unanswered <= 1) break;
-        yield* Queue.take(answered);
-      }
-      yield* finished(text);
     },
     answer,
     Effect.ensuring(
@@ -136,12 +129,14 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
         if (conversation) {
           const events = yield* conversation.feed(data);
           for (const event of events) yield* send(event);
+          // Post-endpoint audio is acknowledged and discarded until the transcript closes the socket.
+          if (ended) return;
+          yield* send({ type: "update", revision: ++acknowledged, text: null });
           if (events.some((event) => event.type === "endpoint")) {
             endpointed = true;
             unanswered++;
             terminal = yield* transcribeUtterance(conversation).pipe(Effect.forkIn(terminalScope));
           }
-          yield* send({ type: "update", revision: ++acknowledged, text: null });
           return;
         }
         if (!stream) return yield* fail("Start speech transcription before sending audio.");
@@ -165,7 +160,6 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
       Effect.flatMap(receive),
       Effect.andThen(() => {
         unanswered--;
-        Queue.offerUnsafe(answered, undefined);
         return Queue.offer(activity, undefined);
       }),
     ),
