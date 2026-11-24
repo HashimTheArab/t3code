@@ -113,6 +113,41 @@ sees the recording, which runs in T3 Code itself.
 are down, and **Toggle** always needs a second press. Change the chord itself in
 [Keybindings settings](./keybindings.md).
 
+## Voice conversations
+
+On web and desktop, a voice conversation lets you talk to the open thread's agent and hear
+its answers. It uses the destination you chose for transcription, so set **Transcribe with**
+first. Press the conversation button next to the composer's microphone, choose
+**Start voice conversation** in the command palette, or bind **Composer: Start or End Voice
+Conversation** in [Keybindings](./keybindings.md). Conversations start once a thread has
+its first message. Press the button again or **End** on the strip to stop; leaving the
+thread ends it too, and the agent keeps working in text.
+
+- **Listening** in **Settings → Voice → Conversations** picks the mode for the next
+  conversation. **Hands-free** sends what you said when you stop talking. **Push-to-talk**
+  records only while you hold the dictation shortcut or the strip's talk button, and sends
+  when you let go.
+- A message that is only "cancel" or "never mind" is dropped, and the strip shows why.
+- Speech while the agent works steers it or waits in the queue like a typed follow-up.
+  Remove a misheard queued message as you would any other.
+- The start of each answer is read aloud with a voice installed on this device, and
+  **Read more** reads the rest. Choose the voice, **Captions only**, and the speaking rate
+  in the same settings. **Stop audio**, or holding the dictation shortcut and talking,
+  interrupts it. With **On headphones**, just talking interrupts it.
+- Speech never stops the agent and never answers an approval or question. Use the
+  composer's Stop button, and answer requests on screen: the strip says **Answer on
+  screen** and listens again once you have.
+- After a few quiet minutes, or many sends without a tap or key press, the conversation
+  goes to standby and releases the microphone. Press **Resume** to continue.
+- Only one tab or window of the same app address can hold a conversation or dictate at
+  a time.
+
+Audio leaves the device only for transcription, to your chosen destination, one
+utterance at a time. With a cloud destination, the first conversation after you choose
+it says so before the microphone opens: hands-free sends everything it hears as speech,
+nearby voices included, and each utterance is billed. Answers are read on this device;
+no text goes to a speech service.
+
 ## Improve recognition
 
 - **Language** picks what you speak. **Auto** lets a multilingual model detect

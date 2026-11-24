@@ -536,6 +536,33 @@ describe("voice settings", () => {
     }
   });
 
+  it("decodes conversation defaults and refuses a rate or listening mode out of range", () => {
+    expect(decodeClientSettings({})).toMatchObject({
+      voiceConversationListen: "hands-free",
+      voiceConversationVoice: "",
+      voiceConversationRate: 1,
+    });
+    expect(
+      decodeClientSettingsPatch({
+        voiceConversationListen: "push-to-talk",
+        voiceConversationVoice: "none",
+        voiceConversationRate: 2,
+      }),
+    ).toEqual({
+      voiceConversationListen: "push-to-talk",
+      voiceConversationVoice: "none",
+      voiceConversationRate: 2,
+    });
+    for (const patch of [
+      { voiceConversationRate: 0.4 },
+      { voiceConversationRate: 2.5 },
+      { voiceConversationListen: "always" },
+    ]) {
+      expect(() => decodeClientSettingsPatch(patch)).toThrow();
+      expect(() => decodeClientSettings(patch)).toThrow();
+    }
+  });
+
   it("keeps the correction cue personal and project vocabulary on the environment", () => {
     expect(decodeClientSettings({}).speechCorrectionWord).toBe("");
     expect(() => decodeClientSettingsPatch({ speechCorrectionWord: "x".repeat(51) })).toThrow();

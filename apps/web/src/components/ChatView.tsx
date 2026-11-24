@@ -2980,6 +2980,12 @@ export default function ChatView(props: ChatViewProps) {
         if (!canInterruptRunningThread) return false;
         if (!event.repeat) void onInterruptStable();
       },
+      "composer.voiceConversation": ({ event }) => {
+        if (event.isComposing || event.keyCode === 229) return false;
+        if (event.repeat) return;
+        if (voice.state === null) voice.start();
+        else voice.end();
+      },
     },
     fallback: (command) => {
       const scriptId = projectScriptIdFromCommand(command);

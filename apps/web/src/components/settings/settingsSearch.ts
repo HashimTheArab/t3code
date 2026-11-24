@@ -613,6 +613,24 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("speech voice keyboard hotkey hold toggle auto")],
   },
   {
+    id: "voice-conversation-listen",
+    title: msg("Voice conversation listening"),
+    to: "/settings/voice",
+    searchTerms: [msg("talk speak hands-free push-to-talk hold conversation")],
+  },
+  {
+    id: "voice-conversation-voice",
+    title: msg("Voice conversation voice"),
+    to: "/settings/voice",
+    searchTerms: [msg("read aloud speech synthesis tts reply captions test voice")],
+  },
+  {
+    id: "voice-conversation-rate",
+    title: msg("Voice conversation speaking rate"),
+    to: "/settings/voice",
+    searchTerms: [msg("read aloud speed faster slower reply tts")],
+  },
+  {
     id: "speech-language",
     title: msg("Transcription language"),
     to: "/settings/voice",

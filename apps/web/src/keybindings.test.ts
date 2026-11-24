@@ -930,6 +930,13 @@ describe("composer and pull request shortcuts", () => {
       "terminal.splitVertical",
     );
   });
+
+  it("leaves voice conversations unbound until the user picks a key", () => {
+    assert.notInclude(
+      DEFAULT_RESOLVED_KEYBINDINGS.map((binding) => binding.command),
+      "composer.voiceConversation",
+    );
+  });
   it("fills missing number shortcuts without replacing the saved URL binding", () => {
     const olderServerBindings = DEFAULT_RESOLVED_KEYBINDINGS.filter(
       (binding) =>

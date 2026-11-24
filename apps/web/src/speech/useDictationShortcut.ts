@@ -6,6 +6,7 @@ import { isCommandPaletteOpen } from "../commandPaletteBus";
 import { useClientSettings } from "../hooks/useSettings";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "../keybindings";
 import { getTerminalFocusOwner } from "../lib/terminalFocus";
+import type { VoiceConversation } from "./useVoiceConversation";
 
 const HOLD_THRESHOLD_MS = 300;
 
@@ -41,6 +42,8 @@ type ShortcutInput = {
   ownsFocus?: () => boolean;
   /** Receives handlers that replay keys an outside editor relayed, as if typed here. */
   subscribeKeys?: (handlers: DictationKeyHandlers) => () => void;
+  /** An open voice conversation: the chord holds to talk, whatever the shortcut mode. */
+  conversation?: VoiceConversation["hold"] | null;
 };
 
 // Several editors can bind the chord; the busy one, then the focused one, then the untargeted one wins.
@@ -49,8 +52,10 @@ const shortcutTargets = new Map<symbol, () => ShortcutInput>();
 function ownsShortcut(id: symbol) {
   const entries = [...shortcutTargets];
   const busy = entries.find(([, read]) => {
-    const phase = read().speech.state.phase;
-    return phase !== "idle" && phase !== "error";
+    const { speech, conversation } = read();
+    return (
+      conversation != null || (speech.state.phase !== "idle" && speech.state.phase !== "error")
+    );
   });
   if (busy) return busy[0] === id;
   const focused =
@@ -95,14 +100,13 @@ export function useDictationShortcut(input: ShortcutInput) {
     current.current = input;
   });
   const generation = useRef(0);
-  const pressed = useRef<{
-    generation: number;
-    code: string;
-    modifiers: string[];
-    startedAt: number;
-    mode: typeof mode;
-    starting: Promise<void>;
-  } | null>(null);
+  const pressed = useRef<
+    | ({ generation: number; code: string; modifiers: string[] } & (
+        | { hold: VoiceConversation["hold"] }
+        | { hold?: never; startedAt: number; mode: typeof mode; starting: Promise<void> }
+      ))
+    | null
+  >(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- owns the window keyboard listeners and dictation target registry entry
   useEffect(() => {
@@ -116,6 +120,11 @@ export function useDictationShortcut(input: ShortcutInput) {
       if (event && (event.code || event.key) !== press.code && !press.modifiers.includes(event.key))
         return;
       pressed.current = null;
+      if (press.hold) {
+        if (event) press.hold.release();
+        else press.hold.cancel(); // the window lost the keyboard: the release never comes
+        return;
+      }
       if (shouldFinishDictationOnRelease(press.mode, performance.now() - press.startedAt)) {
         void press.starting.then(() => {
           if (!disposed && generation.current === press.generation)
@@ -137,9 +146,11 @@ export function useDictationShortcut(input: ShortcutInput) {
       ) {
         event.preventDefault();
         event.stopImmediatePropagation();
+        const hold = pressed.current?.hold;
         pressed.current = null;
         generation.current += 1;
-        speech.cancel();
+        if (hold) hold.cancel();
+        else speech.cancel();
         return;
       }
       const { keybindings, terminalOpen, modelPickerOpen, disabled } = current.current;
@@ -155,6 +166,19 @@ export function useDictationShortcut(input: ShortcutInput) {
         },
       });
       if (command !== "composer.dictation") return;
+      const chord = () => ({
+        generation: generation.current,
+        code: event.code || event.key,
+        modifiers: ["Alt", "Control", "Meta", "Shift"].filter((key) => event.getModifierState(key)),
+      });
+      const { conversation } = current.current;
+      if (conversation) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.repeat || pressed.current !== null || !conversation.start()) return;
+        pressed.current = { ...chord(), hold: conversation };
+        return;
+      }
       const canStart = speech.state.phase === "idle" || speech.state.phase === "error";
       if (canStart && (!speech.available || disabled)) return;
       event.preventDefault();
@@ -168,9 +192,7 @@ export function useDictationShortcut(input: ShortcutInput) {
         return;
       }
       pressed.current = {
-        generation: generation.current,
-        code: event.code || event.key,
-        modifiers: ["Alt", "Control", "Meta", "Shift"].filter((key) => event.getModifierState(key)),
+        ...chord(),
         startedAt: performance.now(),
         mode,
         starting: speech.start(),
@@ -191,6 +213,7 @@ export function useDictationShortcut(input: ShortcutInput) {
     window.addEventListener("blur", onBlur);
     return () => {
       disposed = true;
+      pressed.current?.hold?.cancel(); // its keyup reaches only the reinstalled listeners
       pressed.current = null;
       shortcutTargets.delete(id.current);
       unsubscribe?.();

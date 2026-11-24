@@ -12,7 +12,7 @@ import {
 } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
-import { render } from "../../../test/render";
+import { render, stubGlobal } from "../../../test/render";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { readBrowserClientSettings } from "../../clientPersistenceStorage";
 import { chooseRecordingMicrophone } from "../../speech/browserMicrophones";
@@ -745,4 +745,64 @@ it("records from the first connected microphone in the saved order", async () =>
   await expect
     .element(screen.getByRole("button", { name: "Forget System default" }))
     .not.toBeInTheDocument();
+});
+
+it("saves the conversation listening mode, an installed voice and the rate, and tests that voice", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({ ...previous, speechLanguage: "en" });
+  const installed = { localService: true, lang: "en-GB", name: "Daniel", voiceURI: "daniel" };
+  const network = { localService: false, lang: "en-US", name: "Cloud Ava", voiceURI: "cloud" };
+  const spoken: Array<{ text: string; voice: unknown; rate: number }> = [];
+  cleanup.use(
+    stubGlobal(
+      "SpeechSynthesisUtterance",
+      class {
+        voice: unknown = null;
+        lang = "";
+        rate = 1;
+        onend: (() => void) | null = null;
+        constructor(readonly text: string) {}
+      },
+    ),
+  );
+  cleanup.use(
+    stubGlobal(
+      "speechSynthesis",
+      Object.assign(new EventTarget(), {
+        paused: false,
+        getVoices: () => [network, installed],
+        cancel() {},
+        resume() {},
+        speak(utterance: { text: string; voice: unknown; rate: number; onend: () => void }) {
+          spoken.push({ text: utterance.text, voice: utterance.voice, rate: utterance.rate });
+          utterance.onend();
+        },
+      }),
+    ),
+  );
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  await userEvent.click(screen.getByRole("combobox", { name: "Listening mode" }));
+  await userEvent.click(screen.getByRole("option", { name: /Push-to-talk/ }));
+  await userEvent.click(screen.getByRole("combobox", { name: "Reply voice" }));
+  await expect.element(screen.getByRole("option", { name: /Cloud Ava/ })).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("option", { name: /Daniel/ }));
+  await userEvent.click(screen.getByRole("combobox", { name: "Speaking rate" }));
+  await userEvent.click(screen.getByRole("option", { name: "1.5×" }));
+  await vi.waitFor(() =>
+    expect(readBrowserClientSettings()).toMatchObject({
+      voiceConversationListen: "push-to-talk",
+      voiceConversationVoice: "daniel",
+      voiceConversationRate: 1.5,
+    }),
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: "Test voice" }));
+  await vi.waitFor(() => expect(spoken).toHaveLength(1));
+  expect(spoken[0]).toMatchObject({ voice: installed, rate: 1.5 });
 });

@@ -13,6 +13,11 @@ actions menu. **Reset to default** brings it back.
 Dictation**, and the hold or toggle behavior in **Settings → Voice**. See
 [Voice input](./voice-input.md).
 
+**Composer: Start or End Voice Conversation** has no default shortcut; bind it to start
+and end a [voice conversation](./voice-input.md#voice-conversations). During a
+conversation the dictation shortcut is push-to-talk: hold it to stop the audio and talk,
+and let go to send. `Esc` drops what you held.
+
 In **Settings → Chat → Send shortcut**, choose whether Enter sends, requires
 `mod+Enter` for multiline prompts, or always requires `mod+Enter`. `Shift+Enter`
 inserts a new line. This applies to the web and desktop composer at desktop widths.

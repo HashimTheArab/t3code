@@ -92,6 +92,7 @@ export function installVoiceDevices() {
   let processor: Processor | null = null;
   const sockets: FakeVoiceSocket[] = [];
   const spoken: SpokenSegment[] = [];
+  const uploads: Array<{ respond(text: string): void }> = [];
   const stopTrack = vi.fn();
 
   // The conversation's clock moves with the audio the microphone hears.
@@ -183,6 +184,11 @@ export function installVoiceDevices() {
     stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new Request(input, init).url;
       if (url.endsWith("/api/voice/status")) return Response.json(STATUS);
+      if (url.endsWith("/api/voice/transcribe")) {
+        const { promise, resolve } = Promise.withResolvers<Response>();
+        uploads.push({ respond: (text) => resolve(Response.json({ text })) });
+        return promise;
+      }
       if (url.includes("/api/auth/websocket-ticket")) {
         return Response.json({ ticket: "media-ticket", expiresAt: "2030-01-01T00:00:00.000Z" });
       }
@@ -229,6 +235,8 @@ export function installVoiceDevices() {
 
   return {
     sockets,
+    /** Held recordings, uploaded once each; `respond` is the environment's transcript. */
+    uploads,
     spoken,
     stopTrack,
     microphone,

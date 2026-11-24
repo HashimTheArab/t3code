@@ -61,6 +61,7 @@ import {
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
+  AudioLinesIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
@@ -72,6 +73,7 @@ import {
   FolderPlusIcon,
   MessageSquareDashedIcon,
   LinkIcon,
+  MicOffIcon,
   MessageSquareIcon,
   PaletteIcon,
   RotateCcwIcon,
@@ -80,6 +82,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlugIcon,
+  SquareIcon,
   SquarePenIcon,
   TextSearchIcon,
   UserPlusIcon,
@@ -126,6 +129,7 @@ import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
 import { threadEnvironment } from "../state/threads";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
+import { hostedVoiceConversation, useVoiceConversationActive } from "~/speech/useVoiceConversation";
 import { sourceControlEnvironment } from "../state/sourceControl";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -518,6 +522,11 @@ function OpenCommandPaletteDialog(props: {
   const workflowsReachable = useWorkflowEnvironmentIds().length > 0;
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
+  );
+  const voiceActive = useVoiceConversationActive();
+  const canOperateActiveThread = useEnvironmentScope(
+    activeThread?.environmentId ?? null,
+    AuthOrchestrationOperateScope,
   );
   const canShareActiveThreadWithGuest = useAtomValue(
     canShareWithGuestAtom(activeThread?.environmentId ?? ("" as EnvironmentId)),
@@ -1419,6 +1428,51 @@ function OpenCommandPaletteDialog(props: {
       run: async () => {
         openThreadFind(activeThreadKey);
       },
+    });
+  }
+
+  // The conversation is read when an entry runs, so the palette re-renders only on start and end.
+  if (voiceActive) {
+    actionItems.push(
+      {
+        kind: "action",
+        value: "action:voice-end",
+        searchTerms: ["voice", "conversation", "end", "stop", "talk"],
+        title: gt("End voice conversation"),
+        icon: <AudioLinesIcon className={ITEM_ICON_CLASS} />,
+        shortcutCommand: "composer.voiceConversation",
+        run: async () => hostedVoiceConversation()?.end(),
+      },
+      {
+        kind: "action",
+        value: "action:voice-stop-audio",
+        searchTerms: ["voice", "audio", "stop", "silence", "speech", "interrupt"],
+        title: gt("Stop audio"),
+        icon: <SquareIcon className={ITEM_ICON_CLASS} />,
+        run: async () => hostedVoiceConversation()?.audio.stop(),
+      },
+      {
+        kind: "action",
+        value: "action:voice-mute",
+        searchTerms: ["voice", "mute", "unmute", "microphone"],
+        title: gt("Mute or unmute voice conversation"),
+        icon: <MicOffIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          const conversation = hostedVoiceConversation();
+          conversation?.mute(conversation.state?.status.kind !== "muted");
+        },
+      },
+    );
+  } else if (activeThread && canOperateActiveThread) {
+    const voiceRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+    actionItems.push({
+      kind: "action",
+      value: "action:voice-start",
+      searchTerms: ["voice", "conversation", "talk", "speak", "microphone"],
+      title: gt("Start voice conversation"),
+      icon: <AudioLinesIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "composer.voiceConversation",
+      run: async () => hostedVoiceConversation(voiceRef)?.start(),
     });
   }
 

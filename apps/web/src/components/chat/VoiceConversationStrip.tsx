@@ -5,6 +5,7 @@ import {
   ActivityIcon,
   AudioLinesIcon,
   ChevronsDownIcon,
+  CloudIcon,
   HeadphonesIcon,
   MicIcon,
   MicOffIcon,
@@ -185,7 +186,7 @@ export function VoiceConversationButton(props: {
 }
 
 /** A refused control stays focusable, so its tooltip and description can say why. */
-function ReasonedControl(props: {
+export function ReasonedControl(props: {
   readonly render: ReactElement;
   readonly label: string;
   readonly reason?: string | null;
@@ -255,12 +256,15 @@ export function VoiceConversationStrip(props: {
   readonly onMoveToComposer: (item: SpokenSendItem) => void;
   /** Why a transcript cannot move to the thread draft right now, or null. */
   readonly moveBlocked: string | null;
+  /** The dictation shortcut, which holds to talk during a conversation. */
+  readonly holdShortcut: string | null;
 }) {
   const gt = useGT();
-  const { state } = props.voice;
+  const { state, cloudNotice } = props.voice;
   if (state !== null && state.status.kind !== "ended") {
     return <ActiveStrip {...props} state={state} />;
   }
+  if (cloudNotice !== null) return <CloudNotice voice={props.voice} notice={cloudNotice} />;
   // An unknown or unsent send outlives its conversation, so its way out does too.
   if (!props.voice.sends.some(needsAction)) return null;
   return (
@@ -277,6 +281,46 @@ export function VoiceConversationStrip(props: {
         <ComposerBanner.Body className="flex flex-col gap-1 pe-2 pb-1">
           <SpokenRecoveryRows {...props} />
         </ComposerBanner.Body>
+      </ComposerBanner.Root>
+    </ComposerBanner.Attachment>
+  );
+}
+
+/** Says where speech goes before the first capture to a cloud vendor; Start opens the microphone. */
+function CloudNotice(props: {
+  readonly voice: VoiceConversation;
+  readonly notice: NonNullable<VoiceConversation["cloudNotice"]>;
+}) {
+  const gt = useGT();
+  const { provider, listen } = props.notice;
+  return (
+    <ComposerBanner.Attachment>
+      <ComposerBanner.Root data-voice-cloud-notice="true" density="comfortable">
+        <ComposerBanner.Row layout="wrap-actions">
+          <ComposerBanner.Icon>
+            <CloudIcon />
+          </ComposerBanner.Icon>
+          <ComposerBanner.Content>
+            <span>
+              {listen === "hands-free"
+                ? gt(
+                    "Hands-free sends everything it hears as speech to {provider}, nearby voices included, and {provider} bills each utterance. Push-to-talk sends only what you hold.",
+                    { provider },
+                  )
+                : gt("Each utterance you hold to talk is sent to {provider}, which bills it.", {
+                    provider,
+                  })}
+            </span>
+          </ComposerBanner.Content>
+          <ComposerBanner.Actions>
+            <Button size="xs" variant="ghost" onClick={props.voice.dismissCloudNotice}>
+              {gt("Cancel")}
+            </Button>
+            <Button size="xs" onClick={props.voice.acceptCloudNotice}>
+              {gt("Start", { $context: "starts a voice conversation" })}
+            </Button>
+          </ComposerBanner.Actions>
+        </ComposerBanner.Row>
       </ComposerBanner.Root>
     </ComposerBanner.Attachment>
   );
@@ -331,6 +375,7 @@ function ActiveStrip(props: {
   readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "userMessageId" | "status">>;
   readonly onMoveToComposer: (item: SpokenSendItem) => void;
   readonly moveBlocked: string | null;
+  readonly holdShortcut: string | null;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -339,6 +384,7 @@ function ActiveStrip(props: {
   const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const phase = voiceStripPhase(state, props.working);
   const held = phase.kind === "paused" || phase.kind === "standby";
+  const pushToTalk = voice.listen === "push-to-talk";
 
   const [last, setLast] = useState<LastSpoken | null>(null);
   const nextLast = followLastSpoken(last, voice.sends, voice.sentCount);
@@ -377,7 +423,9 @@ function ActiveStrip(props: {
         <ComposerBanner.Row layout="wrap-actions">
           <ComposerBanner.Icon>{icon}</ComposerBanner.Icon>
           <ComposerBanner.Content className="gap-2">
-            <span className="truncate font-medium">{phaseLabel(phase, m)}</span>
+            <span className="truncate font-medium">
+              {pushToTalk && phase.kind === "listening" ? gt("Hold to talk") : phaseLabel(phase, m)}
+            </span>
             {phase.kind === "hearing" && !reducedMotion ? (
               <VoiceLevelMeter subscribe={voice.subscribeLevel} label={gt("Microphone level")} />
             ) : null}
@@ -386,6 +434,7 @@ function ActiveStrip(props: {
             ) : null}
           </ComposerBanner.Content>
           <ComposerBanner.Actions>
+            {pushToTalk && !held ? <HoldToTalkButton hold={voice.hold} /> : null}
             {held ? (
               <StripButton
                 label={gt("Resume", { $context: "resumes listening in a voice conversation" })}
@@ -468,7 +517,13 @@ function ActiveStrip(props: {
             </p>
           )}
           {speech.speaking && !state.headphones ? (
-            <p className="text-muted-foreground">{gt("To interrupt, press Stop audio.")}</p>
+            <p className="text-muted-foreground">
+              {props.holdShortcut === null
+                ? gt("To interrupt, press Stop audio.")
+                : gt("To interrupt, press Stop audio or hold {shortcut} and talk.", {
+                    shortcut: props.holdShortcut,
+                  })}
+            </p>
           ) : null}
           {voice.captionsNotice === null ? null : (
             <p className="text-muted-foreground">{voice.captionsNotice}</p>
@@ -476,6 +531,56 @@ function ActiveStrip(props: {
         </ComposerBanner.Body>
       </ComposerBanner.Root>
     </ComposerBanner.Attachment>
+  );
+}
+
+/** Press opens an utterance and stops our audio; release sends it; a cancelled pointer drops it. */
+function HoldToTalkButton(props: { readonly hold: VoiceConversation["hold"] }) {
+  const gt = useGT();
+  const holder = useRef<number | "key" | null>(null); // the pointer id or key that opened the hold
+  const { hold } = props;
+  const press = (by: number | "key") => {
+    if (holder.current === null && hold.start()) holder.current = by;
+  };
+  // `by` null ends any hold; otherwise only the pointer or key that opened it.
+  const finish = (by: number | "key" | null, send: boolean) => {
+    if (holder.current === null || (by !== null && by !== holder.current)) return;
+    holder.current = null;
+    if (send) hold.release();
+    else hold.cancel();
+  };
+  const isTalkKey = (key: string) => key === " " || key === "Enter";
+  return (
+    <ReasonedControl
+      label={gt("Hold to talk")}
+      render={
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          aria-label={gt("Hold to talk")}
+          onPointerDown={(event) => {
+            if (!event.isPrimary || event.button !== 0 || holder.current !== null) return;
+            event.preventDefault();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            press(event.pointerId);
+          }}
+          onPointerUp={(event) => finish(event.pointerId, true)}
+          onPointerCancel={(event) => finish(event.pointerId, false)}
+          onLostPointerCapture={(event) => finish(event.pointerId, false)}
+          onKeyDown={(event) => {
+            if (!isTalkKey(event.key) || event.repeat) return;
+            event.preventDefault();
+            press("key");
+          }}
+          onKeyUp={(event) => {
+            if (isTalkKey(event.key)) finish("key", true);
+          }}
+          onBlur={() => finish(null, false)}
+        />
+      }
+    >
+      <MicIcon />
+    </ReasonedControl>
   );
 }
 
