@@ -105,6 +105,7 @@ function harness(options: { shared?: Shared; view?: ConversationThreadView } = {
     rearms: 0,
     cuts: 0,
     closed: false,
+    log: [] as Array<"cut" | "rearm">,
   };
   const utterances: FakeUtterance[] = [];
   const delays: Deferred<void>[] = [];
@@ -126,9 +127,11 @@ function harness(options: { shared?: Shared; view?: ConversationThreadView } = {
       },
       cut: () => {
         capture.cuts++;
+        capture.log.push("cut");
       },
       rearm: () => {
         capture.rearms++;
+        capture.log.push("rearm");
       },
     },
     utterances: {
@@ -451,6 +454,7 @@ describe("conversation pipeline", () => {
 
     expect(h.delays).toHaveLength(8);
     expect(utterance.cancelled).toBe(true);
+    expect(h.capture.log).toEqual(["cut", "rearm"]);
     expect(h.state().notice).toMatchObject({ kind: "didnt-catch-that" });
     expect(h.items()).toEqual([]);
     h.pass(100);
@@ -467,10 +471,15 @@ describe("conversation pipeline", () => {
         await done.promise.catch(() => undefined);
       },
     ],
-  ])("%s releases the destination for the next utterance", async (_label, fail) => {
+  ])("%s releases the destination and keeps its audio from the next", async (_label, fail) => {
     const h = harness();
-    await fail(h.speak());
+    const failing = h.speak();
+    const duringFailed = h.clock;
+    h.pass(100);
+    await fail(failing);
 
+    expect(h.capture.log).toEqual(["cut", "rearm"]);
+    expect(h.onset({ at: duringFailed })).toBeNull();
     expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } });
     expect(h.items()).toEqual([]);
     await h.say("next");
@@ -565,6 +574,7 @@ describe("conversation request gate", () => {
     await h.say("first");
     h.pass(100);
     const follower = h.onset()!;
+    follower.events.speechStart();
     await h.settle(0, { kind: "failed", committed: "unknown" });
     await h.finish(follower, "second");
     h.controller.updateThread(idle({ pendingRequest: true, hasMessage: (id) => id === "m1" }));
@@ -572,6 +582,48 @@ describe("conversation request gate", () => {
     expect(h.submits).toHaveLength(1);
     expect(h.items()).toEqual([["second", "unsent", "request"]]);
     expect(h.state().gate).toEqual(["request"]);
+  });
+
+  it("a controller starting on a snapshot that confirms an unknown send and shows a request sends nothing behind it", async () => {
+    const shared = sharedLedger();
+    const first = harness({ shared });
+    await first.say("first");
+    await first.say("second");
+    await shared.settle(0, { kind: "failed", committed: "unknown" });
+
+    const next = harness({
+      shared,
+      view: idle({ pendingRequest: true, hasMessage: (id) => id === "m1" }),
+    });
+    expect(shared.submits).toHaveLength(1);
+    expect(next.items()).toEqual([["second", "unsent", "request"]]);
+  });
+
+  it.each([
+    ["a request opens", async (h: ReturnType<typeof harness>) => h.controller.request(true)],
+    [
+      "the send before it turns unknown",
+      (h: ReturnType<typeof harness>) => h.settle(0, { kind: "failed", committed: "unknown" }),
+    ],
+  ])("an onset Silero never confirmed is discarded silently when %s", async (_label, gate) => {
+    const h = harness();
+    await h.say("first");
+    h.pass(100);
+    const noise = h.onset()!;
+    const shownBefore = h.states.length;
+    noise.streams[0]!.resolve("ok");
+    noise.events.text("hmm");
+    await gate(h);
+
+    expect(noise.cancelled).toBe(true);
+    expect(noise.ends).toEqual([]);
+    expect(h.states.slice(shownBefore)).toEqual(
+      expect.not.arrayContaining([expect.objectContaining({ utterance: expect.anything() })]),
+    );
+    expect(h.state().notice).toBeNull();
+    expect(h.items().map(([text]) => text)).toEqual(["first"]);
+    h.controller.updateThread(idle({ hasMessage: (id) => id === "m1" }));
+    expect(h.texts()).toEqual(["first"]);
   });
 });
 

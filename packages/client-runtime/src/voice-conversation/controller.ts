@@ -177,6 +177,8 @@ export function createConversationController(
       captureOpen = open;
       capture.setGate(open);
       if (open) floorAt = deps.now();
+      // Audio Silero never confirmed as speech is noise: sealing it would transcribe it.
+      else if (current?.stage === "hearing" && !current.heard) close(current, true);
       else if (current?.stage === "hearing") finish(current, { at: deps.now() });
     }
     if (open && current === null && !armed) {
@@ -195,7 +197,15 @@ export function createConversationController(
     sync();
   }
 
-  const failed = (entry: Current) => close(entry, false, entry.heard);
+  // No end sample bounds an abandoned utterance, so none of the audio so far reaches the next.
+  function abandon(entry: Current, cancel: boolean, didntCatch: boolean) {
+    if (current !== entry) return;
+    floorAt = deps.now();
+    capture.cut();
+    close(entry, cancel, didntCatch);
+  }
+
+  const failed = (entry: Current) => abandon(entry, false, entry.heard);
 
   function finish(entry: Current, cut: UtteranceCut) {
     if (entry.stage !== "hearing" || entry.utterance === null) return;
@@ -240,7 +250,7 @@ export function createConversationController(
     entry.utterance!.stream().then(
       (result) => {
         if (current !== entry || result === "ok") return;
-        if (retries >= BUSY_RETRIES) return close(entry, true, true);
+        if (retries >= BUSY_RETRIES) return abandon(entry, true, true);
         deps.delay(BUSY_RETRY_MS).then(() => {
           if (current === entry) stream(entry, retries + 1);
         });
@@ -330,6 +340,7 @@ export function createConversationController(
     { gated: !captureOpen },
   );
   const unsubscribe = ledger.subscribe(sync);
+  if (requestOpen) ledger.withdraw(threadId);
   if (view.live) ledger.confirmSent(threadId, view.hasMessage);
   sync();
 
