@@ -2,6 +2,7 @@ import { errorDisplayMessage } from "../errors/translatable.ts";
 import * as Schema from "effect/Schema";
 import { replaceTextRange } from "@t3tools/shared/composerTrigger";
 
+import { SpeechStreamBusyError } from "./stream.ts";
 import {
   VoiceTranscriptionError,
   type PreparedVoiceTranscription,
@@ -11,6 +12,7 @@ import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
+const isSpeechStreamBusyError = Schema.is(SpeechStreamBusyError);
 
 export const VOICE_RECORDING_LIMIT_SECONDS = 5 * 60;
 
@@ -285,7 +287,7 @@ function transcriptionFailure(error: unknown, resolve: MFunctionType): VoiceInpu
       code: "still-transcribing",
     };
   }
-  return isVoiceTranscriptionError(error)
+  return isVoiceTranscriptionError(error) || isSpeechStreamBusyError(error)
     ? { message: errorDisplayMessage(error, resolve) ?? error.message }
     : {
         message: resolve(msg("Could not transcribe this recording.")),

@@ -9,6 +9,10 @@ import {
   type VoiceInputControllerDependencies,
   type VoiceRecorder,
 } from "./controller.ts";
+import { SpeechStreamBusyError } from "@t3tools/client-runtime/voice-input";
+import { msg, mFallback } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
+import { translatableMessage } from "../errors/translatable.ts";
 import {
   VoiceTranscriptionError,
   type PreparedVoiceTranscription,
@@ -614,6 +618,28 @@ describe("VoiceInputController", () => {
     expect(harness.commits[0]?.text).toBe("hello opening middle and final words");
     expect(transcribe).not.toHaveBeenCalled();
     expect(harness.deleted).toEqual(["file:///voice.m4a"]);
+  });
+
+  it("shows a busy environment's copy, in the active language, when a stream is refused after stop", async () => {
+    const harness = createHarness({
+      resolve: ((message: string) => `fr: ${mFallback(message)}`) as MFunctionType,
+      getTranscriber: () => ({
+        prepare: async () =>
+          preparedStreamingTranscription(async () => {
+            throw new SpeechStreamBusyError(
+              translatableMessage(
+                msg("Live transcription is busy with another recording. Try again in a moment."),
+              ),
+            );
+          }),
+      }),
+    });
+    await harness.controller.start();
+    await harness.controller.stop();
+    expect(harness.controller.currentState).toMatchObject({
+      phase: "error",
+      error: "fr: Live transcription is busy with another recording. Try again in a moment.",
+    });
   });
 
   it("waits for canceled live inference before deleting its recording or starting again", async () => {

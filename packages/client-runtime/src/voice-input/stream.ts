@@ -1,6 +1,6 @@
 // @effect-diagnostics globalTimers:off - imperative WebSocket callbacks own and clear their response deadline.
 import { msg } from "gt-i18n";
-import { translatableError } from "../errors/translatable.ts";
+import { MarkedText, translatableError, translatableMessage } from "../errors/translatable.ts";
 import {
   SPEECH_STREAM_MAX_CHUNK_BYTES,
   SPEECH_STREAM_MAX_QUEUED_BYTES,
@@ -11,6 +11,12 @@ import {
 import * as Schema from "effect/Schema";
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
+
+/** Another recording or model operation holds the environment's speech engine. */
+export class SpeechStreamBusyError extends Schema.TaggedError<SpeechStreamBusyError>()(
+  "SpeechStreamBusyError",
+  { message: Schema.String, i18nMessage: MarkedText },
+) {}
 
 /** Audio stays bounded while the environment acknowledges a small send window. */
 export function openSpeechStream(input: {
@@ -115,7 +121,17 @@ export function openSpeechStream(input: {
           socket.close();
           break;
         case "error":
-          fail(new Error(message.message));
+          fail(
+            message.code === "busy"
+              ? new SpeechStreamBusyError(
+                  translatableMessage(
+                    msg(
+                      "Live transcription is busy with another recording. Try again in a moment.",
+                    ),
+                  ),
+                )
+              : new Error(message.message),
+          );
       }
     } catch (error) {
       fail(
