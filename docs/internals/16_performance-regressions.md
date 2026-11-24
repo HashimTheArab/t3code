@@ -27,6 +27,9 @@ Core wire invariants:
 - **Incremental shell sync.** Initial shells send active navigation rows only (omitting archived
   rows, idle subagents, and older settled threads), and resumes send deltas rather than full
   snapshots.
+- **Voice audio per utterance.** Conversations put microphone audio on the wire only between an
+  utterance's onset and its end; listening sends nothing, and a false onset costs at most one short
+  stream.
 
 ## Server process metrics
 
