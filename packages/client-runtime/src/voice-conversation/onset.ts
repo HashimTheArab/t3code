@@ -41,8 +41,14 @@ const FLOOR_FALL_SECONDS = 0.2;
 const FLOOR_RISE_DB_PER_SECOND = 6;
 
 export const levelDb = (rms: number) => 20 * Math.log10(Math.max(rms, 1e-5));
-export const fallFloor = (floor: number, level: number, seconds: number) =>
-  floor + (level - floor) * (1 - Math.exp(-seconds / FLOOR_FALL_SECONDS));
+/** Returns the noise floor after `seconds` at `level`: falls fast, rises slowly, never below the room's. */
+export const adaptFloor = (floor: number, level: number, seconds: number) =>
+  Math.max(
+    AMBIENT_FLOOR_DB,
+    level < floor
+      ? floor + (level - floor) * (1 - Math.exp(-seconds / FLOOR_FALL_SECONDS))
+      : floor + Math.min(level - floor, FLOOR_RISE_DB_PER_SECOND * seconds),
+  );
 
 /** Returns a pure onset gate: no clock or timers, only the frames' sample positions. */
 export function createOnsetGate(sampleRate: number): OnsetGate {
@@ -61,13 +67,7 @@ export function createOnsetGate(sampleRate: number): OnsetGate {
       const end = sample + samples;
       const level = levelDb(rms);
       const isVoiced = level >= floor + VOICED_MARGIN_DB;
-      const seconds = samples / sampleRate;
-      floor = Math.max(
-        AMBIENT_FLOOR_DB,
-        level < floor
-          ? fallFloor(floor, level, seconds)
-          : floor + Math.min(level - floor, FLOOR_RISE_DB_PER_SECOND * seconds),
-      );
+      floor = adaptFloor(floor, level, samples / sampleRate);
       if (!armed) return null;
 
       if (isVoiced) voiced.push({ start: sample, end });

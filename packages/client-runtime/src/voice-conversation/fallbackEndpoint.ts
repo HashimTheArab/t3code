@@ -1,4 +1,4 @@
-import { type EnergyFrame, fallFloor, levelDb, VOICED_MARGIN_DB } from "./onset.ts";
+import { type EnergyFrame, adaptFloor, levelDb, VOICED_MARGIN_DB } from "./onset.ts";
 
 /** A `speech` after an `end` withdraws that end. */
 export type FallbackEvent =
@@ -15,7 +15,10 @@ const HANGOVER_MS = 1_200;
 const CONFIRM_MS = 250; // sustained level that confirms speech, as Silero's speech-start does
 const CONFIRM_GAP_MS = 100; // a dip this short (a plosive's closure) keeps a run going
 
-/** Pure; its floor only falls, so noise that never drops below the margin runs to the utterance cap. */
+/**
+ * Pure; its floor adapts as the gate's but never above the seed, so speech cannot raise it and
+ * noise that never drops below the margin runs to the utterance cap.
+ */
 export function createFallbackEndpoint(
   sampleRate: number,
   fromSample: number,
@@ -35,7 +38,7 @@ export function createFallbackEndpoint(
     push({ rms, sample, samples }) {
       const level = levelDb(rms);
       const isVoiced = level >= floor + VOICED_MARGIN_DB;
-      if (level < floor) floor = fallFloor(floor, level, samples / sampleRate);
+      floor = Math.min(floorDb, adaptFloor(floor, level, samples / sampleRate));
       const end = sample + samples;
       if (isVoiced) {
         if (sample - lastVoiced > confirmGap) run = 0;

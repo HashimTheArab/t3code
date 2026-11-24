@@ -109,6 +109,36 @@ describe("fallback endpoint", () => {
     expect(events).toEqual([{ event: { kind: "speech" }, atSample: at(1_260) }]);
   });
 
+  it("near-digital silence after speech cannot sink the floor below the room's, so faint noise still ends", () => {
+    const events = listen([
+      [1_000, QUIET],
+      [800, SPEECH],
+      [600, -100], // a suppressor or headset sending zeros between words
+      [30_000, -85],
+    ]);
+    expect(events).toEqual([
+      { event: { kind: "speech" }, atSample: at(1_260) },
+      { event: { kind: "end", endSample: at(1_800), voicedMs: 800 }, atSample: at(3_000) },
+    ]);
+  });
+
+  it("a brief dropout in a noisy room lets the floor recover to the room, so the pause still ends", () => {
+    const events = listen(
+      [
+        [6_000, -50],
+        [800, -15],
+        [100, -100], // noise suppression cuts in for a moment
+        [6_000, -50],
+      ],
+      6_000,
+    );
+    // Late by the floor's climb back to the room, long before the utterance cap.
+    expect(events).toEqual([
+      { event: { kind: "speech" }, atSample: at(6_260) },
+      { event: { kind: "end", endSample: at(8_240), voicedMs: 1_640 }, atSample: at(9_440) },
+    ]);
+  });
+
   it("speech after an end withdraws it and ends again later; clicks and short blips do not", () => {
     const events = listen([
       [1_000, QUIET],
