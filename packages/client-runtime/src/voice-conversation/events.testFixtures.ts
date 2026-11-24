@@ -39,6 +39,8 @@ export function fixtureThread() {
   let clock = 0;
   let ordinal = 0;
   const runs = new Map<string, OrchestrationV2Run>();
+  const onStart = new Map<string, () => OrchestrationV2DomainEvent>(); // a queued run's prompt
+  const userItems = new Map<string, TurnItemOf<"user_message">>();
   const replies = new Map<string, TurnItemOf<"assistant_message">>();
   const tick = () => DateTime.add(v2Now, { seconds: ++clock });
   const event = <Event extends OrchestrationV2DomainEvent>(
@@ -73,12 +75,13 @@ export function fixtureThread() {
     runId: string,
     text: string,
     inputIntent: TurnItemOf<"user_message">["inputIntent"],
+    read = true,
   ): OrchestrationV2DomainEvent => {
     const item = base(`${runId}:user:${text}`, runId);
-    return event("turn-item.updated", {
+    const message: TurnItemOf<"user_message"> = {
       ...item,
-      status: "completed",
-      completedAt: item.startedAt,
+      status: read ? "completed" : "pending",
+      completedAt: read ? item.startedAt : null,
       type: "user_message",
       createdBy: "user",
       creationSource: "web",
@@ -86,44 +89,80 @@ export function fixtureThread() {
       inputIntent,
       text,
       attachments: [],
-    });
+    };
+    userItems.set(message.id, message);
+    return event("turn-item.updated", message);
+  };
+  const setRun = (id: string, status: OrchestrationV2Run["status"], userMessageId: MessageId) => {
+    const known = runs.get(id);
+    const now = tick();
+    const run: OrchestrationV2Run = {
+      id: RunId.make(id),
+      threadId: v2ThreadId,
+      ordinal: known?.ordinal ?? runs.size + 1,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      modelSelection: v2Projection.thread.modelSelection,
+      providerThreadId: null,
+      userMessageId: known?.userMessageId ?? userMessageId,
+      rootNodeId: null,
+      activeAttemptId: null,
+      status,
+      requestedAt: known?.requestedAt ?? now,
+      startedAt: known?.startedAt ?? now,
+      completedAt: ["preparing", "queued", "starting", "running", "waiting"].includes(status)
+        ? null
+        : now,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    runs.set(id, run);
+    return event(known === undefined ? "run.created" : "run.updated", run);
   };
 
   return {
-    /** A run in `status`; the first call for a run also adds its prompt. */
+    /** A run in `status`; its prompt lands with its first call, or when a queued run starts. */
     run(
       id: string,
       status: OrchestrationV2Run["status"],
       prompt = "Do it",
     ): OrchestrationV2DomainEvent[] {
-      const known = runs.get(id);
-      const now = tick();
-      const run: OrchestrationV2Run = {
-        id: RunId.make(id),
-        threadId: v2ThreadId,
-        ordinal: known?.ordinal ?? runs.size + 1,
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        modelSelection: v2Projection.thread.modelSelection,
-        providerThreadId: null,
-        userMessageId: MessageId.make(`${id}:user:${prompt}`),
-        rootNodeId: null,
-        activeAttemptId: null,
-        status,
-        requestedAt: known?.requestedAt ?? now,
-        startedAt: known?.startedAt ?? now,
-        completedAt: ["preparing", "queued", "starting", "running", "waiting"].includes(status)
-          ? null
-          : now,
-        checkpointId: null,
-        contextHandoffId: null,
-      };
-      runs.set(id, run);
-      return known === undefined
-        ? [event("run.created", run), userMessage(id, prompt, "turn_start")]
-        : [event("run.updated", run)];
+      const known = runs.has(id);
+      const update = setRun(id, status, MessageId.make(`${id}:user:${prompt}`));
+      if (!known && status === "queued") {
+        onStart.set(id, () => userMessage(id, prompt, "queued_turn"));
+        return [update];
+      }
+      if (!known) return [update, userMessage(id, prompt, "turn_start")];
+      const start = status === "queued" ? undefined : onStart.get(id);
+      onStart.delete(id);
+      return start === undefined ? [update] : [update, start()];
     },
-    steer(runId: string, text: string): OrchestrationV2DomainEvent[] {
-      return [userMessage(runId, text, "steer")];
+    /** A steer; the provider marks one it read completed. */
+    steer(runId: string, text: string, read = true): OrchestrationV2DomainEvent[] {
+      return [userMessage(runId, text, "steer", read)];
+    },
+    /** The server's requeue of a steer still unread when its run ended: a queued run takes it. */
+    requeueSteer(fromRunId: string, text: string, toRunId: string): OrchestrationV2DomainEvent[] {
+      const steer = userItems.get(`${fromRunId}:user:${text}`)!;
+      const moved: TurnItemOf<"user_message"> = {
+        ...steer,
+        runId: RunId.make(toRunId),
+        inputIntent: "queued_turn",
+        status: "pending",
+        completedAt: null,
+      };
+      onStart.set(toRunId, () => {
+        const now = tick();
+        return event("turn-item.updated", {
+          ...moved,
+          ordinal: ++ordinal,
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        });
+      });
+      return [setRun(toRunId, "queued", steer.messageId), event("turn-item.updated", moved)];
     },
     /** A reply's message and item; calling again with the same key updates that reply. */
     reply(runId: string, key: string, text: string, options: ReplyOptions = {}) {
@@ -395,13 +434,44 @@ export const VOICE_ANSWER_FIXTURES: ReadonlyArray<VoiceAnswerFixture> = [
     (t) => [
       t.run("run-1", "running"),
       t.tool("run-1", "read", "Read", { ok: true }),
+      t.steer("run-1", "And the second thing", false),
       t.reply("run-1", "answer", "First done."),
       t.run("run-1", "completed"),
-      t.run("run-2", "running", "And the second thing"),
-      t.tool("run-2", "read", "Read", { ok: true }),
+      t.requeueSteer("run-1", "And the second thing", "run-2"),
+      t.run("run-2", "running"),
+      t.tool("run-2", "read-2", "Read", { ok: true }),
       t.reply("run-2", "answer-2", "Second done."),
       t.run("run-2", "completed"),
     ],
     { "run-1": ["First done."], "run-2": ["Second done."] },
+  ),
+  answerFixture(
+    "a follow-up queued while the run works",
+    (t) => [
+      t.run("run-1", "running"),
+      t.run("run-2", "queued", "Then the docs"),
+      t.reply("run-1", "answer", "Tests fixed."),
+      t.run("run-1", "completed"),
+      t.run("run-2", "running"),
+      t.reply("run-2", "answer-2", "Docs updated."),
+      t.run("run-2", "completed"),
+    ],
+    { "run-1": ["Tests fixed."], "run-2": ["Docs updated."] },
+  ),
+  answerFixture(
+    "a superseded attempt's reply that finished before the steer restarted it",
+    (t) => {
+      const first = t.attempt("run-1", "attempt-1", "running");
+      return [
+        t.run("run-1", "running"),
+        first.events,
+        t.reply("run-1", "early", "Early answer.", { nodeId: first.rootNodeId }),
+        t.attempt("run-1", "attempt-1", "superseded").events,
+        t.tool("run-1", "read", "Read", { ok: true }),
+        t.reply("run-1", "late", "Final answer."),
+        t.run("run-1", "completed"),
+      ];
+    },
+    { "run-1": ["Early answer.", "Final answer."] },
   ),
 ];

@@ -4,7 +4,6 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   applyFixtureEvents,
-  fixtureThread,
   VOICE_ANSWER_FIXTURES,
 } from "@t3tools/client-runtime/voice-conversation/test-fixtures";
 import { deriveTimelineEntriesFromVisibleTurnItems } from "../../session-logic";
@@ -42,21 +41,5 @@ describe("voice and the web timeline pick the same answers", () => {
       expect(timelineAnswers(projection, runId)).toEqual(texts);
       expect(voiceAnswers(projection, runId)).toEqual(texts);
     }
-  });
-
-  it("keeps a superseded attempt's finished reply", () => {
-    const t = fixtureThread();
-    const first = t.attempt("run-1", "attempt-1", "running");
-    const { projection } = applyFixtureEvents([
-      ...t.run("run-1", "running"),
-      ...first.events,
-      ...t.reply("run-1", "early", "Early answer.", { nodeId: first.rootNodeId }),
-      ...t.attempt("run-1", "attempt-1", "superseded").events,
-      ...t.tool("run-1", "read", "Read", { ok: true }),
-      ...t.reply("run-1", "late", "Final answer."),
-      ...t.run("run-1", "completed"),
-    ]);
-    expect(timelineAnswers(projection, "run-1")).toEqual(["Early answer.", "Final answer."]);
-    expect(voiceAnswers(projection, "run-1")).toEqual(["Early answer.", "Final answer."]);
   });
 });

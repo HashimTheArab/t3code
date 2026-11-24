@@ -77,6 +77,7 @@ import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { truncate } from "@t3tools/shared/String";
 import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import type { McpAppReference } from "@t3tools/shared/mcpApp";
+import { orchestrationV2CutShortReplies } from "@t3tools/shared/orchestrationV2Timeline";
 import {
   compactDynamicToolOutput,
   htmlRenderFromToolItem,
@@ -158,6 +159,7 @@ export interface ThreadFeedMessage {
   readonly updatedAt: string;
   readonly projectedItem?: OrchestrationV2ProjectedTurnItem;
   readonly checkpointSummary?: ThreadCheckpointSummary;
+  readonly cutShortReply?: true; // finished before a steer superseded its attempt; stays unfolded
 }
 
 export interface LocalThreadMessage {
@@ -1205,14 +1207,15 @@ function feedEntryFoldRunId(entry: ThreadFeedEntry, runlessKey: RunId | null): R
     : null;
 }
 
-function finalAnswerIds(feed: ReadonlyArray<ThreadFeedEntry>): ReadonlySet<MessageId> {
+function retainedReplyIds(feed: ReadonlyArray<ThreadFeedEntry>): ReadonlySet<MessageId> {
   const ids = new Set<MessageId>();
   for (const entry of feed) {
     if (
       entry.type === "message" &&
       entry.message.role === "assistant" &&
-      entry.message.projectedItem?.item.type === "assistant_message" &&
-      entry.message.projectedItem.item.phase === "final_answer"
+      (entry.message.cutShortReply === true ||
+        (entry.message.projectedItem?.item.type === "assistant_message" &&
+          entry.message.projectedItem.item.phase === "final_answer"))
     ) {
       ids.add(entry.message.id);
     }
@@ -1228,7 +1231,7 @@ function deriveThreadFeedRunFolds(
   resolve: MessageResolver,
 ): ReadonlyMap<string, ThreadFeedRunFold> {
   const terminalAssistantMessageIdByRun = new Map<RunId, string>();
-  const retainedAnswerIds = finalAnswerIds(feed);
+  const retainedAnswerIds = retainedReplyIds(feed);
   const interruptedRunIds = new Set<RunId>();
   const failedRunIds = new Set(feedFailedRunIds);
   const promptIndexByRunId = new Map<RunId, number>();
@@ -1642,7 +1645,7 @@ function zenAnswerMessageIds(
 ): ReadonlySet<MessageId> {
   const replies: Array<{ readonly message: ThreadFeedMessage; readonly index: number }> = [];
   const lastReplyByResponse = new Map<string, MessageId>();
-  const keptAnswers = new Set(finalAnswerIds(feed));
+  const keptAnswers = new Set(retainedReplyIds(feed));
   let userMessages = 0;
   let awaitingReply = false;
   let candidate: MessageId | null = null;
@@ -2823,12 +2826,31 @@ export function buildThreadFeed(
       )
       .map((checkpoint) => [checkpoint.assistantMessageId, checkpoint]),
   );
+  const cutShort = options?.attempts?.some((attempt) => attempt.status === "superseded")
+    ? orchestrationV2CutShortReplies({
+        items: visibleTurnItems.map((row) => row.item),
+        attempts: options.attempts,
+        nodes: options.nodes ?? [],
+      })
+    : undefined;
   const grouped = groupAdjacentActivities(
     entries.map((entry) => {
       if (entry.type !== "message" || entry.message.role !== "assistant") return entry;
       const checkpointSummary = checkpointByMessageId.get(entry.message.id);
-      if (!checkpointSummary || checkpointSummary.runId !== entry.message.runId) return entry;
-      return { ...entry, message: { ...entry.message, checkpointSummary } };
+      const hasCheckpoint =
+        checkpointSummary !== undefined && checkpointSummary.runId === entry.message.runId;
+      const cutShortReply =
+        entry.message.projectedItem !== undefined &&
+        cutShort?.has(entry.message.projectedItem.item) === true;
+      if (!hasCheckpoint && !cutShortReply) return entry;
+      return {
+        ...entry,
+        message: {
+          ...entry.message,
+          ...(hasCheckpoint ? { checkpointSummary } : {}),
+          ...(cutShortReply ? { cutShortReply: true as const } : {}),
+        },
+      };
     }),
     delegatedChildrenByRun,
     // Anchored messages shift entries away from their rows; such a build is not reused.

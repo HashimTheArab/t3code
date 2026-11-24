@@ -1,4 +1,5 @@
 import type { RunId, TurnItemId } from "@t3tools/contracts";
+import { orchestrationV2CutShortReplies } from "@t3tools/shared/orchestrationV2Timeline";
 import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
@@ -28,7 +29,7 @@ export type VoiceThreadEvent =
 export interface ThreadEventReducer {
   /** Each applied event, from `observeThreadEvents`: the only path that speaks or ends a run. */
   event(applied: AppliedThreadEvent): ReadonlyArray<VoiceThreadEvent>;
-  /** A live view and its sequence, for requests no event covered: the first view or a snapshot. */
+  /** A live view and its sequence (never a cached one): the first view or a snapshot. */
   view(view: ThreadStructure, sequence: number): ReadonlyArray<VoiceThreadEvent>;
   childApprovals(approvals: ReadonlyArray<ChildThreadApproval>): ReadonlyArray<VoiceThreadEvent>;
   /** Read when the announcement plays: an approval's card can land after its request. */
@@ -36,7 +37,6 @@ export interface ThreadEventReducer {
 }
 
 type Run = ThreadStructure["runs"][number];
-type Attempt = ThreadStructure["attempts"][number];
 type AssistantItem<View extends ThreadStructure> = Extract<
   View["visibleTurnItems"][number]["item"],
   { readonly type: "assistant_message" }
@@ -58,7 +58,7 @@ const isSteer = (item: ThreadStructureTurnItem) =>
 
 /**
  * Entries of `next` that `previous` did not hold at the same index, newest first. Scans from the
- * tail and stops at the first kept entry, which is exact for one event's replace or append.
+ * tail and stops at the first kept entry, so a replace must carry the projection's hint.
  */
 function changed<T>(previous: ReadonlyArray<T>, next: ReadonlyArray<T>): T[] {
   if (previous === next) return [];
@@ -84,20 +84,11 @@ export function runAnswerItems<View extends ThreadStructure>(
     if (row.item.parentItemId === null) items.push(row.item);
   }
   items.reverse();
-  const picked = new Set<ThreadStructureTurnItem>();
+  const picked = new Set<ThreadStructureTurnItem>(
+    orchestrationV2CutShortReplies({ items, attempts: view.attempts, nodes: view.nodes }),
+  );
   for (const item of items) {
     if (item.type === "assistant_message" && item.phase === "final_answer") picked.add(item);
-  }
-  for (const [attempt, item] of supersededLastOutputs(view, runId, items)) {
-    if (
-      item.type === "assistant_message" &&
-      item.phase === undefined &&
-      item.status === "completed" &&
-      item.completedAt !== null &&
-      attempt.completedAt !== null &&
-      item.completedAt.epochMilliseconds < attempt.completedAt.epochMilliseconds
-    )
-      picked.add(item);
   }
   const terminal = items.findLast(
     (item) =>
@@ -105,45 +96,6 @@ export function runAnswerItems<View extends ThreadStructure>(
   );
   if (terminal !== undefined) picked.add(terminal);
   return items.filter((item) => picked.has(item)) as Array<AssistantItem<View>>;
-}
-
-// An item belongs to the attempt whose root its execution node chain reaches, as the timelines resolve it.
-function supersededLastOutputs(
-  view: ThreadStructure,
-  runId: RunId,
-  items: ReadonlyArray<ThreadStructureTurnItem>,
-): Map<Attempt, ThreadStructureTurnItem> {
-  const outputs = new Map<Attempt, ThreadStructureTurnItem>();
-  const byRoot = new Map<string, Attempt>();
-  for (const attempt of view.attempts) {
-    if (attempt.runId === runId && attempt.status === "superseded") {
-      byRoot.set(attempt.rootNodeId, attempt);
-    }
-  }
-  if (byRoot.size === 0) return outputs;
-  const nodes = new Map<string, ThreadStructure["nodes"][number]>(
-    view.nodes.map((node) => [node.id, node]),
-  );
-  for (const item of items) {
-    if (
-      item.type === "user_message" ||
-      item.type === "notification" ||
-      item.type === "system_notice"
-    )
-      continue;
-    const visited = new Set<string>();
-    for (let nodeId: string | null = item.nodeId; nodeId !== null && !visited.has(nodeId);) {
-      visited.add(nodeId);
-      const node = nodes.get(nodeId);
-      const attempt = byRoot.get(nodeId) ?? (node && byRoot.get(node.rootNodeId));
-      if (attempt !== undefined) {
-        outputs.set(attempt, item);
-        break;
-      }
-      nodeId = node?.parentNodeId ?? null;
-    }
-  }
-  return outputs;
 }
 
 function summarize(text: string | undefined): string | null {
@@ -176,17 +128,21 @@ const isRequestItem = (item: ThreadStructureTurnItem) =>
  * applied event completes it after live data showed it active; requests are diffed by key.
  */
 export function createThreadEventReducer(): ThreadEventReducer {
-  const active = new Set<RunId>(); // seen active in a live event
+  const active = new Set<RunId>(); // seen active in a live event or view
   const screened = new Set<TurnItemId>();
   let own = new Map<string, string | null>();
   let children = new Map<string, string | null>();
   let announced = new Map<string, string | null>();
-  let covered = -Infinity; // the last sequence whose requests are known
+  let applied = -Infinity; // the last event's sequence
+  let covered = -Infinity; // the last sequence whose requests were reconciled
 
   // Runs this event moved from active to ended; a replayed end counts only if live data saw it.
   function endedRuns(previous: ThreadStructure, next: ThreadStructure, live: boolean): Run[] {
     const finished: Run[] = [];
-    for (const run of changed(previous.runs, next.runs).reverse()) {
+    if (previous.runs === next.runs) return finished;
+    // Run updates replace in place without a hint, often ahead of queued runs.
+    for (const [index, run] of next.runs.entries()) {
+      if (previous.runs[index] === run) continue;
       if (ACTIVE.has(run.status)) {
         if (live) active.add(run.id);
       } else if (ENDED.has(run.status) && (active.delete(run.id) || live)) {
@@ -238,7 +194,7 @@ export function createThreadEventReducer(): ThreadEventReducer {
 
   return {
     event({ previous, projection, sequence, live }) {
-      covered = Math.max(covered, sequence);
+      applied = Math.max(applied, sequence);
       const events: VoiceThreadEvent[] = [];
       const items = changed(previous.turnItems, projection.turnItems).reverse();
       for (const item of items) {
@@ -254,6 +210,7 @@ export function createThreadEventReducer(): ThreadEventReducer {
         }
       }
       if (previous.runtimeRequests !== projection.runtimeRequests || items.some(isRequestItem)) {
+        covered = Math.max(covered, sequence);
         setOwnRequests(projection);
         events.push(...diffRequests());
       }
@@ -267,6 +224,13 @@ export function createThreadEventReducer(): ThreadEventReducer {
       return events;
     },
     view(view, sequence) {
+      // A view older than an applied event would revive runs that event ended.
+      if (sequence >= applied) {
+        for (const run of view.runs) {
+          if (ACTIVE.has(run.status)) active.add(run.id);
+          else active.delete(run.id);
+        }
+      }
       if (sequence <= covered) return [];
       covered = sequence;
       setOwnRequests(view);

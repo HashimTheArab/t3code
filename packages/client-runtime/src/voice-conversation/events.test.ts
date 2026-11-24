@@ -89,6 +89,19 @@ describe("thread events for voice", () => {
     expect(reducer.view(replay.projection, 30)).toEqual([]);
   });
 
+  it("speaks a replayed completion of a run first seen active in a live view", () => {
+    const t = fixtureThread();
+    const reducer = createThreadEventReducer();
+    const before = applyFixtureEvents([...t.run("run-1", "running")]);
+    expect(reducer.view(before.projection, 10)).toEqual([]);
+    const replay = applyFixtureEvents(
+      [...t.reply("run-1", "answer", "Done."), ...t.run("run-1", "completed")],
+      before.projection,
+      { firstSequence: 11, live: false },
+    );
+    expect(spoken(feed(reducer, replay.applied))).toEqual(["Done."]);
+  });
+
   it("does not speak a run that completed while disconnected, seen only in a snapshot", () => {
     const t = fixtureThread();
     const reducer = createThreadEventReducer();
@@ -146,28 +159,12 @@ describe("thread events for voice", () => {
     expect(spoken(feed(reducer, applied))).toEqual(["Here is the answer."]);
   });
 
-  it("keeps a superseded attempt's reply that finished before the steer restarted it", () => {
-    const t = fixtureThread();
-    const first = t.attempt("run-1", "attempt-1", "running");
-    const events = [
-      ...t.run("run-1", "running"),
-      ...first.events,
-      ...t.reply("run-1", "early", "Early answer.", { nodeId: first.rootNodeId }),
-      ...t.attempt("run-1", "attempt-1", "superseded").events,
-      ...t.reply("run-1", "late", "Final answer."),
-      ...t.run("run-1", "completed"),
-    ];
-    expect(spoken(feed(createThreadEventReducer(), applyFixtureEvents(events).applied))).toEqual([
-      "Early answer.",
-      "Final answer.",
-    ]);
-  });
-
   it("reports failed, interrupted and cancelled runs it saw active", () => {
     const t = fixtureThread();
     const reducer = createThreadEventReducer();
     const { applied } = applyFixtureEvents([
       ...t.run("failed", "running"),
+      ...t.run("queued-behind", "queued"),
       ...t.run("failed", "failed"),
       ...t.run("stopped", "running"),
       ...t.run("stopped", "interrupted"),
@@ -243,6 +240,31 @@ describe("thread events for voice", () => {
     const reducer = createThreadEventReducer();
     expect(reducer.view(projection, 4)).toEqual([{ kind: "request", key: "secret:secret" }]);
     expect(reducer.view(projection, 4)).toEqual([]);
+  });
+
+  it("reconciles a view's requests when an unrelated event of its batch arrived first", () => {
+    const t = fixtureThread();
+    const pending = applyFixtureEvents([
+      ...t.run("run-1", "running"),
+      ...t.secret("run-1", "secret", "pending"),
+    ]).projection;
+    const reducer = createThreadEventReducer();
+    const first = applyFixtureEvents([...t.tool("run-1", "read", "Read", {})], pending, {
+      firstSequence: 5,
+    });
+    expect(feed(reducer, first.applied)).toEqual([]);
+    expect(reducer.view(first.projection, 5)).toEqual([{ kind: "request", key: "secret:secret" }]);
+
+    // A reconnect snapshot that resolved the secret, then an event the observer saw first.
+    const snapshot = applyFixtureEvents(
+      [...t.secret("run-1", "secret", "saved")],
+      first.projection,
+    ).projection;
+    const after = applyFixtureEvents([...t.tool("run-1", "grep", "rg", {})], snapshot, {
+      firstSequence: 21,
+    });
+    expect(feed(reducer, after.applied)).toEqual([]);
+    expect(reducer.view(snapshot, 20)).toEqual([{ kind: "request-cleared", key: "secret:secret" }]);
   });
 
   it("announces a child thread's approval once and clears it", () => {
