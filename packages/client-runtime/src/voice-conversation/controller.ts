@@ -36,12 +36,12 @@ export interface StampedOnset extends Onset {
 export interface ConversationCapture {
   /**
    * Each open is a fresh capture whose sample clock may restart; `frame` fires gated or not.
-   * `ready` fires once the microphone is granted, after any permission prompt.
+   * Resolves once the microphone is granted, after any permission prompt; rejects if it cannot open.
    */
   open(
-    listener: { onset(onset: StampedOnset): void; frame(): void; ready(): void },
+    listener: { onset(onset: StampedOnset): void; frame(): void },
     options: { readonly gated: boolean },
-  ): void;
+  ): Promise<void>;
   /** Settles once the microphone is released. */
   close(): Promise<void>;
   /** Gated audio never reaches a pre-roll or a transcriber; closing also drops the pre-roll. */
@@ -168,8 +168,7 @@ interface Current {
   released: boolean; // held only: a sealed hold's text waits for release
   endSample: number | null; // set once an endpoint or cap bounds the audio
   transcript: UtteranceTranscript | null;
-  streamed: boolean;
-  cut: UtteranceCut | null; // a cut made before the stream started, sealed once it does
+  accepted: { readonly promise: Promise<void>; resolve(): void }; // the destination took the stream
 }
 
 const hasWords = (text: string) => /[\p{L}\p{N}]/u.test(text);
@@ -345,9 +344,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     entry.stage = "transcribing";
     if ("sample" in cut) entry.endSample = cut.sample;
     emit();
-    // The destination seals only audio it was asked to stream.
-    if (entry.streamed) seal(entry, cut);
-    else entry.cut = cut;
+    // The destination seals only a stream it accepted, after warm-up and any busy retries.
+    void entry.accepted.promise.then(() => {
+      if (current === entry) seal(entry, cut);
+    });
   }
 
   function seal(entry: Current, cut: UtteranceCut) {
@@ -393,8 +393,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     entry.utterance!.stream().then(
       (result) => {
         if (current !== entry) return;
-        // A cut made during warm-up waits for a stream the destination accepted.
-        if (result === "ok") return entry.cut ? seal(entry, entry.cut) : undefined;
+        if (result === "ok") return entry.accepted.resolve();
         if (retries >= BUSY_RETRIES) return abandon(entry, true, true);
         deps.timer(BUSY_RETRY_MS, () => {
           if (current === entry) stream(entry, retries + 1);
@@ -405,6 +404,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   }
 
   function begin(mode: Current["mode"], start: UtteranceStart) {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
     const entry: Current = {
       mode,
       slot: ledger.begin(threadId),
@@ -415,8 +418,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       released: false,
       endSample: null,
       transcript: null,
-      streamed: false,
-      cut: null,
+      accepted: { promise, resolve },
     };
     current = entry;
     entry.utterance = deps.utterances.open(start, {
@@ -453,9 +455,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     });
     // Behind warm() in the destination's order, so the first utterance never meets a download.
     const go = () => {
-      if (current !== entry) return;
-      entry.streamed = true;
-      stream(entry, 0);
+      if (current === entry) stream(entry, 0);
     };
     if (warming) warming.then(go, go);
     else go();
@@ -492,13 +492,14 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
 
   const lost = () => shut({ kind: "paused", reason: "microphone-lost" });
 
-  function openMic() {
+  // Settles once capture opened or could not.
+  function openMic(): Promise<void> {
     const token = acquireVoiceSession();
     if (token === null) {
       phase = { kind: "paused", reason: "microphone-busy" };
-      return emit();
+      emit();
+      return Promise.resolve();
     }
-    const from = phase;
     session = token;
     phase = { kind: "open" };
     cutoff = -Infinity; // a fresh capture may restart its sample clock
@@ -513,15 +514,24 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     framed = false;
     warm();
     gateOpen = handsFree();
+    let opened: Promise<void>;
     try {
-      capture.open(listener, { gated: !gateOpen });
+      opened = capture.open(listener, { gated: !gateOpen });
     } catch (error) {
-      // Capture never opened, so nothing else would release the lock.
-      releaseVoiceSession(detach());
-      phase = from;
-      throw error;
+      opened = Promise.reject(error);
     }
     sync();
+    // A permission prompt can take any time; frames are due only once it is answered.
+    return opened.then(
+      () => {
+        if (session === token && !framed && !stopFrames) {
+          stopFrames = deps.timer(FIRST_FRAME_MS, lost);
+        }
+      },
+      () => {
+        if (session === token) lost();
+      },
+    );
   }
 
   function detach(): VoiceSession | null {
@@ -572,11 +582,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         maxMs: HANDS_FREE_CAP_MS,
       });
     },
-    // A permission prompt can take any time; frames are due only once it is answered.
-    ready() {
-      if (session === null || framed || stopFrames) return;
-      stopFrames = deps.timer(FIRST_FRAME_MS, lost);
-    },
     frame() {
       if (session === null) return;
       lastFrame = deps.now();
@@ -587,7 +592,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
   };
 
-  openMic();
+  void openMic();
   const unsubscribe = ledger.subscribe(sync);
   if (requestOpen) ledger.withdraw(threadId);
   if (view.live) ledger.confirmSent(threadId, view.hasMessage);
@@ -632,7 +637,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       }
       const from = phase;
       await closing;
-      if (phase === from) openMic();
+      if (phase === from) await openMic();
     },
     hold: {
       start() {
