@@ -924,6 +924,8 @@
   "fac0a7eeb4021001": "Running {hook}...",
   "4fc181a2cfbdb0f5": "The agent needs you on screen.",
   "d594b5b27bdec61c": "The agent needs you on screen: {summary}",
+  "d7c8d37cef6b9293": "Code is on screen.",
+  "ff8917290f67e8f9": "a hash",
   "8822e2c36699fc5d": "Microphone access is required for voice input. Allow access in your browser or system settings and try again.",
   "124a9122bc3ecf5c": "Voice transcription is still finishing. Try again shortly.",
   "a4727d05b33fe336": "Voice transcription is not available for this language.",

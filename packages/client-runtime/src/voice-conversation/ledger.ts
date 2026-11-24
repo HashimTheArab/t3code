@@ -89,6 +89,8 @@ export interface SpokenSendLedger {
   discard(threadId: ThreadId): void;
   items(threadId: ThreadId): ReadonlyArray<SpokenSendItem>;
   hasUnknown(threadId: ThreadId): boolean;
+  /** How many sends on the thread were confirmed sent or committed, ever. */
+  sent(threadId: ThreadId): number;
   /** Call only with a live projection: one lacking a message proves nothing. */
   confirmSent(threadId: ThreadId, hasMessage: (messageId: MessageId) => boolean): void;
   /** Forgets an unsent or unknown item, releasing the thread without resending. */
@@ -129,6 +131,7 @@ interface LedgerRecord {
 export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLedger {
   const records = new Map<string, LedgerRecord>();
   const listeners = new Set<() => void>();
+  const sentCounts = new Map<ThreadId, number>();
   let nextId = 0;
 
   const notify = () => {
@@ -152,6 +155,12 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
   const release = (record: LedgerRecord) => {
     records.delete(record.id);
     pump(record.threadId);
+  };
+  const countSent = (threadId: ThreadId) =>
+    sentCounts.set(threadId, (sentCounts.get(threadId) ?? 0) + 1);
+  const confirm = (record: LedgerRecord) => {
+    countSent(record.threadId);
+    release(record);
   };
 
   function pump(threadId: ThreadId) {
@@ -177,7 +186,7 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
     const unknown = () => {
       if (!live(record) || record.status !== "sending") return;
       if (record.seen) {
-        release(record);
+        confirm(record);
         return notify();
       }
       record.status = "unknown";
@@ -185,7 +194,7 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
       deps.reconcile(input).then(
         (result) => {
           if (!live(record) || record.status !== "unknown") return;
-          if (result === "committed") release(record);
+          if (result === "committed") confirm(record);
           else unsend(record, { kind: "absent" });
           notify();
         },
@@ -194,7 +203,7 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
     };
     deps.submit(input).then((outcome) => {
       if (!live(record) || record.status !== "sending") return;
-      if (outcome.kind === "sent") release(record);
+      if (outcome.kind === "sent") confirm(record);
       else if (outcome.kind === "refused")
         unsend(record, { kind: "refused", refusal: outcome.reason });
       else if (outcome.committed === "no") unsend(record, { kind: "failed" });
@@ -256,12 +265,14 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps): SpokenSendLe
     hasUnknown(threadId) {
       return onThread(threadId).some((record) => record.status === "unknown");
     },
+    sent: (threadId) => sentCounts.get(threadId) ?? 0,
     confirmSent(threadId, hasMessage) {
       let changed = false;
       for (const record of onThread(threadId)) {
         if (!record.send || !hasMessage(record.send.messageId)) continue;
         if (record.status === "unknown") {
           records.delete(record.id);
+          countSent(threadId);
           changed = true;
         } else if (record.status === "sending") record.seen = true;
       }

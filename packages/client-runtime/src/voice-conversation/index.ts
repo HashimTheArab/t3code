@@ -38,6 +38,13 @@ export {
   type TranscriptLanguage,
 } from "./phrases.ts";
 export {
+  type SpeechCue,
+  type SpeechDeps,
+  type SpeechOutput,
+  type SpeechState,
+  type SpeechVoice,
+} from "./speech.ts";
+export {
   createThreadEventReducer,
   requestAnnouncement,
   runAnswerItems,
