@@ -90,6 +90,7 @@ const THREADS = {
     ],
   },
   aside: threadWithHistory("aside", 1),
+  strip: threadWithHistory("strip", 1),
 } satisfies Record<string, FakeThread>;
 
 /** The app on `open`, with voice consent for its environment and faked devices. */
@@ -242,6 +243,9 @@ it("a new draft cannot talk and voice loads nothing for its reserved thread", as
   // The shell snapshot has arrived once the sidebar lists the project, so the connection is up.
   await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
   await vi.waitFor(() => expect(voice()?.availability).toBe("Send a first message to talk"));
+  const talk = page.getByRole("button", { name: "Voice conversation" });
+  await expect.element(talk).toHaveAttribute("aria-disabled", "true");
+  await expect.element(talk).toHaveAccessibleDescription("Send a first message to talk");
 
   expect(threadSubscriptionsOpened()).not.toContain(threadId);
   const threadRequests = fetchSpy.mock.calls
@@ -439,4 +443,62 @@ it("a voice send and a queued edit never overlap, and an unknown send outlives t
   await expect.element(editor).toHaveTextContent("typed draft");
   expect(spokenSends()).toHaveLength(1);
   expect(app.devices.sockets.filter((socket) => !socket.closed)).toEqual([]);
+});
+
+it("the composer's voice button runs a conversation the strip follows, and End gives the composer back", async () => {
+  const thread = THREADS.strip;
+  await using app = await openApp(thread, {
+    holdCommand: (command) => command.type === "message.dispatch",
+  });
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.type(editor, "typed draft");
+  const talk = page.getByRole("button", { name: "Voice conversation" });
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  await expect.element(talk).not.toHaveAttribute("aria-disabled");
+  await talk.click();
+  await vi.waitFor(() => expect(app.devices.listening).toBe(true));
+  await expect.element(page.getByText("Listening", { exact: true })).toBeVisible();
+  await expect.element(talk).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "On headphones (this conversation only)" }).click();
+  await vi.waitFor(() => expect(voice()?.state?.headphones).toBe(true));
+
+  // A server that streams previews anyway: the strip shows none until the transcript returns.
+  app.devices.play(1_000, "silence");
+  app.devices.play(800, "speech");
+  await vi.waitFor(() => expect(app.devices.sockets).toHaveLength(1));
+  const socket = app.devices.sockets[0]!;
+  socket.preview = { committed: "never", tentative: " mind" };
+  socket.ready();
+  socket.receive({ type: "speech-start", startSample: 8_000 });
+  await expect.element(page.getByText("Hearing you", { exact: true })).toBeVisible();
+  app.devices.play(400, "silence");
+  socket.receive({ type: "endpoint", endSample: 8_000 + 800 * 16, voicedMs: 780 });
+  app.devices.play(2_000, "silence");
+  await expect.element(page.getByText("Transcribing…", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("never", { exact: false })).not.toBeInTheDocument();
+  transcribe(socket, "Never mind.");
+  await expect.element(page.getByText("Not sent: you said a cancel phrase")).toBeVisible();
+  await expect.element(page.getByText("Never mind.")).toBeVisible();
+
+  transcribe(await speak(app.devices), "refactor the parser");
+  await expect.element(page.getByText("Sending", { exact: true })).toBeVisible();
+  await rejectPendingCommand("A request is waiting.", "request-pending");
+  await expect
+    .element(page.getByText("Refused: a request is waiting for your answer"))
+    .toBeVisible();
+  await page.getByRole("button", { name: "Move to composer" }).click();
+  await expect.element(editor).toHaveTextContent("typed draft refactor the parser");
+  await expect
+    .element(page.getByText("Refused: a request is waiting for your answer"))
+    .not.toBeInTheDocument();
+  await vi.waitFor(() => expect(voice()?.sends).toEqual([]));
+
+  await page.getByRole("button", { name: "End voice conversation" }).click();
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+  await expect.element(page.getByText("Listening", { exact: true })).not.toBeInTheDocument();
+  await expect.element(talk).toHaveAttribute("aria-pressed", "false");
+  await vi.waitFor(() => expect(app.devices.stopTrack).toHaveBeenCalledOnce());
+  await expect.element(editor).toHaveTextContent("typed draft refactor the parser");
+  expect(spokenSends().map((send) => send.text)).toEqual(["refactor the parser"]);
 });

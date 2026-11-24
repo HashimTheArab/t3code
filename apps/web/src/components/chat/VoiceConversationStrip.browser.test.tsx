@@ -1,0 +1,382 @@
+import type { ConversationState, SpokenSendItem } from "@t3tools/client-runtime/voice-conversation";
+import { MessageId } from "@t3tools/contracts";
+import { Profiler, type ReactNode } from "react";
+import { expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
+
+import type { VoiceConversation } from "~/speech/useVoiceConversation";
+import { render } from "../../../test/render";
+import {
+  VoiceConversationAnnouncer,
+  VoiceConversationButton,
+  VoiceConversationStrip,
+} from "./VoiceConversationStrip";
+
+const SPEECH = { speaking: false, replyReady: false, caption: null, more: false, voiceOff: false };
+const conversationState = (patch: Partial<ConversationState> = {}): ConversationState => ({
+  status: { kind: "listening" },
+  gate: [],
+  utterance: null,
+  headphones: false,
+  speech: SPEECH,
+  transcript: null,
+  notice: null,
+  ...patch,
+});
+
+/** The hook's output as the composer receives it, with its taps recorded. */
+function fakeVoice(patch: Partial<VoiceConversation> = {}) {
+  const levels = new Set<(rms: number) => void>();
+  const voice: VoiceConversation = {
+    availability: null,
+    state: conversationState(),
+    sends: [],
+    sentCount: 0,
+    sending: false,
+    resumeBlocked: null,
+    captionsNotice: null,
+    start: vi.fn(),
+    end: vi.fn(),
+    resume: vi.fn(),
+    stop: vi.fn(),
+    headphones: vi.fn(),
+    mute: vi.fn(),
+    audio: { stop: vi.fn(), repeat: vi.fn(), readMore: vi.fn(), voiceOff: vi.fn() },
+    subscribeLevel: (listener) => {
+      levels.add(listener);
+      return () => {
+        levels.delete(listener);
+      };
+    },
+    timing: () => ({
+      marks: [
+        { kind: "gate-onset", at: 1_000 },
+        { kind: "endpoint", at: 1_850, detail: "server" },
+      ],
+      noSpeech: 2,
+    }),
+    dismiss: vi.fn(),
+    take: vi.fn(() => null),
+    ...patch,
+  };
+  return { voice, levels };
+}
+
+const sendItem = (
+  id: string,
+  status: SpokenSendItem["status"],
+  reason: SpokenSendItem["reason"] = null,
+): SpokenSendItem => ({ id, text: `said ${id}`, status, reason, messageId: MessageId.make(id) });
+
+function strip(
+  voice: VoiceConversation,
+  options: {
+    readonly working?: boolean;
+    readonly runs?: ReadonlyArray<{ userMessageId: MessageId; status: "queued" | "running" }>;
+    readonly onMove?: (item: SpokenSendItem) => void;
+    readonly announcer?: boolean;
+  } = {},
+): ReactNode {
+  return (
+    <>
+      {options.announcer ? (
+        <VoiceConversationAnnouncer state={voice.state} working={options.working ?? false} />
+      ) : null}
+      <VoiceConversationStrip
+        voice={voice}
+        working={options.working ?? false}
+        runs={options.runs ?? []}
+        onMoveToComposer={options.onMove ?? (() => {})}
+      />
+    </>
+  );
+}
+
+const REASONS = [
+  "This connection cannot change threads.",
+  "This thread is read-only.",
+  "Unarchive the thread to talk",
+  "Send a first message to talk",
+  "Return to the thread to talk",
+  "Voice conversations need HTTPS or localhost.",
+  "This browser cannot keep voice to one tab, so conversations are unavailable.",
+  "This browser cannot capture audio.",
+  "Choose where speech is transcribed in Settings → Voice.",
+  "Waiting for the thread to sync",
+  "This server cannot take spoken messages. Update it to talk.",
+  "Transcription connection lost",
+];
+
+it("the voice button is aria-disabled with each reason, and otherwise starts inside the click", async () => {
+  const activations: boolean[] = [];
+  const onStart = vi.fn(() => activations.push(navigator.userActivation.isActive));
+  const onEnd = vi.fn();
+  const button = (availability: string | null, active = false) => (
+    <VoiceConversationButton
+      availability={availability}
+      active={active}
+      onStart={onStart}
+      onEnd={onEnd}
+    />
+  );
+  await using screen = await render(button(REASONS[0]!), { router: false });
+  const control = screen.getByRole("button", { name: "Voice conversation" });
+  for (const reason of REASONS) {
+    await screen.rerender(button(reason));
+    await expect.element(control).toHaveAttribute("aria-disabled", "true");
+    await expect.element(control).toHaveAccessibleDescription(reason);
+    // Focusable and clickable, so its tooltip can explain; the click does nothing.
+    await userEvent.click(control, { force: true });
+  }
+  expect(onStart).not.toHaveBeenCalled();
+
+  await screen.rerender(button(null));
+  await expect.element(control).not.toHaveAttribute("aria-disabled");
+  await userEvent.click(control);
+  expect(activations).toEqual([true]);
+  // A conversation that cannot resume still ends.
+  await screen.rerender(button("Waiting for the thread to sync", true));
+  await expect.element(control).toHaveAttribute("aria-pressed", "true");
+  await expect.element(control).not.toHaveAttribute("aria-disabled");
+  await userEvent.click(control);
+  expect(onEnd).toHaveBeenCalledOnce();
+});
+
+it("names each state, and each action reaches the conversation", async () => {
+  const { voice } = fakeVoice();
+  await using screen = await render(strip(voice), { router: false });
+  const speaking = { ...SPEECH, speaking: true };
+  const states: Array<[Partial<ConversationState>, boolean, string]> = [
+    [{}, false, "Listening"],
+    [{ status: { kind: "capturing" } }, false, "Hearing you"],
+    [{ status: { kind: "transcribing" } }, false, "Transcribing…"],
+    [{ status: { kind: "sending" } }, false, "Still sending"],
+    [{}, true, "Working"],
+    [
+      { status: { kind: "capturing" }, speech: { ...SPEECH, replyReady: true } },
+      true,
+      "Reply ready",
+    ],
+    [{ speech: speaking }, true, "Speaking"],
+    [{ gate: ["request"] }, true, "Answer on screen"],
+    [{ gate: ["editing"] }, false, "Paused while you edit a queued message"],
+    [{ gate: ["send-unknown"] }, false, "A voice message may not have been sent"],
+    [{ status: { kind: "standby", reason: "idle" } }, false, "Standby after a quiet spell"],
+    [{ status: { kind: "standby", reason: "presence" } }, false, "Standby: are you still there?"],
+    [{ status: { kind: "muted" } }, false, "Muted"],
+    [{ status: { kind: "paused", reason: "connection-lost" } }, false, "Connection lost"],
+    [
+      { status: { kind: "paused", reason: "microphone-busy" } },
+      false,
+      "Microphone in use elsewhere",
+    ],
+    [{ status: { kind: "paused", reason: "stopped" } }, false, "Stopped"],
+  ];
+  for (const [patch, working, label] of states) {
+    await screen.rerender(strip({ ...voice, state: conversationState(patch) }, { working }));
+    await expect.element(screen.getByText(label, { exact: true })).toBeVisible();
+  }
+
+  // Stopped offers Resume, refused with its reason until the thread can take speech again.
+  const stopped = conversationState({ status: { kind: "paused", reason: "stopped" } });
+  await screen.rerender(
+    strip({ ...voice, state: stopped, resumeBlocked: "Waiting for the thread to sync" }),
+  );
+  const resume = screen.getByRole("button", { name: "Resume" });
+  await expect.element(resume).toHaveAccessibleDescription("Waiting for the thread to sync");
+  await userEvent.click(resume, { force: true });
+  expect(voice.resume).not.toHaveBeenCalled();
+  await screen.rerender(strip({ ...voice, state: stopped, resumeBlocked: null }));
+  await userEvent.click(resume);
+  expect(voice.resume).toHaveBeenCalledOnce();
+
+  const playing = conversationState({
+    speech: { ...speaking, caption: "All tests pass.", more: true },
+  });
+  await screen.rerender(strip({ ...voice, state: playing }));
+  await expect
+    .element(screen.getByText("To interrupt, press Stop audio or the dictation shortcut."))
+    .toBeVisible();
+  await expect.element(screen.getByText("All tests pass.")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Stop audio" }));
+  await userEvent.click(screen.getByRole("button", { name: "Repeat" }));
+  await userEvent.click(screen.getByRole("button", { name: "Read more" }));
+  await userEvent.click(screen.getByRole("button", { name: "Voice off" }));
+  await userEvent.click(screen.getByRole("button", { name: "Mute" }));
+  await userEvent.click(
+    screen.getByRole("button", { name: "On headphones (this conversation only)" }),
+  );
+  await userEvent.click(screen.getByRole("button", { name: "End voice conversation" }));
+  expect(voice.audio.stop).toHaveBeenCalledOnce();
+  expect(voice.audio.repeat).toHaveBeenCalledOnce();
+  expect(voice.audio.readMore).toHaveBeenCalledOnce();
+  expect(voice.audio.voiceOff).toHaveBeenCalledWith(true, expect.anything());
+  expect(voice.mute).toHaveBeenCalledWith(true, expect.anything());
+  expect(voice.headphones).toHaveBeenCalledWith(true, expect.anything());
+  expect(voice.end).toHaveBeenCalledOnce();
+  // On headphones, talking interrupts, so the half-duplex hint goes.
+  await screen.rerender(strip({ ...voice, state: { ...playing, headphones: true } }));
+  await expect
+    .element(screen.getByText("To interrupt, press Stop audio or the dictation shortcut."))
+    .not.toBeInTheDocument();
+
+  await userEvent.click(screen.getByRole("button", { name: "Voice timing" }));
+  await expect.element(page.getByText("endpoint (server)")).toBeVisible();
+  await expect.element(page.getByText("+850 ms")).toBeVisible();
+  await expect.element(page.getByText("2 onsets heard no speech")).toBeVisible();
+});
+
+it("shows each voice message's status, with a way out for one that was not sent", async () => {
+  const { voice } = fakeVoice();
+  const onMove = vi.fn();
+  await using screen = await render(strip(voice), { router: false });
+
+  const sending = sendItem("one", "sending");
+  await screen.rerender(strip({ ...voice, sends: [sending] }));
+  await expect.element(screen.getByText("Sending", { exact: true })).toBeVisible();
+  await screen.rerender(strip({ ...voice, sends: [], sentCount: 1 }));
+  await expect.element(screen.getByText("Sent", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("said one")).toBeVisible();
+  await screen.rerender(
+    strip(
+      { ...voice, sends: [], sentCount: 1 },
+      { runs: [{ userMessageId: sending.messageId, status: "queued" }] },
+    ),
+  );
+  await expect.element(screen.getByText("Queued", { exact: true })).toBeVisible();
+
+  const refused = sendItem("two", "unsent", { kind: "refused", refusal: "request-pending" });
+  const unknown = sendItem("three", "unknown");
+  await screen.rerender(strip({ ...voice, sends: [refused, unknown], sentCount: 1 }, { onMove }));
+  await expect
+    .element(screen.getByText("Refused: a request is waiting for your answer"))
+    .toBeVisible();
+  await expect.element(screen.getByText("May not have been sent")).toBeVisible();
+  // Only a message known unsent can move to the composer; an unknown one may still arrive.
+  const moves = screen.getByRole("button", { name: "Move to composer" });
+  await expect.element(moves).toBeVisible();
+  expect(moves.elements()).toHaveLength(1);
+  await userEvent.click(moves);
+  expect(onMove).toHaveBeenCalledWith(refused);
+  const dismisses = screen.getByRole("button", { name: "Dismiss" });
+  expect(dismisses.elements()).toHaveLength(2);
+  await userEvent.click(dismisses.nth(1));
+  expect(voice.dismiss).toHaveBeenCalledWith("three");
+
+  const dropped = (text: string, seq: number) =>
+    strip({
+      ...voice,
+      state: conversationState({
+        transcript: { text, seq },
+        notice: { kind: "cancel-phrase", seq },
+      }),
+    });
+  const hint = screen.getByText("The composer's Stop button stops the agent.");
+  await screen.rerender(dropped("cancel", 1));
+  await expect.element(screen.getByText("Not sent: you said a cancel phrase")).toBeVisible();
+  await expect.element(hint).not.toBeInTheDocument();
+  await screen.rerender(dropped("Stop.", 2));
+  await expect.element(hint).toBeVisible();
+  // The next transcript replaces the notice.
+  await screen.rerender(
+    strip({
+      ...voice,
+      state: conversationState({
+        transcript: { text: "run the tests", seq: 3 },
+        notice: { kind: "cancel-phrase", seq: 2 },
+      }),
+    }),
+  );
+  await expect
+    .element(screen.getByText("Not sent: you said a cancel phrase"))
+    .not.toBeInTheDocument();
+});
+
+it("speaks state only while capture is closed, and never captions", async () => {
+  const { voice } = fakeVoice();
+  await using screen = await render(strip(voice, { announcer: true }), { router: false });
+  const region = screen.container.querySelector<HTMLElement>("[data-voice-announcer]")!;
+  expect(region.getAttribute("aria-live")).toBe("polite");
+  let delivered = 0;
+  const writes = new MutationObserver((records) => {
+    delivered += records.length;
+  });
+  writes.observe(region, { childList: true, characterData: true, subtree: true });
+  const show = async (state: ConversationState | null) => {
+    delivered = 0;
+    await screen.rerender(strip({ ...voice, state }, { announcer: true }));
+    return delivered + writes.takeRecords().length;
+  };
+  const caption = { ...SPEECH, speaking: true, caption: "The build is green." };
+
+  for (const open of [
+    conversationState({ status: { kind: "capturing" } }),
+    conversationState({ status: { kind: "transcribing" } }),
+    conversationState({ status: { kind: "sending" } }),
+    conversationState({ speech: caption }),
+  ]) {
+    expect(await show(open)).toBe(0);
+  }
+  expect(region.textContent).toBe("");
+  const shown = screen.container.querySelector("[data-voice-caption]")!;
+  expect(shown.textContent).toBe("The build is green.");
+  expect(shown.closest("[aria-live]")).toBeNull();
+
+  expect(await show(conversationState({ status: { kind: "muted" } }))).toBeGreaterThan(0);
+  expect(region.textContent).toBe("Muted");
+  expect(await show(conversationState({ speech: caption }))).toBe(0);
+  expect(
+    await show(
+      conversationState({ status: { kind: "paused", reason: "stopped" }, speech: caption }),
+    ),
+  ).toBeGreaterThan(0);
+  expect(region.textContent).toBe("Stopped");
+  expect(await show(null)).toBeGreaterThan(0);
+  expect(region.textContent).toBe("Voice conversation ended");
+  writes.disconnect();
+});
+
+it("draws the meter only while an utterance is heard, outside React, and not under reduced motion", async () => {
+  const { voice, levels } = fakeVoice();
+  let commits = 0;
+  const profiled = (state: ConversationState) => (
+    <Profiler id="strip" onRender={() => commits++}>
+      {strip({ ...voice, state })}
+    </Profiler>
+  );
+  const meter = page.getByRole("img", { name: "Microphone level" });
+  {
+    await using screen = await render(profiled(conversationState()), { router: false });
+    await expect.element(meter).not.toBeInTheDocument();
+    expect(levels.size).toBe(0);
+
+    await screen.rerender(profiled(conversationState({ status: { kind: "capturing" } })));
+    await expect.element(meter).toBeVisible();
+    expect(levels.size).toBe(1);
+    const bar = meter.element().firstElementChild as HTMLElement;
+    const before = commits;
+    for (const listener of levels) listener(0.2);
+    expect(bar.style.scale).not.toBe("");
+    expect(commits).toBe(before);
+
+    await screen.rerender(profiled(conversationState()));
+    await expect.element(meter).not.toBeInTheDocument();
+    expect(levels.size).toBe(0);
+  }
+
+  const realMatchMedia = window.matchMedia.bind(window);
+  using _reduced = vi
+    .spyOn(window, "matchMedia")
+    .mockImplementation((query) =>
+      realMatchMedia(query === "(prefers-reduced-motion: reduce)" ? "all" : query),
+    );
+  await using _screen = await render(
+    profiled(conversationState({ status: { kind: "capturing" } })),
+    { router: false },
+  );
+  await expect.element(page.getByText("Hearing you")).toBeVisible();
+  await expect.element(meter).not.toBeInTheDocument();
+  expect(levels.size).toBe(0);
+});

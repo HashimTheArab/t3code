@@ -1,7 +1,7 @@
 // The device side of a voice conversation, faked at the browser's own boundaries: the
 // microphone and audio graph (running the real capture worklet), the /ws/voice socket, the
 // environment's speech HTTP routes, system speech and the clock audio is stamped with.
-import type { SpeechStreamEvent } from "@t3tools/contracts";
+import type { SpeechStreamEvent, SpeechStreamText } from "@t3tools/contracts";
 import { vi } from "vite-plus/test";
 
 import { voiceClock } from "../src/speech/useVoiceConversation";
@@ -52,6 +52,8 @@ export interface FakeVoiceSocket {
   closed: boolean;
   /** Commands the client sent, such as `start` and `finish`. */
   readonly commands: Array<{ readonly type: string }>;
+  /** Live preview text each later audio acknowledgement carries, as an older server sends. */
+  preview: SpeechStreamText | null;
   /** The server accepts the stream with endpointing. */
   ready(): void;
   receive(event: SpeechStreamEvent): void;
@@ -147,6 +149,7 @@ export function installVoiceDevices() {
       class extends EventTarget implements FakeVoiceSocket {
         closed = false;
         readonly commands: Array<{ readonly type: string }> = [];
+        preview: SpeechStreamText | null = null;
         constructor(readonly url: string) {
           super();
           sockets.push(this);
@@ -157,7 +160,7 @@ export function installVoiceDevices() {
           // The server acknowledges each audio frame, so the client keeps sending.
           else
             queueMicrotask(() =>
-              this.receive({ type: "update", revision: ++this.revision, text: null }),
+              this.receive({ type: "update", revision: ++this.revision, text: this.preview }),
             );
         }
         close() {
