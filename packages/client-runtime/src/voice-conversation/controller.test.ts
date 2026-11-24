@@ -1171,7 +1171,7 @@ describe("conversation lifecycle", () => {
     expect(h.capture.opens).toBe(2);
   });
 
-  it("a hold released while warm() is pending seals its audio only after it streams", async () => {
+  it("a hold released while warm() is pending seals its audio only once a stream is accepted", async () => {
     const warm = deferred<void>();
     const streamLog: string[] = [];
     const h = await harness({ warm: () => warm.promise, streamLog });
@@ -1183,12 +1183,34 @@ describe("conversation lifecycle", () => {
 
     warm.resolve();
     await warm.promise;
-    expect(streamLog).toEqual(["stream", "end"]);
     const held = h.utterances[0]!;
+    held.streams[0]!.resolve("busy");
+    await held.streams[0]!.promise;
+    expect(streamLog).toEqual(["stream"]);
+    h.pass(250);
+    held.streams[1]!.resolve("ok");
+    await held.streams[1]!.promise;
+    expect(streamLog).toEqual(["stream", "stream", "end"]);
     expect(held.ends.map(({ cut }) => cut)).toEqual([{ at: releasedAt }]);
-    held.streams[0]!.resolve("ok");
     await h.finish(held, "first hold");
     expect(h.texts()).toEqual(["first hold"]);
+  });
+
+  it("a hold released during warm-up never seals an utterance that failed before its stream was accepted", async () => {
+    const warm = deferred<void>();
+    const streamLog: string[] = [];
+    const h = await harness({ warm: () => warm.promise, streamLog });
+    h.controller.hold.start();
+    h.pass(1000);
+    h.controller.hold.release();
+    warm.resolve();
+    await warm.promise;
+    const held = h.utterances[0]!;
+    held.events.failed();
+    held.streams[0]!.resolve("ok");
+    await held.streams[0]!.promise;
+    expect(streamLog).toEqual(["stream"]);
+    expect(h.controller.hold.start()).toBe(true);
   });
 
   it("a second start ends the first before it opens capture; end is idempotent and settles after release", async () => {

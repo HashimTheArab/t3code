@@ -389,7 +389,9 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   function stream(entry: Current, retries: number) {
     entry.utterance!.stream().then(
       (result) => {
-        if (current !== entry || result === "ok") return;
+        if (current !== entry) return;
+        // A cut made during warm-up waits for a stream the destination accepted.
+        if (result === "ok") return entry.cut ? seal(entry, entry.cut) : undefined;
         if (retries >= BUSY_RETRIES) return abandon(entry, true, true);
         deps.timer(BUSY_RETRY_MS, () => {
           if (current === entry) stream(entry, retries + 1);
@@ -451,7 +453,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       if (current !== entry) return;
       entry.streamed = true;
       stream(entry, 0);
-      if (entry.cut) seal(entry, entry.cut);
     };
     if (warming) warming.then(go, go);
     else go();
