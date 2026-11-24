@@ -557,14 +557,13 @@ export function createBrowserConversationCapture(input: {
     // Ends a stream that lost its endpointer, or a batch recording, at the fallback's end.
     const fallbackEnd = () =>
       energyEnd &&
-      listener.endpoint(
-        { endSample: Math.max(energyEnd.endSample, takeover), voicedMs: energyEnd.voicedMs },
-        "fallback",
-      );
-    const enterFallback = (at = from) => {
+      listener.endpoint({
+        endSample: Math.max(energyEnd.endSample, takeover),
+        voicedMs: energyEnd.voicedMs,
+      });
+    const enterFallback = () => {
       if (fallback) return;
       fallback = true;
-      takeover = at;
       if (heardSpeech) listener.speechStart("fallback");
       fallbackEnd();
     };
@@ -672,10 +671,13 @@ export function createBrowserConversationCapture(input: {
             },
             onSpeechStart: () => listener.speechStart("server"),
             onEndpoint: ({ endSample, voicedMs }) =>
-              listener.endpoint({ endSample: (base ?? from) + endSample, voicedMs }, "server"),
+              listener.endpoint({ endSample: (base ?? from) + endSample, voicedMs }),
             onNoSpeech: () => listener.noSpeech(),
             // Audio before the loss was the server's to endpoint, so the fallback ends no earlier.
-            onEndpointingLost: () => enterFallback(heardThrough),
+            onEndpointingLost: () => {
+              takeover = heardThrough;
+              enterFallback();
+            },
           },
         });
         if (done) {

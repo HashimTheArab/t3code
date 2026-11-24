@@ -369,9 +369,7 @@ async function harness(
       const utterance = h.onset()!;
       utterance.streams[0]!.resolve("ok");
       utterance.events.speechStart("server");
-      // Only a fallback reports less voice than Silero's speech start.
-      const by = voicedMs < 250 ? "fallback" : "server";
-      utterance.events.endpoint({ endSample: h.pass(voicedMs), voicedMs }, by);
+      utterance.events.endpoint({ endSample: h.pass(voicedMs), voicedMs });
       return utterance;
     },
     /** Waits until the controller sealed the utterance's audio. */
@@ -550,7 +548,7 @@ describe("conversation filters", () => {
     h.pass(100);
     const utterance = h.onset()!;
     utterance.streams[0]!.resolve("ok");
-    utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200 }, "fallback");
+    utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200 });
 
     expect(utterance.ends).toEqual([]);
     expect(utterance.cancelled).toBe(true);
@@ -571,7 +569,7 @@ describe("conversation filters", () => {
       const utterance = h.onset()!;
       utterance.streams[0]!.resolve("ok");
       utterance.events.speechStart(by);
-      utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200 }, "fallback");
+      utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200 });
 
       expect(utterance.cancelled).toBe(!kept);
       expect(h.state().notice?.kind ?? null).toBe(kept ? null : "too-short");
@@ -604,7 +602,7 @@ describe("conversation filters", () => {
       expect(h.state().utterance).toEqual({ mode: "held", phase: "hearing", text: "" });
       expect(h.controller.hold.start()).toBe(false);
       held.streams[0]!.resolve("ok");
-      held.events.endpoint({ endSample: h.pass(400), voicedMs: 100 }, "fallback");
+      held.events.endpoint({ endSample: h.pass(400), voicedMs: 100 });
       held.events.noSpeech();
       expect(held.ends).toEqual([]);
       expect(held.cancelled).toBe(false);
@@ -668,7 +666,7 @@ describe("conversation pipeline", () => {
     h.pass(100);
     expect(h.onset()).toBeNull(); // still hearing
     expect(third.ends).toEqual([]);
-    third.events.endpoint({ endSample: h.pass(500), voicedMs: 500 }, "server");
+    third.events.endpoint({ endSample: h.pass(500), voicedMs: 500 });
     await h.finish(third, "third");
 
     expect(h.utterances.map((utterance) => utterance.ends.length)).toEqual([1, 1, 1]);
@@ -816,7 +814,7 @@ describe("conversation request gate", () => {
       utterance.streams[0]!.resolve("ok");
       utterance.events.speechStart("server");
       if (stage === "transcribing")
-        utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 600 }, "server");
+        utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 600 });
       h.pass(100);
       h.controller.request(true);
 
@@ -1613,7 +1611,7 @@ describe("conversation speech", () => {
     expect(h.state().speech).toMatchObject({ replyReady: true, caption: "Done. Tests pass." });
 
     const endSample = h.pass(25_000);
-    utterance.events.endpoint({ endSample, voicedMs: 29_000 }, "server");
+    utterance.events.endpoint({ endSample, voicedMs: 29_000 });
     h.controller.threadEvents([answer("run-2", "Second.")]);
     expect(h.status()).toEqual({ kind: "transcribing" });
     expect(h.sounds).toEqual([]);
@@ -1632,7 +1630,7 @@ describe("conversation speech", () => {
       "a cancel phrase",
       async (h, utterance) => {
         utterance.events.speechStart("server");
-        utterance.events.endpoint({ endSample: h.pass(800), voicedMs: 800 }, "server");
+        utterance.events.endpoint({ endSample: h.pass(800), voicedMs: 800 });
         await h.finish(utterance, "never mind");
       },
     ],
@@ -1646,8 +1644,7 @@ describe("conversation speech", () => {
     ],
     [
       "a too-short endpoint",
-      (h, utterance) =>
-        utterance.events.endpoint({ endSample: h.pass(100), voicedMs: 100 }, "fallback"),
+      (h, utterance) => utterance.events.endpoint({ endSample: h.pass(100), voicedMs: 100 }),
     ],
     ["no speech after a gate onset", (_h, utterance) => utterance.events.noSpeech()],
   ])("%s releases a held reply at once", async (_label, drop) => {
@@ -1721,7 +1718,7 @@ describe("conversation speech", () => {
       expect(speaking.signal.aborted).toBe(true);
 
       if (fallback) utterance.streams[0]!.resolve("ok");
-      utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500 }, "server");
+      utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500 });
       await h.finish(utterance, text);
       expect(h.texts()).toEqual(sent);
       expect(h.heard()).toEqual(["cue:done", "Done."]);
@@ -1740,7 +1737,7 @@ describe("conversation speech", () => {
     h.controller.threadEvents([answer("run-2", "Second.")]);
     utterance.events.speechStart("server");
 
-    utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500 }, "server");
+    utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500 });
     await h.finish(utterance, "stop");
     expect(h.texts()).toEqual([]);
     expect(await h.drain()).toEqual(["cue:done", "Done.", "cue:done", "Second."]);

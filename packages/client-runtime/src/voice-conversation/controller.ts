@@ -80,11 +80,7 @@ export interface UtteranceTranscript {
 export interface UtteranceListener {
   /** Speech confirmed by the server's Silero, or by the fallback endpoint's sustained onset. */
   speechStart(by: "server" | "fallback"): void;
-  /** `by` names the endpoint's source for diagnostics. */
-  endpoint(
-    endpoint: { readonly endSample: number; readonly voicedMs: number },
-    by: "server" | "fallback",
-  ): void;
+  endpoint(endpoint: { readonly endSample: number; readonly voicedMs: number }): void;
   noSpeech(): void;
   capped(at: { readonly endSample: number }): void; // terminal: `maxMs` reached
   failed(): void; // terminal; the destination is already released

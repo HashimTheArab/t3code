@@ -36,11 +36,13 @@ const PRE_ROLL_MS = 500;
 // dBFS; the floor starts here and never sinks below it, so capture that opens mid-word or on
 // digital silence cannot set a floor far from the room's real noise.
 const AMBIENT_FLOOR_DB = -65;
-export const FLOOR_FALL_SECONDS = 0.2;
+const FLOOR_FALL_SECONDS = 0.2;
 // Fast enough to follow automatic gain rising through silence, slow enough that speech cannot.
 const FLOOR_RISE_DB_PER_SECOND = 6;
 
 export const levelDb = (rms: number) => 20 * Math.log10(Math.max(rms, 1e-5));
+export const fallFloor = (floor: number, level: number, seconds: number) =>
+  floor + (level - floor) * (1 - Math.exp(-seconds / FLOOR_FALL_SECONDS));
 
 /** Returns a pure onset gate: no clock or timers, only the frames' sample positions. */
 export function createOnsetGate(sampleRate: number): OnsetGate {
@@ -63,7 +65,7 @@ export function createOnsetGate(sampleRate: number): OnsetGate {
       floor = Math.max(
         AMBIENT_FLOOR_DB,
         level < floor
-          ? floor + (level - floor) * (1 - Math.exp(-seconds / FLOOR_FALL_SECONDS))
+          ? fallFloor(floor, level, seconds)
           : floor + Math.min(level - floor, FLOOR_RISE_DB_PER_SECOND * seconds),
       );
       if (!armed) return null;
