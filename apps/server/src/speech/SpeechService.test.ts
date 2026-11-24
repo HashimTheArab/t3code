@@ -741,19 +741,34 @@ it.effect("closes its scope without waiting for hung native inference", () =>
 
 it.effect("reports unsupported hosts without wrapping a synthetic cause", () =>
   Effect.gen(function* () {
-    const result = yield* Effect.gen(function* () {
+    const upload = vi.fn(() => Effect.succeed("uploaded"));
+    const { status, failures } = yield* Effect.gen(function* () {
       const speech = yield* SpeechService.SpeechService;
-      return yield* Effect.result(speech.transcribe(pcm(), DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS));
+      return {
+        status: yield* speech.status,
+        failures: [
+          yield* Effect.flip(speech.transcribe(pcm(), DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS)),
+          // A cloud stream still needs native Silero, so clients choose batch from status.
+          yield* Effect.flip(
+            speech
+              .startEndpointingStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, upload)
+              .pipe(Effect.scoped),
+          ),
+        ],
+      };
     }).pipe(
       Effect.provide(layer),
       Effect.provideService(HostProcess.Platform, "win32"),
       Effect.provideService(HostProcess.Architecture, "arm64"),
     );
-    expect(Result.isFailure(result) && result.failure).toMatchObject({
-      _tag: "SpeechUnsupportedPlatformError",
-      platform: "win32",
-      architecture: "arm64",
-    });
+    expect(status).toMatchObject({ supported: false });
+    for (const failure of failures)
+      expect(failure).toMatchObject({
+        _tag: "SpeechUnsupportedPlatformError",
+        platform: "win32",
+        architecture: "arm64",
+      });
+    expect(upload).not.toHaveBeenCalled();
   }),
 );
 

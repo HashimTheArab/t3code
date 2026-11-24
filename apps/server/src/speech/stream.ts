@@ -1,5 +1,7 @@
 import {
   AuthOrchestrationOperateScope,
+  type CloudSpeechError,
+  type ServerSettingsError,
   SPEECH_STREAM_PATH,
   SPEECH_STREAM_MAX_CHUNK_BYTES,
   SpeechStreamCommand,
@@ -18,6 +20,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Socket from "effect/socket/Socket";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as CloudSpeech from "./CloudSpeech.ts";
 import * as SpeechService from "./SpeechService.ts";
 
 // A recording client streams audio continuously; behind a proxy a vanished
@@ -30,6 +33,7 @@ const decodeCommand = Schema.decodeUnknownEffect(Schema.fromJsonString(SpeechStr
 export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   socket: Socket.Socket,
   speech: Pick<SpeechService.SpeechService["Service"], "startStream" | "startEndpointingStream">,
+  cloud: Pick<CloudSpeech.CloudSpeech["Service"], "transcribe">,
 ) {
   // Forked first so it closes last: on teardown native cleanup runs only after the
   // frame processor has stopped and the transport has closed.
@@ -42,6 +46,8 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   let conversation: SpeechService.EndpointingStream | undefined;
   let acknowledged = 0;
   let endpointed = false;
+  // A cloud utterance uploads only on the client's consent-checked `finish`, never at the endpoint.
+  let cloudStream = false;
   // Transcribes the utterance after an endpoint while the processor keeps acknowledging audio.
   let terminal: Fiber.Fiber<unknown, unknown> | undefined;
   let ended = false;
@@ -65,7 +71,11 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   const answer = (
     effect: Effect.Effect<
       void,
-      SpeechService.SpeechError | Schema.SchemaError | Socket.SocketError
+      | SpeechService.SpeechError
+      | CloudSpeechError
+      | ServerSettingsError
+      | Schema.SchemaError
+      | Socket.SocketError
     >,
   ) =>
     effect.pipe(
@@ -73,6 +83,10 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
         SpeechBusyError: (cause) =>
           Effect.logInfo("live transcription refused while speech is busy", { cause }).pipe(
             Effect.andThen(fail("Speech transcription is busy. Try again in a moment.", "busy")),
+          ),
+        CloudSpeechError: (cause) =>
+          Effect.logInfo("cloud transcription failed", { cause }).pipe(
+            Effect.andThen(fail(cause.message)),
           ),
       }),
       Effect.catch((cause) =>
@@ -108,10 +122,26 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
         if (command.type === "start") {
           if (stream || conversation) return yield* fail("Speech stream already started.");
           if (command.endpointing) {
+            const { options, cloud: vendor } = command;
             conversation = yield* speech
-              .startEndpointingStream(command.options)
+              .startEndpointingStream(
+                options,
+                vendor &&
+                  ((pcm) =>
+                    cloud.transcribe(
+                      vendor.provider,
+                      new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength),
+                      options,
+                      vendor.model,
+                    )),
+              )
               .pipe(Scope.provide(streamScope));
-            yield* send({ type: "ready", endpointing: conversation.endpointing });
+            cloudStream = vendor !== undefined;
+            yield* send({
+              type: "ready",
+              endpointing: conversation.endpointing,
+              ...(cloudStream ? { cloud: true as const } : {}),
+            });
             return;
           }
           stream = yield* speech.startStream(command.options).pipe(Scope.provide(streamScope));
@@ -132,7 +162,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
           // Post-endpoint audio is acknowledged and discarded until the transcript closes the socket.
           if (ended) return;
           yield* send({ type: "update", revision: ++acknowledged, text: null });
-          if (events.some((event) => event.type === "endpoint")) {
+          if (!cloudStream && events.some((event) => event.type === "endpoint")) {
             endpointed = true;
             unanswered++;
             terminal = yield* transcribeUtterance(conversation).pipe(Effect.forkIn(terminalScope));
@@ -197,6 +227,7 @@ export const speechStreamRouteLayer = Layer.unwrap(
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
     const speech = yield* SpeechService.SpeechService;
+    const cloud = yield* CloudSpeech.CloudSpeech;
     return HttpRouter.add(
       "GET",
       SPEECH_STREAM_PATH,
@@ -211,7 +242,7 @@ export const speechStreamRouteLayer = Layer.unwrap(
         const socket = yield* request.upgrade;
         const { sessionId, proofKeyThumbprint } = session.success;
         yield* Effect.raceFirst(
-          runSpeechSocket(socket, speech).pipe(Effect.scoped),
+          runSpeechSocket(socket, speech, cloud).pipe(Effect.scoped),
           sessions.awaitInvalidation(sessionId, proofKeyThumbprint).pipe(
             Effect.catchTags({
               SessionCredentialVerificationError: (cause) =>
