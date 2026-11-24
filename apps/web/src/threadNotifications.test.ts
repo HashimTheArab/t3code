@@ -152,6 +152,18 @@ describe("playConversationCue", () => {
     expect(audio.sources[0]!.stopped).toBe(true);
   });
 
+  it("settles on abort while its sound is still loading, and plays nothing", async () => {
+    vi.mocked(fetch).mockReturnValue(new Promise(() => {}));
+    const { playConversationCue } = await loadUnlocked();
+    const abort = new AbortController();
+    const cue = playConversationCue("done", abort.signal);
+
+    abort.abort();
+
+    await expect(cue).resolves.toBeUndefined();
+    expect(audio.started).toBe(0);
+  });
+
   it("plays nothing before a gesture unlocks the context", async () => {
     const { playConversationCue } = await import("./threadNotifications");
 

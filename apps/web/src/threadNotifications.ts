@@ -189,30 +189,40 @@ function startTone(context: AudioContext, notes: ReadonlyArray<number>): AudioSc
 export async function playConversationCue(kind: SpeechCue, signal: AbortSignal): Promise<void> {
   const context = audioContext;
   if (!context || context.state !== "running" || signal.aborted) return;
-  const cue = CUES[kind];
-  let source: AudioScheduledSourceNode;
-  if (typeof cue === "string") {
-    let decoded: AudioBuffer;
-    try {
-      decoded = await loadNotificationBuffer(context, cue);
-    } catch {
-      return;
-    }
-    if (signal.aborted || context.state !== "running") return;
-    source = startBuffer(context, decoded);
-  } else {
-    source = startTone(context, cue);
-  }
-  await new Promise<void>((resolve) => {
-    const abort = () => {
-      source.onended = null;
-      source.stop();
-      resolve();
-    };
-    source.onended = () => {
-      signal.removeEventListener("abort", abort);
-      resolve();
+  let stop = () => {};
+  let abort = () => {};
+  const aborted = new Promise<null>((resolve) => {
+    abort = () => {
+      stop();
+      resolve(null);
     };
     signal.addEventListener("abort", abort, { once: true });
   });
+  try {
+    const cue = CUES[kind];
+    let source: AudioScheduledSourceNode;
+    if (typeof cue === "string") {
+      // The shared buffer load keeps going for later sounds; only this cue's wait ends.
+      const decoded = await Promise.race([
+        loadNotificationBuffer(context, cue).catch(() => null),
+        aborted,
+      ]);
+      if (decoded === null || signal.aborted || context.state !== "running") return;
+      source = startBuffer(context, decoded);
+    } else {
+      source = startTone(context, cue);
+    }
+    stop = () => {
+      source.onended = null;
+      source.stop();
+    };
+    await Promise.race([
+      aborted,
+      new Promise<void>((resolve) => {
+        source.onended = () => resolve();
+      }),
+    ]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }
