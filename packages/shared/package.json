@@ -51,6 +51,10 @@
       "types": "./src/textDirection.ts",
       "import": "./src/textDirection.ts"
     },
+    "./readAloud": {
+      "types": "./src/readAloud.ts",
+      "import": "./src/readAloud.ts"
+    },
     "./projectFavicon": {
       "types": "./src/projectFavicon.ts",
       "import": "./src/projectFavicon.ts"
