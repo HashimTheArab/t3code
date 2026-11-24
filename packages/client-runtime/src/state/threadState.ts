@@ -18,6 +18,14 @@ export interface EnvironmentThreadState {
   readonly sequence: number;
 }
 
+/** One applied event's projections; `live` is false while a resume replays catch-up events. */
+export interface AppliedThreadEvent {
+  readonly previous: OrchestrationV2ThreadProjection;
+  readonly projection: OrchestrationV2ThreadProjection;
+  readonly sequence: number;
+  readonly live: boolean;
+}
+
 export const EMPTY_ENVIRONMENT_THREAD_STATE: EnvironmentThreadState = {
   data: Option.none(),
   status: "empty",

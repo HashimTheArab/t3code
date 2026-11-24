@@ -37,3 +37,10 @@ export {
   isTranscriptionHallucination,
   type TranscriptLanguage,
 } from "./phrases.ts";
+export {
+  createThreadEventReducer,
+  requestAnnouncement,
+  runAnswerItems,
+  type ThreadEventReducer,
+  type VoiceThreadEvent,
+} from "./events.ts";
