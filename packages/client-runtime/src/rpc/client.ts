@@ -220,9 +220,17 @@ const authorizeRequest = Effect.fn("EnvironmentRpc.authorize")(function* (
   yield* guard.authorize(supervisor.target.environmentId, method, input);
 });
 
+/** `admit` runs last before the frame is written, with no yield between; its failure sends nothing. */
 export const requestInSession = Effect.fn("EnvironmentRpc.request")(function* <
   TTag extends EnvironmentUnaryRpcTag,
->(session: RpcSession, tag: TTag, input: EnvironmentRpcInput<TTag>) {
+  AE = never,
+  AR = never,
+>(
+  session: RpcSession,
+  tag: TTag,
+  input: EnvironmentRpcInput<TTag>,
+  admit?: Effect.Effect<void, AE, AR>,
+) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   yield* Effect.annotateCurrentSpan({
     "environment.id": supervisor.target.environmentId,
@@ -238,7 +246,10 @@ export const requestInSession = Effect.fn("EnvironmentRpc.request")(function* <
     environmentLabel: supervisor.target.label,
     method: tag,
   });
-  return yield* method(input).pipe(Effect.ensuring(completeObservation));
+  const call = Effect.suspend(() => method(input));
+  return yield* (admit === undefined ? call : Effect.andThen(admit, call)).pipe(
+    Effect.ensuring(completeObservation),
+  );
 });
 
 // The session-bound request owns the existing EnvironmentRpc.request span.

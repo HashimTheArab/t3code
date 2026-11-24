@@ -478,6 +478,34 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect("names only the session whose own completion marker applied", () =>
+    Effect.gen(function* () {
+      const replacementItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+      const h = yield* makeHarness({
+        cached: BASE_PROJECTION,
+        completionMarker: true,
+        streamFor: (subscription) =>
+          subscription === 1
+            ? Stream.concat(Stream.make(synchronized()), Stream.never)
+            : Stream.fromQueue(replacementItems),
+      });
+      const first = Option.getOrThrow(yield* SubscriptionRef.get(h.supervisorSession));
+      yield* awaitThreadState(h.observed, (state) => state.syncedSession === first);
+
+      yield* h.replaceSession;
+      const second = Option.getOrThrow(yield* SubscriptionRef.get(h.supervisorSession));
+      yield* awaitSubscriptionCount(h, 2);
+      // Live data from the first session stays on screen, but nothing is pinned to either.
+      yield* awaitThreadState(h.observed, (state) => state.syncedSession === undefined);
+      yield* Queue.offer(replacementItems, snapshot(BASE_PROJECTION, CACHED_SNAPSHOT_SEQUENCE));
+      yield* awaitThreadState(h.observed, (state) => state.sequence === CACHED_SNAPSHOT_SEQUENCE);
+      expect((yield* Ref.get(h.latest)).syncedSession).toBeUndefined();
+
+      yield* Queue.offer(replacementItems, synchronized());
+      yield* awaitThreadState(h.observed, (state) => state.syncedSession === second);
+    }),
+  );
+
   it.effect.each([
     ["disk", false],
     ["retained", false],
