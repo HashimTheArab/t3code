@@ -6,8 +6,10 @@ import {
   type SpokenSlot,
   spokenDispatchMode,
 } from "./ledger.ts";
+import type { VoiceThreadEvent } from "./events.ts";
 import type { Onset } from "./onset.ts";
 import { isCancelPhrase, isTranscriptionHallucination } from "./phrases.ts";
+import { createSpeechQueue, type SpeechDeps, type SpeechState } from "./speech.ts";
 import {
   acquireVoiceSession,
   releaseVoiceSession,
@@ -26,6 +28,7 @@ const PRESENCE_MS = 30 * 60_000;
 const PRESENCE_SENDS = 10;
 const FRAMES_LOST_MS = 2_000;
 const FIRST_FRAME_MS = 10_000; // from a granted source: audio graph startup
+const ECHO_TAIL_MS = 300; // half-duplex: output latency and room echo after our audio stops
 
 /** `at`: capture time of `onsetSample` on the controller's clock, not its delivery time. */
 export interface StampedOnset extends Onset {
@@ -71,6 +74,7 @@ export interface UtteranceTranscript {
 }
 
 export interface UtteranceListener {
+  /** Speech confirmed: the server's speech-start, or the fallback endpoint's sustained onset. */
   speechStart(): void;
   text(preview: string): void;
   endpoint(endpoint: { readonly endSample: number; readonly voicedMs: number }): void;
@@ -108,6 +112,8 @@ export interface ConversationState {
     readonly phase: "hearing" | "transcribing";
     readonly text: string;
   } | null;
+  readonly headphones: boolean; // declared for this conversation: duplex
+  readonly speech: SpeechState;
   readonly notice: {
     readonly kind: "didnt-catch-that" | UtteranceDropReason;
     readonly seq: number;
@@ -124,6 +130,7 @@ export interface ConversationControllerDeps {
     warm(): Promise<void>;
   };
   readonly ledger: SpokenSendLedger;
+  readonly speech: SpeechDeps;
   ids(): { readonly messageId: MessageId; readonly commandId: CommandId };
   now(): number; // monotonic, the clock capture stamps `at` with
   timer(ms: number, run: () => void): () => void; // returns its cancel
@@ -142,8 +149,22 @@ export interface ConversationController {
   stop(): void;
   /** Gates capture without releasing the microphone. */
   mute(muted: boolean): void;
-  /** Our speech or a cue is playing: the idle clock waits. */
-  playing(playing: boolean): void;
+  /** The voice reducer's events: replies, cues and request announcements. */
+  threadEvents(events: ReadonlyArray<VoiceThreadEvent>): void;
+  /** Taps: none of them dispatches a command. */
+  readonly speech: {
+    stop(): void;
+    repeat(): void;
+    readMore(): void;
+    voiceOff(off: boolean): void;
+  };
+  /**
+   * Declares that our audio cannot reach the microphone, so capture stays open while it plays and
+   * confirmed speech stops it. Web and desktop only: browsers report no output route.
+   */
+  headphones(on: boolean): void;
+  /** A media device changed: the output route is unknown again. */
+  deviceChange(): void;
   /** A tap, key or hold. Visibility is neither presence nor absence. */
   presence(): void;
   /** Leaves standby or a pause; settles once capture reopened or could not. */
@@ -210,7 +231,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   let closing = Promise.resolve();
   let gateOpen = false;
   let muted = false;
-  let isPlaying = false;
+  let headphones = false;
+  let wasPlaying = false;
+  let echoTail: (() => void) | null = null; // half-duplex capture stays closed until it fires
+  let sending = new Set<string>(); // ledger ids last seen sending
   let floorAt = deps.now(); // onsets captured before it never start an utterance
   let cutoff = -Infinity; // the last utterance's end sample
   let armed = true;
@@ -224,6 +248,12 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   let stopFrames: (() => void) | null = null;
   let notice: ConversationState["notice"] = null;
   let lastState = "";
+  const speech = createSpeechQueue({
+    ...deps.speech,
+    uiLocale: deps.uiLocale,
+    timer: deps.timer,
+    onChange: () => sync(),
+  });
 
   const gateReasons = (): ConversationGateReason[] => [
     ...(requestOpen ? (["request"] as const) : []),
@@ -234,7 +264,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   };
   const ended = () => phase.kind === "ended";
   const listening = () => session !== null && !muted && gateReasons().length === 0;
-  const handsFree = () => listening() && phase.kind === "open";
+  const echoGated = () => !headphones && (speech.playing || echoTail !== null);
+  const handsFree = () => listening() && phase.kind === "open" && !echoGated();
   const holdable = () =>
     listening() &&
     current === null &&
@@ -244,7 +275,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     session !== null &&
     current === null &&
     !view.running &&
-    !isPlaying &&
+    !speech.playing &&
     !requestOpen &&
     ledger.items(threadId).every((item) => item.status === "unsent");
 
@@ -280,6 +311,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         phase: shown.stage,
         text: shown.transcript?.text ?? shown.preview,
       },
+      headphones,
+      speech: speech.state(),
       notice,
     };
     const snapshot = JSON.stringify(state);
@@ -290,8 +323,20 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
 
   function sync() {
     if (ended()) return;
+    // Nothing plays over an open utterance, confirmed or not, so a reply never cuts one short.
+    speech.hold(current !== null);
+    if (speech.playing !== wasPlaying) {
+      wasPlaying = speech.playing;
+      echoTail?.();
+      echoTail = wasPlaying
+        ? null
+        : deps.timer(ECHO_TAIL_MS, () => {
+            echoTail = null;
+            sync();
+          });
+    }
     if (session) {
-      const open = listening() && (phase.kind === "open" || current?.mode === "held");
+      const open = listening() && (current?.mode === "held" || handsFree());
       if (open !== gateOpen) {
         gateOpen = open;
         capture.setGate(open);
@@ -425,6 +470,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       speechStart() {
         if (current !== entry) return;
         entry.heard = true;
+        // Only reachable in duplex: half-duplex capture is closed while anything plays.
+        if (speech.playing) speech.stop();
         emit();
       },
       text(preview) {
@@ -592,8 +639,24 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
   };
 
+  // A send leaves the ledger only once it is sent or committed.
+  function ledgerChanged() {
+    const items = ledger.items(threadId);
+    for (const id of sending) {
+      if (!items.some((item) => item.id === id)) speech.sent(id);
+    }
+    sending = new Set(items.flatMap((item) => (item.status === "sending" ? [item.id] : [])));
+    sync();
+  }
+
+  function tap(run: () => void) {
+    if (ended()) return;
+    run();
+    sync();
+  }
+
   void openMic();
-  const unsubscribe = ledger.subscribe(sync);
+  const unsubscribe = ledger.subscribe(ledgerChanged);
   if (requestOpen) ledger.withdraw(threadId);
   if (view.live) ledger.confirmSent(threadId, view.hasMessage);
   sync();
@@ -622,8 +685,25 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       muted = next;
       sync();
     },
-    playing(next) {
-      isPlaying = next;
+    threadEvents(events) {
+      if (ended()) return;
+      speech.events(events);
+      sync();
+    },
+    speech: {
+      stop: () => tap(speech.stop),
+      repeat: () => tap(speech.repeat),
+      readMore: () => tap(speech.readMore),
+      voiceOff: (off) => tap(() => speech.voiceOff(off)),
+    },
+    headphones(on) {
+      if (ended()) return;
+      headphones = on;
+      sync();
+    },
+    deviceChange() {
+      if (ended()) return;
+      headphones = false;
       sync();
     },
     presence: touch,
@@ -643,6 +723,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       start() {
         touch();
         if (!holdable()) return false;
+        speech.stop(); // a deliberate hold interrupts our audio
         begin("held", { kind: "held", at: deps.now(), maxMs: HELD_CAP_MS });
         return true;
       },
@@ -660,6 +741,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     end(reason = "user") {
       if (ended()) return closing;
       unsubscribe();
+      speech.end();
+      echoTail?.();
       shut({ kind: "ended", reason });
       ledger.discard(threadId);
       return closing;

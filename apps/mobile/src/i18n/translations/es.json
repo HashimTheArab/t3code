@@ -924,6 +924,8 @@
   "fac0a7eeb4021001": "Ejecutando {hook}...",
   "4fc181a2cfbdb0f5": "El agente te necesita en la pantalla.",
   "d594b5b27bdec61c": "El agente te necesita en la pantalla: {summary}",
+  "d7c8d37cef6b9293": "El código está en la pantalla.",
+  "ff8917290f67e8f9": "un hash",
   "8822e2c36699fc5d": "La entrada de voz necesita acceso al micrófono. Permite el acceso en los ajustes del navegador o del sistema y vuelve a intentarlo.",
   "124a9122bc3ecf5c": "La transcripción de voz aún está terminando. Vuelve a intentarlo en breve.",
   "a4727d05b33fe336": "La transcripción de voz no está disponible para este idioma.",
