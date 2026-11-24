@@ -3281,9 +3281,7 @@ export default function ChatView(props: ChatViewProps) {
           editBlockedReason={queuedRunEditBlockedReason(
             {
               openQuestionCount: pendingUserInputs.length,
-              voiceSending: voice.sends.some(
-                (send) => send.status === "sending" || send.status === "unknown",
-              ),
+              voiceSending: voice.sending,
             },
             messages,
           )}

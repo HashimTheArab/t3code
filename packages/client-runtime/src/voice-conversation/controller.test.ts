@@ -959,6 +959,17 @@ describe("conversation request gate", () => {
 });
 
 describe("spoken send ledger", () => {
+  it("returns the same items array until it notifies, so a store snapshot is stable", async () => {
+    const h = await harness();
+    const before = h.ledger.items(THREAD);
+    expect(h.ledger.items(THREAD)).toBe(before);
+    await h.say("rename the file");
+    const after = h.ledger.items(THREAD);
+    expect(after).not.toBe(before);
+    expect(after.map((item) => item.text)).toEqual(["rename the file"]);
+    expect(h.ledger.items(THREAD)).toBe(after);
+  });
+
   it("keeps an unknown send unknown and gated until a live projection shows its message", async () => {
     const h = await harness();
     await h.say("rename the file");

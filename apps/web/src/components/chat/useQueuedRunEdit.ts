@@ -5,6 +5,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   makeQueuedRunEditStore,
   makeQueuedRunsAtom,
+  queuedRunEditBlockedReason,
 } from "@t3tools/client-runtime/queued-run-edit";
 import type { ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
@@ -290,7 +291,7 @@ export function useQueuedRunEdit(input: {
     if (input.voiceSending({ environmentId, threadId: activeThreadId })) {
       toastManager.add({
         type: "info",
-        title: m(msg("Voice message sending")),
+        title: queuedRunEditBlockedReason({ openQuestionCount: 0, voiceSending: true }, m),
         description: m(msg("Edit queued messages once it is sent or dismissed.")),
       });
       return;

@@ -21,7 +21,7 @@ import {
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
 import * as Schema from "effect/Schema";
-import { requestMicrophone, requestVoiceLock, type VoiceLock } from "./requestMicrophone";
+import { requestMicrophone } from "./requestMicrophone";
 import type { ListenCommand, ListenMessage } from "./pcmWorklet";
 import workletUrl from "./pcmWorklet.ts?worker&url";
 import { msg } from "gt-react";
@@ -29,11 +29,26 @@ import { m } from "../i18n/messages";
 
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
 
-// The origin's voice lock before any microphone: a lock granted after abort is never kept.
+interface VoiceLock {
+  readonly release: () => void;
+}
+
+// The origin's one voice lock, taken before any microphone without waiting: null without Web
+// Locks, and a grant that lands after `signal` aborted is never kept.
 async function takeVoiceLock(signal: AbortSignal): Promise<VoiceLock | null> {
-  const lock = await requestVoiceLock(signal);
-  if (lock === "held") throw new VoiceBusyError();
-  if (lock === "unsupported") return null;
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (locks === undefined) return null;
+  const granted = Promise.withResolvers<VoiceLock | null>();
+  locks
+    .request("t3code:voice", { ifAvailable: true }, (lock) => {
+      if (lock === null) return granted.resolve(null);
+      const held = Promise.withResolvers<void>();
+      granted.resolve({ release: () => held.resolve() });
+      return held.promise;
+    })
+    .catch(granted.reject);
+  const lock = await granted.promise;
+  if (lock === null) throw new VoiceBusyError();
   if (signal.aborted) {
     lock.release();
     signal.throwIfAborted();

@@ -41,27 +41,3 @@ export async function requestMicrophone(
     return open();
   }
 }
-
-export interface VoiceLock {
-  readonly release: () => void;
-}
-
-/**
- * Takes the origin's one voice lock without waiting: "held" while another tab owns voice,
- * "unsupported" without Web Locks. A grant that lands after `signal` aborted is released at once.
- */
-export function requestVoiceLock(signal: AbortSignal): Promise<VoiceLock | "held" | "unsupported"> {
-  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
-  if (locks === undefined) return Promise.resolve("unsupported");
-  return new Promise((resolve, reject) => {
-    locks
-      .request("t3code:voice", { ifAvailable: true }, (lock) => {
-        if (lock === null) return resolve("held");
-        if (signal.aborted) return reject(signal.reason);
-        const held = Promise.withResolvers<void>();
-        resolve({ release: () => held.resolve() });
-        return held.promise;
-      })
-      .catch(reject);
-  });
-}

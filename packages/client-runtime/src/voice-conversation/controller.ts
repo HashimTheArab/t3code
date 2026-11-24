@@ -182,7 +182,10 @@ export interface ConversationController {
   mute(muted: boolean): void;
   /** Drops the open utterance and gates capture; connection loss also withdraws unsent speech. */
   pause(reason: ConversationHeldPause): void;
-  /** Drops the open utterance, never sealing it, and gates capture until lifted. */
+  /**
+   * Drops the open utterance, never sealing it, and gates capture until lifted; an edit also
+   * withdraws unsent speech.
+   */
   suspend(reason: ConversationSuspension, on: boolean): void;
   /** The voice reducer's events: replies, cues and request announcements. */
   threadEvents(events: ReadonlyArray<VoiceThreadEvent>): void;
@@ -308,17 +311,9 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   const held = () =>
     phase.kind === "paused" &&
     (phase.reason === "connection-lost" || phase.reason === "transcription-lost");
-  // Read at the instant before a send's frame: Stop needs no check, its discard already withdrew.
-  const blocked = (): SpokenAdmission =>
-    ended()
-      ? "withdrawn"
-      : phase.kind === "paused" && phase.reason === "connection-lost"
-        ? "connection-lost"
-        : suspended.has("editing")
-          ? "editing"
-          : requestOpen
-            ? "request"
-            : null;
+  // Read at the instant before a send's frame. Stop, a lost connection and an edit already
+  // withdrew what was not admitted; the binding refuses on its live connection and edit.
+  const blocked = (): SpokenAdmission => (ended() ? "withdrawn" : requestOpen ? "request" : null);
   const listening = () => session !== null && !muted && gateReasons().length === 0;
   const echoGated = () => !headphones && (speech.playing || echoTail !== null);
   const handsFree = () => listening() && phase.kind === "open" && !echoGated();
@@ -765,6 +760,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       if (on) {
         suspended.add(reason);
         dropCurrent();
+        if (reason === "editing") ledger.withdraw(threadId, { kind: "editing" });
       } else suspended.delete(reason);
       sync();
     },

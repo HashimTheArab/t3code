@@ -34,7 +34,6 @@ import {
   type EnvironmentId,
   type ScopedThreadRef,
   type SpeechTranscriptionOptions,
-  type ThreadId,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -81,32 +80,11 @@ function environmentLedger(environmentId: EnvironmentId): SpokenSendLedger {
   return ledger;
 }
 
+const unresolved = (item: SpokenSendItem) => item.status === "sending" || item.status === "unknown";
+
 /** A spoken send that may still reach the thread; a queued edit waits until it settles. */
 export function voiceSendUnresolved(ref: ScopedThreadRef): boolean {
-  return (
-    ledgers
-      .get(ref.environmentId)
-      ?.items(ref.threadId)
-      .some((item) => item.status === "sending" || item.status === "unknown") ?? false
-  );
-}
-
-const sameItem = (a: SpokenSendItem, b: SpokenSendItem) =>
-  a.id === b.id && a.status === b.status && JSON.stringify(a.reason) === JSON.stringify(b.reason);
-
-// `items()` allocates on every read; React needs the same array until something changed.
-const itemSnapshots = new WeakMap<SpokenSendLedger, Map<ThreadId, ReadonlyArray<SpokenSendItem>>>();
-const NO_ITEMS: ReadonlyArray<SpokenSendItem> = [];
-function stableItems(ledger: SpokenSendLedger, threadId: ThreadId) {
-  let byThread = itemSnapshots.get(ledger);
-  if (byThread === undefined) itemSnapshots.set(ledger, (byThread = new Map()));
-  const previous = byThread.get(threadId) ?? NO_ITEMS;
-  const next = ledger.items(threadId);
-  if (next.length === previous.length && next.every((item, i) => sameItem(item, previous[i]!))) {
-    return previous;
-  }
-  byThread.set(threadId, next);
-  return next;
+  return ledgers.get(ref.environmentId)?.items(ref.threadId).some(unresolved) ?? false;
 }
 
 export interface VoiceMark {
@@ -122,7 +100,7 @@ export interface VoiceMark {
   readonly detail?: string; // the speech-start's confirmer, the endpoint's source
 }
 
-// Diagnostics for R13's popover and t3dev, outside React. A no-speech onset leaves its count only.
+// Diagnostics for t3dev, outside React. A no-speech onset leaves its count only.
 const timing = { marks: [] as VoiceMark[], noSpeech: 0 };
 const recordMarks = (marks: ReadonlyArray<VoiceMark>) => {
   timing.marks.push(...marks);
@@ -242,7 +220,6 @@ const connectedSession = (
 };
 
 interface SessionInput {
-  readonly token: object;
   readonly ref: ScopedThreadRef;
   readonly bound: RpcSession;
   readonly grantId: string;
@@ -374,7 +351,6 @@ function openSession(input: SessionInput) {
   const unsubscribers = [
     registry.subscribe(quiet, onThread),
     registry.subscribe(status, onThread),
-    registry.subscribe(sequence, () => {}),
     registry.subscribe(synced, onThread),
     registry.subscribe(connection, onThread),
     registry.subscribe(children, onChildren),
@@ -438,7 +414,6 @@ function openSession(input: SessionInput) {
   });
 
   return {
-    token: input.token,
     ref,
     grantId: input.grantId,
     end,
@@ -466,7 +441,7 @@ function openSession(input: SessionInput) {
 
 type VoiceSession = ReturnType<typeof openSession>;
 
-let devConversation: (() => VoiceConversation) | null = null;
+let devConversation: (() => VoiceConversation | undefined) | null = null;
 /** Dev builds: the open thread's conversation, for `window.t3dev.voice`. */
 export function devVoiceConversation(): VoiceConversation | null {
   return devConversation?.() ?? null;
@@ -477,6 +452,8 @@ export interface VoiceConversation {
   readonly availability: string | null;
   readonly state: ConversationState | null;
   readonly sends: ReadonlyArray<SpokenSendItem>;
+  /** A send may still reach the thread, so a queued edit must not open. */
+  readonly sending: boolean;
   /** Why Resume would be refused while a held pause lasts. */
   readonly resumeBlocked: string | null;
   /** Why replies show as captions only. */
@@ -522,9 +499,7 @@ export function useVoiceConversation(input: {
     connectionAtom(destination.device ? null : destination.environmentId),
     connectedSession,
   );
-  const sends = useSyncExternalStore(ledger.subscribe, () =>
-    stableItems(ledger, threadRef.threadId),
-  );
+  const sends = useSyncExternalStore(ledger.subscribe, () => ledger.items(threadId));
   const [state, setState] = useState<ConversationState | null>(null);
   const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
   const sessionRef = useRef<VoiceSession | null>(null);
@@ -542,13 +517,20 @@ export function useVoiceConversation(input: {
             model: destination.cloudModel,
           }
         : { kind: "environment", prepared: destination.prepared };
-  const latest = useRef({ input, transcriber });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed props for sends and utterances that read them after render
-  useLayoutEffect(() => {
-    latest.current = { input, transcriber };
-  });
+  const latest = useRef<{
+    input: typeof input;
+    transcriber: ConversationTranscriber | null;
+    conversation?: VoiceConversation;
+  }>({ input, transcriber });
 
   const bindable = syncedSession !== null && syncedSession === currentSession;
+  const resumeBlocked = !bindable
+    ? gt("Waiting for the thread to sync")
+    : !spokenMessages
+      ? gt("This server cannot take spoken messages. Update it to talk.")
+      : transcriber === null
+        ? gt("Transcription connection lost")
+        : null;
   const capable =
     typeof window !== "undefined" &&
     typeof AudioWorkletNode !== "undefined" &&
@@ -568,20 +550,7 @@ export function useVoiceConversation(input: {
                 ? gt("This browser cannot capture audio.")
                 : destination.grantId === null
                   ? gt("Choose where speech is transcribed in Settings → Voice.")
-                  : transcriber === null
-                    ? gt("Transcription connection lost")
-                    : !spokenMessages
-                      ? gt("This server cannot take spoken messages. Update it to talk.")
-                      : !bindable
-                        ? gt("Waiting for the thread to sync")
-                        : null)));
-  const resumeBlocked = !bindable
-    ? gt("Waiting for the thread to sync")
-    : !spokenMessages
-      ? gt("This server cannot take spoken messages. Update it to talk.")
-      : transcriber === null
-        ? gt("Transcription connection lost")
-        : null;
+                  : resumeBlocked)));
   const active = state !== null && state.status.kind !== "ended";
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- confirms an unknown send from any live view, with or without a conversation
@@ -627,11 +596,8 @@ export function useVoiceConversation(input: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- forwards the background and queued-edit suspensions to the controller
   useEffect(() => {
     sessionRef.current?.suspend("background", input.background);
-  }, [input.background]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- forwards the queued-edit suspension to the controller
-  useEffect(() => {
     sessionRef.current?.suspend("editing", input.editing);
-  }, [input.editing]);
+  }, [input.background, input.editing]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- taps and keys are presence while a conversation listens; unload ends it
   useEffect(() => {
     if (!active) return;
@@ -651,16 +617,16 @@ export function useVoiceConversation(input: {
     availability,
     state,
     sends,
+    sending: sends.some(unresolved),
     resumeBlocked,
     captionsNotice,
     start() {
       const grantId = destination.grantId;
       if (availability !== null || syncedSession === null || grantId === null) return;
       sessionRef.current?.end("user");
-      const token = {}; // the callbacks' own session, before it is assigned
-      const current = () => sessionRef.current?.token === token;
-      const session = openSession({
-        token,
+      let session: VoiceSession | undefined; // set before any callback fires
+      const current = () => sessionRef.current === session;
+      session = openSession({
         ref: threadRef,
         bound: syncedSession,
         grantId,
@@ -693,15 +659,14 @@ export function useVoiceConversation(input: {
     take: (id) => ledger.take(id),
   };
 
-  const devRef = useRef(conversation);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed conversation to the dev console API
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed props and the conversation for sends, utterances and the dev console API
   useLayoutEffect(() => {
-    devRef.current = conversation;
+    latest.current = { input, transcriber, conversation };
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the open thread's conversation for the dev console API
   useEffect(() => {
     if (!import.meta.env.DEV) return;
-    const read = () => devRef.current;
+    const read = () => latest.current.conversation;
     devConversation = read;
     return () => {
       if (devConversation === read) devConversation = null;

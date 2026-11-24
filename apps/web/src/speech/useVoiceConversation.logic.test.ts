@@ -5,9 +5,9 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
-import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
+import { SpokenSendNotAdmittedError } from "@t3tools/client-runtime/operations";
 
 import { spokenTurnInput, submitOutcome } from "./useVoiceConversation.logic";
 
@@ -19,11 +19,6 @@ const send = {
   context: { spoken: true },
   dispatchMode: "queue",
 } as const;
-
-class SpokenSendNotAdmittedError extends Schema.TaggedError<SpokenSendNotAdmittedError>()(
-  "SpokenSendNotAdmittedError",
-  { reason: Schema.String },
-) {}
 
 const failure = (error: unknown) => AsyncResult.failure(Cause.fail(error));
 const refusal = new OrchestrationV2DispatchCommandError({

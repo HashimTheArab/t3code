@@ -98,6 +98,7 @@ export interface SpokenSendLedger {
   withdraw(threadId: ThreadId, reason?: SpokenRecoveryReason): void;
   /** Stop or End: forgets everything never admitted; admitted sends keep their outcome. */
   discard(threadId: ThreadId): void;
+  /** The same array until the ledger next notifies. */
   items(threadId: ThreadId): ReadonlyArray<SpokenSendItem>;
   hasUnknown(threadId: ThreadId): boolean;
   /** How many sends on the thread were confirmed sent or committed, ever. */
@@ -140,7 +141,9 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps = {}): SpokenS
   const sentCounts = new Map<ThreadId, number>();
   let nextId = 0;
 
+  const snapshots = new Map<ThreadId, ReadonlyArray<SpokenSendItem>>(); // until the next notify
   const notify = () => {
+    snapshots.clear();
     for (const listener of listeners) listener();
   };
   const onThread = (threadId: ThreadId) =>
@@ -223,16 +226,16 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps = {}): SpokenS
         else if (result.committed === "no") unsend(record, { kind: result.cause ?? "failed" });
         else return unknown();
         notify();
-        // A rejection before admission sent nothing.
       },
-      () => (record.admitted ? unknown() : failedBeforeAdmission(record)),
+      // A rejection before admission sent nothing.
+      () => {
+        if (record.admitted) return unknown();
+        if (live(record) && record.status === "sending") {
+          unsend(record, { kind: "failed" });
+          notify();
+        }
+      },
     );
-  }
-
-  function failedBeforeAdmission(record: LedgerRecord) {
-    if (!live(record) || record.status !== "sending") return;
-    unsend(record, { kind: "failed" });
-    notify();
   }
 
   return {
@@ -283,9 +286,14 @@ export function createSpokenSendLedger(deps: SpokenSendLedgerDeps = {}): SpokenS
       if (changed) notify();
     },
     items(threadId) {
-      return onThread(threadId).flatMap(({ id, send, status, reason }) =>
-        send ? [{ id, text: send.text, status, reason, messageId: send.messageId }] : [],
-      );
+      let items = snapshots.get(threadId);
+      if (items === undefined) {
+        items = onThread(threadId).flatMap(({ id, send, status, reason }) =>
+          send ? [{ id, text: send.text, status, reason, messageId: send.messageId }] : [],
+        );
+        snapshots.set(threadId, items);
+      }
+      return items;
     },
     hasUnknown(threadId) {
       return onThread(threadId).some((record) => record.status === "unknown");
