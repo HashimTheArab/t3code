@@ -307,10 +307,6 @@ export function createConversationDestination(input: {
     if (transcriber.kind === "cloud") {
       const { provider, model } = transcriber;
       await requireCloudSpeech(prepared, provider, model, signal);
-      // Only an environment that says it streams cloud audio is sent `start.cloud`.
-      const status =
-        mode === "hands-free" &&
-        (await runEnvironmentSpeech(getEnvironmentSpeechStatus(prepared), { signal }));
       return {
         locale: effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage),
         transcribe: async (pcm, transcriptionSignal, canSend) =>
@@ -320,7 +316,8 @@ export function createConversationDestination(input: {
               { signal: transcriptionSignal },
             )
           ).text,
-        ...(status && status.supported && status.supportsCloudStreaming
+        // The stream confirms `start.cloud` in `ready`; an older environment gets this batch call.
+        ...(mode === "hands-free"
           ? { openStream: stream(model ? { provider, model } : { provider }) }
           : {}),
       };

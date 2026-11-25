@@ -736,24 +736,30 @@ describe("conversation pipeline", () => {
     expect(h.onset()).not.toBeNull();
   });
 
-  it("a stream failure while hearing releases the destination and keeps its audio from the next", async () => {
-    const h = await harness();
-    h.pass(100);
-    const failing = h.onset()!;
-    failing.streams[0]!.resolve("ok");
-    failing.events.speechStart("server");
-    h.pass(200);
-    const duringFailed = h.clock;
-    h.pass(100);
-    failing.events.failed();
+  it.each([
+    ["after", true],
+    ["before", false],
+  ])(
+    "a stream failure while hearing, %s speech-start, cues a retry and keeps its audio from the next",
+    async (_label, started) => {
+      const h = await harness();
+      h.pass(100);
+      const failing = h.onset()!;
+      failing.streams[0]!.resolve("ok");
+      if (started) failing.events.speechStart("server");
+      h.pass(200);
+      const duringFailed = h.clock;
+      h.pass(100);
+      failing.events.failed();
 
-    expect(h.capture.log).toEqual(["utterance", "cut", "rearm"]);
-    expect(h.onset({ at: duringFailed })).toBeNull();
-    expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } });
-    expect(h.items()).toEqual([]);
-    await h.say("next");
-    expect(h.texts()).toEqual(["next"]);
-  });
+      expect(h.capture.log).toEqual(["utterance", "cut", "rearm"]);
+      expect(h.onset({ at: duringFailed })).toBeNull();
+      expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } });
+      expect(h.items()).toEqual([]);
+      await h.say("next");
+      expect(h.texts()).toEqual(["next"]);
+    },
+  );
 
   it.each([
     ["a stream failure", async (utterance: FakeUtterance) => utterance.events.failed()],

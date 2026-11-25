@@ -229,8 +229,6 @@ const SupportedSpeechStatus = Schema.Struct({
   supportsStreaming: Schema.Boolean,
   supportsBufferedStreaming: Schema.optionalKey(Schema.Boolean),
   supportsModelLinking: Schema.optionalKey(Schema.Boolean),
-  /** Accepts `start.cloud`; absent means clients use batch cloud transcription. */
-  supportsCloudStreaming: Schema.optionalKey(Schema.Boolean),
   supportsTranslation: Schema.Boolean,
   languages: Schema.optionalKey(Schema.Array(Schema.String)),
   supportsLanguageDetection: Schema.optionalKey(Schema.Boolean),

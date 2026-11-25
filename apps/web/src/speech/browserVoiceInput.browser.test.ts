@@ -904,7 +904,6 @@ describe("conversation capture", () => {
   it("cloud streams send one finish after the endpoint and no audio past it", async () => {
     await using h = await conversation({
       transcriber: { kind: "cloud", prepared, provider: "openai" },
-      status: { supportsCloudStreaming: true },
     });
     h.play(1_000, "silence");
     h.play(800, "speech");
@@ -925,6 +924,59 @@ describe("conversation capture", () => {
     expect(commands(socket).filter((command) => command.type === "finish")).toHaveLength(1);
     socket.receive({ type: "finished", text: "deploy it" });
     await vi.waitFor(() => expect(h.submits.map((submit) => submit.text)).toEqual(["deploy it"]));
+    expect(h.requests.filter((request) => request.url.endsWith("/status"))).toEqual([]);
+  });
+
+  it("an environment that refuses a cloud stream before ready gets no socket audio and one cloud upload", async () => {
+    const fallback = scriptedFallback({
+      speechAt: 1_100 * MS,
+      endAt: 3_000 * MS,
+      endSample: 1_800 * MS,
+    });
+    const uploads: Request[] = [];
+    await using h = await conversation({
+      transcriber: { kind: "cloud", prepared, provider: "openai" },
+      fallback: fallback.create,
+      route: (request) => {
+        if (!request.url.endsWith("/api/voice/cloud/openai/transcribe")) return undefined;
+        uploads.push(request);
+        return Promise.resolve(Response.json({ text: "cloud phrase" }));
+      },
+    });
+    h.play(1_000, "silence");
+    h.play(800, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    // An older environment runs `start.cloud` as local dictation and has no local model.
+    socket.receive({ type: "error", message: "No speech model is installed." });
+    expect(socket.closed).toBe(true);
+    h.play(1_300, "silence");
+    await vi.waitFor(() => expect(uploads).toHaveLength(1));
+    expect(audioFrames(socket)).toEqual([]);
+    expect(positions(h.heard, 0, await transcribedPcm(uploads[0]!))).toEqual({
+      start: 500 * MS,
+      end: 1_800 * MS,
+    });
+    await vi.waitFor(() =>
+      expect(h.submits.map((submit) => submit.text)).toEqual(["cloud phrase"]),
+    );
+  });
+
+  it("a stream that fails right after ready, before any speech-start, cues a retry and submits nothing", async () => {
+    await using h = await conversation();
+    h.play(1_000, "silence");
+    h.play(300, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    socket.receive({
+      type: "error",
+      message: "Live transcription failed. Please try recording again.",
+    });
+    expect(socket.closed).toBe(true);
+    expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } });
+    h.play(1_000, "silence");
+    expect(h.submits).toEqual([]);
   });
 
   it.each([
@@ -935,7 +987,6 @@ describe("conversation capture", () => {
     async (_label, stop) => {
       await using h = await conversation({
         transcriber: { kind: "cloud", prepared, provider: "openai" },
-        status: { supportsCloudStreaming: true },
       });
       h.play(1_000, "silence");
       h.play(800, "speech");
@@ -957,7 +1008,6 @@ describe("conversation capture", () => {
   it("a grant change after the cloud finish closes the socket even while the worklet is quiet", async () => {
     await using h = await conversation({
       transcriber: { kind: "cloud", prepared, provider: "openai" },
-      status: { supportsCloudStreaming: true },
     });
     h.play(1_000, "silence");
     h.play(200, "speech");
@@ -1261,6 +1311,10 @@ describe("conversation capture", () => {
       });
       h.play(1_000, "silence");
       h.play(810, "speech"); // the last voiced frame ends at 1 820 ms, inside a 100 ms chunk
+      // An environment that does not confirm cloud streaming gets the cloud utterance as a batch.
+      const socket = transcriber.kind === "cloud" ? await h.socket(0) : null;
+      socket?.open();
+      socket?.receive({ type: "ready", endpointing: true });
       await vi.waitFor(() => expect(h.state().status).toEqual({ kind: "capturing" }));
       h.play(1_400, "silence");
       await vi.waitFor(() => expect(h.submits.map((submit) => submit.text)).toEqual(["batched"]));
@@ -1271,7 +1325,7 @@ describe("conversation capture", () => {
       const end = 1_820 * MS;
       expect(positions(h.heard, 0, pcm)).toEqual({ start: 500 * MS, end });
       expect(h.chunks.some((chunk) => chunk.start < end && chunk.end > end)).toBe(true);
-      expect(h.sockets).toEqual([]);
+      expect(h.sockets.flatMap(audioFrames)).toEqual([]);
     },
   );
 

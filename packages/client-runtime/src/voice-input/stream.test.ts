@@ -291,9 +291,12 @@ it.each([
   expect(socket.closed).toBe(true);
 });
 
-it("sends no audio to a server that does not confirm cloud mode", async () => {
+it.each([
+  ["answers ready without confirming cloud mode", { type: "ready", endpointing: true }],
+  ["refuses the stream before ready", { type: "error", message: "No speech model installed." }],
+] as const)("sends no audio to a server that %s", async (_label, event) => {
   const { socket, calls, stream } = converse(new Float32Array([0.1]), { cloud: router });
-  socket.receive({ type: "ready", endpointing: true });
+  socket.receive(event);
   expect(socket.sent).toEqual([]);
   expect(calls).toEqual([]);
   expect(socket.closed).toBe(true);
@@ -301,6 +304,13 @@ it("sends no audio to a server that does not confirm cloud mode", async () => {
     code: "unavailable",
     message: "This environment cannot stream cloud transcription.",
   });
+});
+
+it("keeps a busy refusal of a cloud stream busy", async () => {
+  const { socket, stream } = converse(new Float32Array([0.1]), { cloud: router });
+  socket.receive({ type: "error", code: "busy", message: "Speech is busy." });
+  expect(socket.sent).toEqual([]);
+  await expect(stream.finish()).rejects.toMatchObject({ code: "busy" });
 });
 
 it("rejects endpointing events on a dictation stream", async () => {

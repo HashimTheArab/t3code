@@ -33,7 +33,8 @@ export interface SpeechStreamEndpointing {
   /**
    * Sends the utterance to this vendor, only when `finish()` is called; until then a cancel
    * uploads nothing. `canSend` must then require the cloud grant. A server that does not confirm
-   * cloud mode fails the stream with code `unavailable` before any audio is sent.
+   * cloud mode, or refuses the stream before `ready` other than as busy, fails it with code
+   * `unavailable` before any audio is sent.
    */
   readonly cloud?: { readonly provider: CloudSpeechProvider; readonly model?: CloudSpeechModelId };
 }
@@ -207,6 +208,14 @@ export function openSpeechStream(input: {
           socket.close();
           break;
         case "error":
+          // An older server runs `start.cloud` as local dictation, which it may not support.
+          if (cloud && !isReady && message.code !== "busy")
+            return fail(
+              new VoiceTranscriptionError({
+                code: "unavailable",
+                ...translatableMessage(msg("This environment cannot stream cloud transcription.")),
+              }),
+            );
           fail(
             message.code === "busy"
               ? new VoiceTranscriptionError({

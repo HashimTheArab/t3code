@@ -582,7 +582,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         entry.released = true;
         finish(entry, { sample: endSample });
       },
-      failed: () => failed(entry),
+      // Even before speech-start: the capture may have heard speech its stream never confirmed.
+      failed: () => abandon(entry, false, true),
     });
     stream(entry, 0);
     sync();
