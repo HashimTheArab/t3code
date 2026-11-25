@@ -54,5 +54,7 @@ export {
   requestAnnouncement,
   runAnswerItems,
   type ThreadEventReducer,
+  type ThreadMoment,
+  type VoiceRequests,
   type VoiceThreadEvent,
 } from "./events.ts";

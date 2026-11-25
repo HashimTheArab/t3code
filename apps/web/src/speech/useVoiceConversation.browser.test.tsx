@@ -7,6 +7,7 @@ import {
   DEFAULT_RESOLVED_KEYBINDINGS,
 } from "@t3tools/shared/keybindings";
 import type * as Context from "effect/Context";
+import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -116,7 +117,27 @@ const THREADS = {
   cloud: threadWithHistory("cloud", 1),
   palette: threadWithHistory("palette", 1),
   captions: threadWithHistory("captions", 1),
+  catchup: threadWithHistory("catchup", 1),
+  dequeue: withQueuedRun(threadWithHistory("dequeue", 1)),
+  stopped: threadWithHistory("stopped", 1),
 } satisfies Record<string, FakeThread>;
+
+/** A run that starts, answers and completes, as its events. */
+function answeredRun(thread: FakeThread, key: string, ordinal: number, answer: string) {
+  const run = runningRun(thread.id, `${thread.id}-${key}`, ordinal, `${thread.id}-${key}-user`);
+  return [
+    { type: "run.created", payload: run },
+    {
+      type: "turn-item.updated",
+      payload: userItem(thread.id, run.id, `${thread.id}-${key}-user`, ordinal * 10, "go on"),
+    },
+    {
+      type: "turn-item.updated",
+      payload: assistantItem(thread.id, run.id, `${run.id}-answer`, ordinal * 10 + 1, answer),
+    },
+    { type: "run.updated", payload: { ...run, status: "completed", completedAt: run.startedAt } },
+  ] satisfies Array<Parameters<typeof emitThreadEvent>[1]>;
+}
 
 /** The app on `open`, with voice consent for its environment and faked devices. */
 async function openApp(
@@ -354,6 +375,71 @@ it("a thread resync on the same socket keeps voice listening and sending", async
   await vi.waitFor(() =>
     expect(spokenSends().map((send) => send.text)).toEqual(["after the resync"]),
   );
+});
+
+it("reads a run that completes right behind a resync's marker, never one that completed during the resync", async () => {
+  const thread = THREADS.catchup;
+  await using app = await openApp(thread);
+  await startListening(app.devices);
+  const opened = () => threadSubscriptionsOpened().filter((id) => id === thread.id).length;
+  const before = opened();
+  const sync = holdThreadSync(thread.id);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.waitFor(() => expect(opened()).toBe(before + 1));
+  await vi.waitFor(() => expect(threadStatus(thread.id)).toBe("synchronizing"));
+  for (const event of answeredRun(thread, "away", 2, "Finished while away.")) {
+    await emitThreadEvent(thread.id, event);
+  }
+  await sync.releaseMarker(answeredRun(thread, "now", 3, "Finished just now."));
+
+  const heard = () => app.devices.spoken.map((segment) => segment.text);
+  await vi.waitFor(() => expect(heard()).toContain("Finished just now."));
+  expect(heard()).not.toContain("Finished while away.");
+});
+
+it("removing a queued message keeps voice listening and its waiting voice message", async () => {
+  const thread = THREADS.dequeue;
+  await using app = await openApp(thread, {
+    holdCommand: (command) => command.type === "message.dispatch" && !command.context?.spoken,
+  });
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("typed first{Enter}");
+  await startListening(app.devices);
+  transcribe(await speak(app.devices), "spoken second");
+  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["sending"]));
+
+  const queued = thread.runs.at(-1)!;
+  await emitThreadEvent(thread.id, {
+    type: "run.updated",
+    payload: { ...queued, status: "cancelled", completedAt: queued.requestedAt },
+  });
+  const removed = () =>
+    Option.getOrNull(
+      appAtomRegistry.get(
+        environmentThreadDetails.stateAtom({ environmentId: ENVIRONMENT_ID, threadId: thread.id }),
+      ).data,
+    )?.runs.find((run) => run.id === queued.id)?.status;
+  await vi.waitFor(() => expect(removed()).toBe("cancelled"));
+  expect(voice()?.state?.status.kind).not.toBe("paused");
+  expect(voice()?.sends.map((send) => [send.text, send.status])).toEqual([
+    ["spoken second", "sending"],
+  ]);
+});
+
+it("a run stopped from another device pauses voice as the Stop control does", async () => {
+  const thread = THREADS.stopped;
+  await using app = await openApp(thread);
+  await startListening(app.devices);
+  const run = runningRun(thread.id, `${thread.id}-run`, 2, `${thread.id}-user`);
+  await emitThreadEvent(thread.id, { type: "run.created", payload: run });
+  await emitThreadEvent(thread.id, {
+    type: "run.updated",
+    payload: { ...run, status: "interrupted", completedAt: run.startedAt },
+  });
+  await vi.waitFor(() =>
+    expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "stopped" }),
+  );
+  expect(app.devices.listening).toBe(true); // Stop keeps the microphone for a hold
 });
 
 it("a voice send whose socket drops after its frame is resent with the same command id on the new session", async () => {

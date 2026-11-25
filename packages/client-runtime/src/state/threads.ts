@@ -62,31 +62,11 @@ import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
 import { makeThreadRequestsResolvedAnnouncer } from "./threadRequests.ts";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
-  type AppliedThreadEvent,
   type EnvironmentThreadState,
   type EnvironmentThreadStatus,
 } from "./threadState.ts";
 
 const THREAD_SUBSCRIPTION_RETRY_DELAY = "250 millis";
-
-const threadEventObservers = new Map<string, Set<(applied: AppliedThreadEvent) => void>>();
-
-/** Calls `observer` per applied event before its batch publishes; snapshots are not events. */
-export function observeThreadEvents(
-  ref: { readonly environmentId: EnvironmentIdType; readonly threadId: ThreadIdType },
-  observer: (applied: AppliedThreadEvent) => void,
-): () => void {
-  const key = threadKey(ref);
-  const observers = threadEventObservers.get(key) ?? new Set();
-  threadEventObservers.set(key, observers);
-  observers.add(observer);
-  return () => {
-    observers.delete(observer);
-    if (observers.size === 0 && threadEventObservers.get(key) === observers) {
-      threadEventObservers.delete(key);
-    }
-  };
-}
 
 function statusWithoutLiveData(
   data: Option.Option<OrchestrationV2ThreadProjection>,
@@ -267,6 +247,8 @@ function hasMissingPendingQuestionCard(projection: OrchestrationV2ThreadProjecti
 export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make")(function* (
   threadId: ThreadIdType,
   resumeCache?: ThreadResumeCache,
+  // A new supervisor took over from one whose subscription readers already saw live.
+  replacement = false,
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const cache = yield* Persistence.EnvironmentCacheStore;
@@ -666,49 +648,21 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       return [{ _tag: "applied", projection: next, history: updated.history }, updated];
     };
 
-    // Inside the update, so an observer sees an event before any reader sees its batch.
-    const observers =
-      resumeCache === undefined || resumeCache.owner === owner
-        ? threadEventObservers.get(threadKey({ environmentId, threadId }))
-        : undefined;
-    let observerFailure: unknown;
     const result = yield* SubscriptionRef.modify(
       state,
       (current): readonly [EventApplyResult, EnvironmentThreadState] => {
         let result: EventApplyResult = { _tag: "noop" };
         for (const item of fresh) {
-          const before = current.data;
           const [applied, next] = applyEvent(current, item);
           current = next;
           if (applied._tag !== "noop") result = applied;
           if (applied._tag === "delete") break;
-          if (applied._tag !== "applied" || observers === undefined || Option.isNone(before)) {
-            continue;
-          }
-          const event = {
-            previous: before.value,
-            projection: applied.projection,
-            sequence: item.sequence,
-            live,
-          };
-          for (const observer of observers) {
-            try {
-              observer(event);
-            } catch (error) {
-              observerFailure ??= error;
-            }
-          }
         }
         // A batch that changed nothing keeps its state object, so readers do not re-render.
         return [result, result._tag === "noop" ? current : { ...current, sequence }];
       },
     );
 
-    if (observerFailure !== undefined) {
-      yield* Effect.logWarning("A thread event observer failed.").pipe(
-        Effect.annotateLogs({ environmentId, threadId, error: String(observerFailure) }),
-      );
-    }
     if (result._tag === "delete") {
       yield* setDeleted();
       return;
@@ -807,7 +761,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         catchUp = [];
         let live = !(yield* Ref.get(awaitingCompletion));
         let events: SequencedItem[] = [];
-        for (const item of items) {
+        for (const [index, item] of items.entries()) {
           if (
             item.kind === "unknown-event" ||
             (item.kind === "event" && item.event.type !== "thread.deleted")
@@ -821,7 +775,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           yield* applyEventsLocked(events, live);
           events = [];
           yield* applyItemLocked(item);
-          if (item.kind === "synchronized") live = true;
+          if (item.kind !== "synchronized") continue;
+          live = true;
+          if (index === items.length - 1) continue;
+          // Readers take the synchronized state on its own, before the events after the marker.
+          yield* remember;
+          yield* Effect.yieldNow;
         }
         yield* applyEventsLocked(events, live);
         yield* remember;
@@ -1089,9 +1048,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   });
 
   // Only the first subscription after a warm live resume keeps the retained
-  // status. A replacement session or foreground resubscribe on the same scope
-  // may have missed events, so those show sync progress until confirmed.
-  const resumingLive = yield* Ref.make(initialState.status === "live");
+  // status. A replacement session, supervisor or foreground resubscribe may
+  // have missed events, so those show sync progress until confirmed.
+  const resumingLive = yield* Ref.make(initialState.status === "live" && !replacement);
   // A cold open tries the socket snapshot once. Any later cold attempt, after a
   // failure or a dropped session, asks HTTP, which also tells a missing thread
   // apart from a failed load.
@@ -1300,10 +1259,13 @@ function threadStateChanges(
   threadId: ThreadIdType,
   resumeCache?: ThreadResumeCache,
 ) {
+  let supervisors = 0;
   return followStreamInEnvironment(
     environmentId,
     Stream.unwrap(
-      makeEnvironmentThreadState(threadId, resumeCache).pipe(Effect.map(SubscriptionRef.changes)),
+      Effect.suspend(() =>
+        makeEnvironmentThreadState(threadId, resumeCache, supervisors++ > 0),
+      ).pipe(Effect.map(SubscriptionRef.changes)),
     ),
   );
 }

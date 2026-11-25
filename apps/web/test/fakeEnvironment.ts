@@ -445,7 +445,8 @@ let receipts = new Set<string>();
 interface SyncHold {
   readonly threadId: ThreadId;
   readonly start: Deferred.Deferred<void>;
-  readonly marker: Deferred.Deferred<void>;
+  // What follows the marker in its frame.
+  readonly marker: Deferred.Deferred<ReadonlyArray<OrchestrationV2ThreadStreamItem>>;
 }
 let syncHold: SyncHold | null = null;
 const syncHolds: SyncHold[] = [];
@@ -559,7 +560,9 @@ const handlers: Record<string, (input: never) => unknown> = {
         if (hold) {
           void Effect.runPromise(
             Deferred.await(hold.marker).pipe(
-              Effect.andThen(Queue.offer(queue, { kind: "synchronized" })),
+              Effect.flatMap((after) =>
+                Queue.offerAll(queue, [{ kind: "synchronized" }, ...after]),
+              ),
             ),
           );
         }
@@ -655,13 +658,20 @@ export function holdThreadSync(threadId: ThreadId) {
   const hold: SyncHold = {
     threadId,
     start: Deferred.makeUnsafe<void>(),
-    marker: Deferred.makeUnsafe<void>(),
+    marker: Deferred.makeUnsafe<ReadonlyArray<OrchestrationV2ThreadStreamItem>>(),
   };
   syncHold = hold;
   syncHolds.push(hold);
   return {
     releaseStart: () => Effect.runPromise(Deferred.succeed(hold.start, undefined)),
-    releaseMarker: () => Effect.runPromise(Deferred.succeed(hold.marker, undefined)),
+    /** Sends the marker; `after` arrive in its frame, as live events right behind it. */
+    releaseMarker: (after: ReadonlyArray<Pick<ThreadEvent, "type" | "payload">> = []) =>
+      Effect.runPromise(
+        Deferred.succeed(
+          hold.marker,
+          after.map((event) => threadEventItem(threadId, event)),
+        ),
+      ),
   };
 }
 
@@ -760,7 +770,7 @@ export function installFakeEnvironment(
       // The connection outlives the test, so a held session must not stay held.
       for (const hold of syncHolds.splice(0)) {
         Deferred.doneUnsafe(hold.start, Effect.void);
-        Deferred.doneUnsafe(hold.marker, Effect.void);
+        Deferred.doneUnsafe(hold.marker, Effect.succeed([]));
       }
       syncHold = null;
     },
@@ -836,6 +846,18 @@ export function isThreadSubscribed(threadId: ThreadId): boolean {
   return threadSubscribers.has(threadId);
 }
 
+function threadEventItem(
+  threadId: ThreadId,
+  event: Pick<ThreadEvent, "type" | "payload">,
+): OrchestrationV2ThreadStreamItem {
+  sequence += 1;
+  return {
+    kind: "event",
+    sequence,
+    event: { ...event, id: EventId.make(`event-${sequence}`), threadId, occurredAt: AT },
+  } as OrchestrationV2ThreadStreamItem;
+}
+
 /** Delivers one domain event, such as a run or turn-item update, to the thread's subscription. */
 export async function emitThreadEvent(
   threadId: ThreadId,
@@ -843,14 +865,7 @@ export async function emitThreadEvent(
 ): Promise<void> {
   const queue = threadSubscribers.get(threadId);
   if (!queue) throw new Error(`No live subscription for ${threadId}`);
-  sequence += 1;
-  await Effect.runPromise(
-    Queue.offer(queue, {
-      kind: "event",
-      sequence,
-      event: { ...event, id: EventId.make(`event-${sequence}`), threadId, occurredAt: AT },
-    } as OrchestrationV2ThreadStreamItem),
-  );
+  await Effect.runPromise(Queue.offer(queue, threadEventItem(threadId, event)));
 }
 
 export function runningRun(threadId: ThreadId, id: string, ordinal: number, userMessageId: string) {

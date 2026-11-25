@@ -5,10 +5,6 @@ import { environmentConnectionAtom, runAtomCommand } from "@t3tools/client-runti
 import { resolveActiveThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
-  type AppliedThreadEvent,
-  observeThreadEvents,
-} from "@t3tools/client-runtime/state/threads";
-import {
   type ConversationController,
   type ConversationHeldPause,
   type ConversationState,
@@ -23,7 +19,9 @@ import {
   type SpokenSubmit,
   type SpokenSubmitOutcome,
   startConversation,
+  type ThreadMoment,
   type UtteranceListener,
+  type VoiceRequests,
   type VoiceThreadEvent,
 } from "@t3tools/client-runtime/voice-conversation";
 import { VoiceTranscriptionError } from "@t3tools/client-runtime/voice-input";
@@ -256,9 +254,9 @@ function openSession(input: SessionInput) {
   const registry = appAtomRegistry;
   const ledger = environmentLedger(ref.environmentId);
   const reducer = createThreadEventReducer();
+  const state = environmentThreadDetails.stateAtom(ref);
   const quiet = environmentThreadDetails.quietThreadAtom(ref);
-  const status = environmentThreadDetails.statusAtom(ref);
-  const sequence = environmentThreadDetails.sequenceAtom(ref);
+  const pending = environmentThreadDetails.pendingRequestsAtom(ref);
   const connection = connectionAtom(ref.environmentId);
   const children = childThreadApprovalsAtom(ref);
   const abort = new AbortController();
@@ -269,10 +267,15 @@ function openSession(input: SessionInput) {
   let controller: ConversationController | null = null;
   let ended = false;
   let initial: VoiceThreadEvent[] = [];
-  let applied: AppliedThreadEvent[] = [];
+  // The last live moment and what it was read with; leaving live drops it, so catch-up is a baseline.
+  let seen: {
+    readonly moment: ThreadMoment | null;
+    readonly structure: unknown;
+    readonly requests: VoiceRequests;
+  } | null = null;
 
   const projection = () => registry.get(quiet)?.projection ?? null;
-  const live = () => registry.get(status) === "live";
+  const live = () => registry.get(state).status === "live";
   const transport = () => connectedSession(registry.get(connection));
   const view = () => threadView(projection(), reducer.pendingRequest());
 
@@ -286,26 +289,32 @@ function openSession(input: SessionInput) {
       controller?.stop();
     }
   };
-  // Events land inside the thread's state update, so they are handled once it published.
-  const flushApplied = () => {
-    for (const event of applied.splice(0)) {
-      deliver(reducer.event(event));
-      controller?.request(reducer.pendingRequest());
-    }
-  };
+  // One handler for the thread, its requests and its children, so their events keep their order.
   const onThread = () => {
-    flushApplied();
-    const current = projection();
-    if (current !== null && live()) deliver(reducer.view(current, registry.get(sequence)));
-    controller?.updateThread(view());
+    const current = registry.get(state);
+    const structure = registry.get(quiet);
+    const requests = { own: registry.get(pending), children: registry.get(children) };
+    const moment =
+      current.status === "live" && Option.isSome(current.data)
+        ? { projection: current.data.value, sequence: current.sequence }
+        : null;
+    // Streamed text alone changes neither runs, items' structure nor requests.
+    const unchanged =
+      seen !== null &&
+      (seen.moment === null) === (moment === null) &&
+      seen.structure === structure &&
+      seen.requests.own === requests.own &&
+      seen.requests.children === requests.children;
+    const previous = seen?.moment ?? null;
+    seen = { moment, structure, requests };
+    if (!unchanged) {
+      deliver(reducer.update(previous, moment, requests));
+      controller?.updateThread(view());
+    }
     if (controller !== null && !connectionLost && transport() !== bound) {
       connectionLost = true;
       controller.pause("connection-lost");
     }
-  };
-  const onChildren = () => {
-    deliver(reducer.childApprovals(registry.get(children)));
-    controller?.request(reducer.pendingRequest());
   };
 
   const capture = createBrowserConversationCapture({
@@ -377,23 +386,17 @@ function openSession(input: SessionInput) {
       wasCaptionsOnly = !wasCaptionsOnly;
       controller?.speech.voiceOff(wasCaptionsOnly);
     }),
-    registry.subscribe(quiet, onThread),
-    registry.subscribe(status, onThread),
+    registry.mount(quiet),
+    registry.mount(pending),
+    registry.subscribe(state, onThread),
     registry.subscribe(connection, onThread),
-    registry.subscribe(children, onChildren),
-    observeThreadEvents(ref, (event) => {
-      if (applied.push(event) === 1) queueMicrotask(onThread);
-    }),
+    registry.subscribe(children, onThread),
     subscribeAudioGrant(() => {
       if (!hasAudioConsent()) end("consent");
     }),
   ];
   const releaseSounds = beginDeviceConversation(ref);
-  {
-    const current = projection();
-    if (current !== null && live()) deliver(reducer.view(current, registry.get(sequence)));
-    deliver(reducer.childApprovals(registry.get(children)));
-  }
+  onThread();
 
   function end(reason: "user" | "left" | "consent") {
     if (ended) return;
@@ -445,6 +448,7 @@ function openSession(input: SessionInput) {
     for (const reason of suspended) started.suspend(reason, true);
     started.threadEvents(initial);
     initial = [];
+    started.updateThread(view());
     onThread();
   });
 

@@ -159,8 +159,6 @@ export interface ConversationControllerDeps {
 
 export interface ConversationController {
   updateThread(view: ConversationThreadView): void;
-  /** Per applied event, so an open and clear inside one published batch still withdraws. */
-  request(open: boolean): void;
   /**
    * The Stop tap, or a run reported stopped from any device: drops everything not yet submitted;
    * hands-free waits for `resume`, holds still work.
@@ -659,9 +657,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       view = next;
       setRequest(next.pendingRequest);
       sync();
-    },
-    request(open) {
-      if (!ended()) setRequest(open);
     },
     stop() {
       if (ended()) return;
