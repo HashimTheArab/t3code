@@ -101,6 +101,19 @@ const modelDefinitions = vi.hoisted(() => [
     supportsLanguageDetection: false,
     supportsTranslation: true,
   },
+  {
+    id: "linked-model",
+    name: "linked",
+    description: "linked",
+    size: 2,
+    languages: ["en"],
+    accuracy: 3,
+    speed: 3,
+    recommended: false,
+    supportsStreaming: false,
+    supportsLanguageDetection: false,
+    supportsTranslation: false,
+  },
 ]);
 vi.mock("./native.ts", () => ({
   loadNativeSpeechModel: loadNative,
@@ -118,6 +131,7 @@ vi.mock("./model.ts", () => ({
 const download = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["download"]>(() =>
   Effect.succeed("test.gguf"),
 );
+const link = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["link"]>(() => Effect.succeed([]));
 const store = Layer.succeed(
   SpeechModelStore.SpeechModelStore,
   SpeechModelStore.SpeechModelStore.of({
@@ -125,7 +139,7 @@ const store = Layer.succeed(
     installedPath: (model) =>
       Effect.sync(() => (readyModels.has(model.id) ? "test.gguf" : undefined)),
     download,
-    link: () => Effect.succeed([]),
+    link: (...args) => link(...args),
     linkedFrom: () => Effect.undefined,
     remove: (model) =>
       Effect.sync(() => {
@@ -139,6 +153,13 @@ const layer = SpeechService.layer.pipe(
   Layer.provide(NodeServices.layer),
 );
 const pcm = () => new Uint8Array(new Float32Array([0.25]).buffer);
+/** Runs `effect` against a held slot and reports how it ended once the 2 s wait is spent. */
+const afterSlotWait = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const fiber = yield* Effect.result(effect).pipe(Effect.forkChild({ startImmediately: true }));
+    yield* TestClock.adjust("2 seconds");
+    return yield* Fiber.join(fiber);
+  });
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -686,7 +707,7 @@ it.effect("holds model ownership until the stream scope closes and preserves sil
     const speech = yield* SpeechService.SpeechService;
     yield* Effect.gen(function* () {
       const stream = yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS);
-      const busy = yield* Effect.result(speech.selectModel("fallback-model"));
+      const busy = yield* afterSlotWait(speech.selectModel("fallback-model"));
       expect(Result.isFailure(busy) && busy.failure).toMatchObject({ _tag: "SpeechBusyError" });
       yield* stream.feed(new Uint8Array(new Float32Array(160).buffer));
       expect(native.feed.mock.calls[0]?.[0]).toHaveLength(160);
@@ -754,19 +775,15 @@ it.effect("closes its scope without waiting for hung native inference", () =>
 it.effect("reports unsupported hosts without wrapping a synthetic cause", () =>
   Effect.gen(function* () {
     const upload = vi.fn(() => Effect.succeed("uploaded"));
-    const { status, failures } = yield* Effect.gen(function* () {
+    const { status, failure, endpointing } = yield* Effect.gen(function* () {
       const speech = yield* SpeechService.SpeechService;
       return {
         status: yield* speech.status,
-        failures: [
-          yield* Effect.flip(speech.transcribe(pcm(), DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS)),
-          // A cloud stream still needs native Silero, so clients choose batch from status.
-          yield* Effect.flip(
-            speech
-              .startEndpointingStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, upload)
-              .pipe(Effect.scoped),
-          ),
-        ],
+        failure: yield* Effect.flip(speech.transcribe(pcm(), DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS)),
+        // Like a host without Silero: the client records the cloud utterance and uploads it.
+        endpointing: yield* speech
+          .startEndpointingStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, upload)
+          .pipe(Effect.scoped),
       };
     }).pipe(
       Effect.provide(layer),
@@ -774,14 +791,95 @@ it.effect("reports unsupported hosts without wrapping a synthetic cause", () =>
       Effect.provideService(HostProcess.Architecture, "arm64"),
     );
     expect(status).toMatchObject({ supported: false });
-    for (const failure of failures)
-      expect(failure).toMatchObject({
-        _tag: "SpeechUnsupportedPlatformError",
-        platform: "win32",
-        architecture: "arm64",
-      });
+    expect(failure).toMatchObject({
+      _tag: "SpeechUnsupportedPlatformError",
+      platform: "win32",
+      architecture: "arm64",
+    });
+    expect(endpointing).toBeUndefined();
+    expect(download).not.toHaveBeenCalled();
     expect(upload).not.toHaveBeenCalled();
   }),
+);
+
+it.effect("a held slot freed within 2 s is taken by the waiter", () =>
+  Effect.gen(function* () {
+    const speech = yield* SpeechService.SpeechService;
+    const holder = yield* Scope.make();
+    yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS).pipe(Scope.provide(holder));
+    const waiting = yield* speech
+      .selectModel("fallback-model")
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* TestClock.adjust("1999 millis");
+    expect(waiting.pollUnsafe()).toBeUndefined();
+    yield* Scope.close(holder, Exit.void);
+    yield* Fiber.join(waiting);
+    expect(yield* speech.status).toMatchObject({ modelId: "fallback-model" });
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("a waiter that loses the slot to another keeps waiting inside its own 2 s", () =>
+  Effect.gen(function* () {
+    const speech = yield* SpeechService.SpeechService;
+    const [first, second] = [yield* Scope.make(), yield* Scope.make()];
+    yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS).pipe(Scope.provide(first));
+    const winner = yield* speech
+      .startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS)
+      .pipe(Scope.provide(second), Effect.forkChild({ startImmediately: true }));
+    const loser = yield* speech
+      .selectModel("fallback-model")
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* TestClock.adjust("1 second");
+    yield* Scope.close(first, Exit.void);
+    yield* Fiber.join(winner);
+    expect(loser.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust("999 millis");
+    yield* Scope.close(second, Exit.void);
+    yield* Fiber.join(loser);
+    expect(yield* speech.status).toMatchObject({ modelId: "fallback-model" });
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("a waiter interrupted while the slot is held leaves at once without taking it", () =>
+  Effect.gen(function* () {
+    const speech = yield* SpeechService.SpeechService;
+    const holder = yield* Scope.make();
+    yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS).pipe(Scope.provide(holder));
+    const waiting = yield* speech
+      .selectModel("fallback-model")
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Fiber.interrupt(waiting);
+    yield* Scope.close(holder, Exit.void);
+    expect(yield* speech.status).toMatchObject({ modelId: "test-model" });
+    yield* speech.selectModel("fallback-model");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("work that waited for the slot reads the model selection current when it runs", () =>
+  Effect.gen(function* () {
+    const speech = yield* SpeechService.SpeechService;
+    const holder = yield* Scope.make();
+    yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS).pipe(Scope.provide(holder));
+    link.mockImplementationOnce(() =>
+      Effect.sync(() => {
+        readyModels.add("linked-model");
+        return ["linked-model"];
+      }),
+    );
+    const waiting = [
+      speech.removeModel("test-model"),
+      speech.transcribe(pcm(), DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS),
+      speech.linkModels("/models"),
+    ];
+    const fibers = yield* Effect.forEach(waiting, (effect) =>
+      Effect.forkChild(effect, { startImmediately: true }),
+    );
+    yield* Scope.close(holder, Exit.void);
+    const [, transcript] = yield* Fiber.joinAll(fibers);
+    // Read before the wait, the removed model would be missing and the link would replace the fallback.
+    expect(transcript).toBe("hello");
+    expect(yield* speech.status).toMatchObject({ modelId: "fallback-model" });
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect.each([{ devices: [] }, { devices: [{ id: "gpu", name: "Test GPU" }] }])(
@@ -974,7 +1072,7 @@ it.effect.each([false, true])(
         );
         expect(gpu.dispose).toHaveBeenCalledOnce();
         expect(cpu.dispose).not.toHaveBeenCalled();
-        const busy = yield* Effect.result(speech.selectModel("fallback-model"));
+        const busy = yield* afterSlotWait(speech.selectModel("fallback-model"));
         expect(Result.isFailure(busy) && busy.failure).toMatchObject({ _tag: "SpeechBusyError" });
       }).pipe(Effect.scoped);
       expect(loadNative.mock.calls.map(([path, , , acceleration]) => [path, acceleration])).toEqual(
@@ -1055,11 +1153,11 @@ const hang = () => {
   };
 };
 
-it.effect("reuses a healthy Silero worker and replaces one whose reset or load hangs", () =>
+it.effect("reuses a healthy Silero worker and replaces one whose 2 s reset or 5 s load hangs", () =>
   Effect.gen(function* () {
     const speech = yield* SpeechService.SpeechService;
     const endpointing = speech.startEndpointingStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS).pipe(
-      Effect.map((stream) => stream.endpointing),
+      Effect.map((stream) => stream !== undefined),
       Effect.scoped,
     );
     const first = fakeVad();
@@ -1075,7 +1173,9 @@ it.effect("reuses a healthy Silero worker and replaces one whose reset or load h
     loadVad.mockImplementationOnce(load.run);
     const starting = yield* endpointing.pipe(Effect.forkChild);
     yield* Effect.promise(() => reset.started);
-    yield* TestClock.adjust("1 second");
+    yield* TestClock.adjust("1999 millis");
+    expect(first.dispose).not.toHaveBeenCalled();
+    yield* TestClock.adjust("1 millis");
     expect(first.dispose).toHaveBeenCalledOnce();
     yield* Effect.promise(() => load.started);
     yield* TestClock.adjust("5 seconds");

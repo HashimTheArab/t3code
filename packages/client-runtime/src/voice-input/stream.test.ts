@@ -258,7 +258,7 @@ const finishes = (socket: TestSocket) =>
 
 it("uploads a cloud utterance only when finish is called after the endpoint", async () => {
   const { socket, stream } = converse(new Float32Array([0.1]), { cloud: router });
-  socket.receive({ type: "ready", endpointing: true, cloud: true });
+  socket.receive({ type: "ready", endpointing: true });
   socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
   socket.receive({ type: "update", revision: 1, text: null });
   expect(finishes(socket)).toBe(0);
@@ -282,7 +282,7 @@ it.each([
     onEndpoint: () => (revoke ? (allowed = false) : cancel()),
   });
   cancel = stream.cancel;
-  socket.receive({ type: "ready", endpointing: true, cloud: true });
+  socket.receive({ type: "ready", endpointing: true });
   socket.receive({ type: "endpoint", endSample: 0, voicedMs: 256 });
   const final = stream.finish();
   socket.receive({ type: "update", revision: 1, text: null });
@@ -291,16 +291,31 @@ it.each([
   expect(socket.closed).toBe(true);
 });
 
-it("sends no audio to a server that does not confirm cloud mode", async () => {
+it.each([
+  [
+    "answers ready without endpointing",
+    { type: "ready" },
+    "This environment cannot transcribe conversations.",
+  ],
+  [
+    "refuses the stream before ready",
+    { type: "error", message: "No speech model installed." },
+    "This environment cannot stream cloud transcription.",
+  ],
+] as const)("sends no cloud audio to a server that %s", async (_label, event, message) => {
   const { socket, calls, stream } = converse(new Float32Array([0.1]), { cloud: router });
-  socket.receive({ type: "ready", endpointing: true });
+  socket.receive(event);
   expect(socket.sent).toEqual([]);
   expect(calls).toEqual([]);
   expect(socket.closed).toBe(true);
-  await expect(stream.finish()).rejects.toMatchObject({
-    code: "unavailable",
-    message: "This environment cannot stream cloud transcription.",
-  });
+  await expect(stream.finish()).rejects.toMatchObject({ code: "unavailable", message });
+});
+
+it("keeps a busy refusal of a cloud stream busy", async () => {
+  const { socket, stream } = converse(new Float32Array([0.1]), { cloud: router });
+  socket.receive({ type: "error", code: "busy", message: "Speech is busy." });
+  expect(socket.sent).toEqual([]);
+  await expect(stream.finish()).rejects.toMatchObject({ code: "busy" });
 });
 
 it("rejects endpointing events on a dictation stream", async () => {
@@ -329,7 +344,7 @@ it("fails on disconnect and times out stalled inference", async () => {
     await vi.advanceTimersByTimeAsync(120_000);
     await expect(third.stream.finish()).rejects.toThrow("stopped responding");
     const cloud = converse(undefined, { cloud: router });
-    cloud.socket.receive({ type: "ready", endpointing: true, cloud: true });
+    cloud.socket.receive({ type: "ready", endpointing: true });
     const uploading = cloud.stream.finish();
     expect(finishes(cloud.socket)).toBe(1);
     await vi.advanceTimersByTimeAsync(120_000);

@@ -53,21 +53,19 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   let ended = false;
   // A client that reads a terminal event may open the next stream at once, so the slot goes first.
   const release = Scope.close(streamScope, Exit.void);
-  const fail = Effect.fn("speech.failSocket")(function* (message: string, code?: "busy") {
+  const end = Effect.fn("speech.endSocket")(function* (event: SpeechStreamEvent, code = 1000) {
     if (ended) return;
     ended = true;
     if (terminal) yield* Fiber.interrupt(terminal);
     yield* release;
-    yield* send({ type: "error", message, ...(code ? { code } : {}) });
-    yield* writer.write(new Socket.CloseEvent(1008, "Speech stream ended"));
+    yield* send(event);
+    yield* writer.write(
+      new Socket.CloseEvent(code, code === 1000 ? undefined : "Speech stream ended"),
+    );
   });
-  const finished = Effect.fn("speech.finishSocket")(function* (text: string) {
-    if (ended) return;
-    ended = true;
-    yield* release;
-    yield* send({ type: "finished", text });
-    yield* writer.write(new Socket.CloseEvent(1000));
-  });
+  const fail = (message: string, code?: "busy") =>
+    end({ type: "error", message, ...(code ? { code } : {}) }, 1008);
+  const finished = (text: string) => end({ type: "finished", text });
   const answer = (
     effect: Effect.Effect<
       void,
@@ -123,7 +121,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
           if (stream || conversation) return yield* fail("Speech stream already started.");
           if (command.endpointing) {
             const { options, cloud: vendor } = command;
-            conversation = yield* speech
+            const started = yield* speech
               .startEndpointingStream(
                 options,
                 vendor &&
@@ -136,12 +134,11 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
                     )),
               )
               .pipe(Scope.provide(streamScope));
+            // Without Silero the client records the utterance itself, so the slot is freed first.
+            if (!started) return yield* end({ type: "ready" });
+            conversation = started;
             cloudStream = vendor !== undefined;
-            yield* send({
-              type: "ready",
-              endpointing: conversation.endpointing,
-              ...(cloudStream ? { cloud: true as const } : {}),
-            });
+            yield* send({ type: "ready", endpointing: true });
             return;
           }
           stream = yield* speech.startStream(command.options).pipe(Scope.provide(streamScope));

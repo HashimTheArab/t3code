@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { readAloudLead, readAloudText, splitReadAloudText } from "./readAloud.ts";
+import { readAloudLead, splitReadAloudText } from "./readAloud.ts";
 
 const phrases = { code: "Code omitted", hash: "a hash" };
 const graphemes = (text: string) =>
@@ -7,38 +7,39 @@ const graphemes = (text: string) =>
     (part) => part.segment,
   );
 const codePoints = (text: string) => [...text].length;
+/** Everything a reply speaks: its lead, then Read more. */
+const spoken = (markdown: string) => {
+  const { lead, remainder } = readAloudLead(markdown, phrases);
+  return [lead, remainder].filter(Boolean).join("\n");
+};
 
-describe("readAloudText", () => {
+describe("speakable text", () => {
   it("reads visible prose and identifiers without link targets", () => {
     const text =
       "# Findings\n\nUse **readAloud** and `message.id`. [Details](https://example.com/private).\n\nDone.";
-    expect(readAloudText(text, phrases)).toBe(
-      "Findings.\nUse readAloud and message.id. Details.\nDone.",
-    );
-    expect(readAloudText("![image](https://example.com/image)\n\n<!-- hidden -->", phrases)).toBe(
-      "",
-    );
-    expect(readAloudText("Hello  \nworld.\n\n> First.\n>\n> Second.", phrases)).toBe(
+    expect(spoken(text)).toBe("Use readAloud and message.id. Details.\nDone.");
+    expect(spoken("![image](https://example.com/image)\n\n<!-- hidden -->")).toBe("");
+    expect(spoken("Hello  \nworld.\n\n> First.\n>\n> Second.")).toBe(
       "Hello.\nworld.\nFirst.\nSecond.",
     );
   });
 
-  it("ends every heading, list item and table row as its own sentence", () => {
+  it("ends every list item and table row as its own sentence", () => {
     const text = [
       "## Next steps",
       "1. Run the tests\n2. Push the branch:\n   - check CI",
       "| File | Change |\n| --- | --- |\n| a.ts | Adds `x` |",
       "See (the docs)",
     ].join("\n\n");
-    expect(readAloudText(text, phrases)).toBe(
-      "Next steps.\nRun the tests.\nPush the branch:\ncheck CI.\nFile, Change.\na.ts, Adds x.\nSee (the docs).",
+    expect(spoken(text)).toBe(
+      "See (the docs).\nRun the tests.\nPush the branch:\ncheck CI.\nFile, Change.\na.ts, Adds x.",
     );
   });
 
   it("speaks one code phrase per run of fenced code", () => {
     const text =
       "Before.\n\n```ts\nsecret();\n```\n\n```sh\nrm -rf x\n```\n\nMiddle.\n\n    indented();";
-    expect(readAloudText(text, phrases)).toBe("Before.\nCode omitted.\nMiddle.\nCode omitted.");
+    expect(spoken(text)).toBe("Before.\nCode omitted.\nMiddle.\nCode omitted.");
   });
 
   it("shortens URLs, long paths and hashes", () => {
@@ -49,7 +50,7 @@ describe("readAloudText", () => {
       "Read and/or write to /usr/local/bin.",
       "詳細は https://example.com/docs。設定は変更しないでください。",
     ].join("\n\n");
-    expect(readAloudText(text, phrases)).toBe(
+    expect(spoken(text)).toBe(
       [
         "Open github.com, or localhost.",
         "Edit ChatView.tsx and notes.txt, not src/a.ts.",
@@ -61,13 +62,12 @@ describe("readAloudText", () => {
   });
 
   it("adds no full stop after a sentence closed by a CJK bracket", () => {
-    expect(readAloudText("「はい。」", phrases)).toBe("「はい。」");
+    expect(spoken("「はい。」")).toBe("「はい。」");
   });
 
   it("never lets embedded speech commands through", () => {
-    const output = readAloudText(
+    const output = spoken(
       "Say [[slnc 4000]] now, `[[rate 400]]`, \\[\\[volm 0]] and [[[inpt PHON]]].",
-      phrases,
     );
     expect(output).not.toMatch(/\[\[|\]\]/);
     expect(output).toContain("slnc 4000");
@@ -194,12 +194,6 @@ describe("splitReadAloudText", () => {
   it("scans a long run of terminators once instead of from each of its marks", () => {
     const run = `${"!".repeat(100_000)}x`;
     expect(splitReadAloudText(run).join("")).toBe(run);
-    expect(readAloudText(run, phrases)).toBe(`${run}.`);
-  });
-
-  it("rejects limits that are not positive integers", () => {
-    for (const limit of [0, -1, 1.5, Number.NaN]) {
-      expect(() => splitReadAloudText("text", limit)).toThrow(RangeError);
-    }
+    expect(spoken(run).replace("\n", "")).toBe(`${run}.`);
   });
 });

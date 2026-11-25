@@ -229,8 +229,6 @@ const SupportedSpeechStatus = Schema.Struct({
   supportsStreaming: Schema.Boolean,
   supportsBufferedStreaming: Schema.optionalKey(Schema.Boolean),
   supportsModelLinking: Schema.optionalKey(Schema.Boolean),
-  /** Accepts `start.cloud`; absent means clients use batch cloud transcription. */
-  supportsCloudStreaming: Schema.optionalKey(Schema.Boolean),
   supportsTranslation: Schema.Boolean,
   languages: Schema.optionalKey(Schema.Array(Schema.String)),
   supportsLanguageDetection: Schema.optionalKey(Schema.Boolean),
@@ -372,13 +370,9 @@ export const SpeechStreamText = Schema.Struct({
 export type SpeechStreamText = typeof SpeechStreamText.Type;
 
 export const SpeechStreamEvent = Schema.Union([
-  // `endpointing` answers a start that asked for it; absent means off. `cloud` confirms
-  // `start.cloud`: an older server ignores that field and would transcribe locally.
-  Schema.Struct({
-    type: Schema.Literal("ready"),
-    endpointing: Schema.optionalKey(Schema.Boolean),
-    cloud: Schema.optionalKey(Schema.Literal(true)),
-  }),
+  // `endpointing` answers a start that asked for it, and `start.cloud` is honoured only with it;
+  // absent means off.
+  Schema.Struct({ type: Schema.Literal("ready"), endpointing: Schema.optionalKey(Schema.Boolean) }),
   // Sample positions count from the stream's first received sample.
   Schema.Struct({ type: Schema.Literal("speech-start"), startSample: Schema.Int }),
   Schema.Struct({ type: Schema.Literal("endpoint"), endSample: Schema.Int, voicedMs: Schema.Int }),

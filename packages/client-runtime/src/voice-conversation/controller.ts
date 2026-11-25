@@ -24,6 +24,7 @@ import {
 const MIN_VOICED_MS = 250;
 const HANDS_FREE_CAP_MS = 60_000;
 const HELD_CAP_MS = 300_000;
+// An older environment refuses a held speech slot at once instead of waiting for it.
 const BUSY_RETRY_MS = 250;
 const BUSY_RETRIES = 8;
 const IDLE_STANDBY_MS = 5 * 60_000;
@@ -582,7 +583,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         entry.released = true;
         finish(entry, { sample: endSample });
       },
-      failed: () => failed(entry),
+      // Even before speech-start: the capture may have heard speech its stream never confirmed.
+      failed: () => abandon(entry, false, true),
     });
     stream(entry, 0);
     sync();

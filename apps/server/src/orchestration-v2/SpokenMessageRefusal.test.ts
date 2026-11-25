@@ -291,6 +291,18 @@ it.layer(layerTest)("spoken messages and pending requests", (it) => {
         MessageId.make(`message:${threadId}:spoken`),
       );
       assert.notEqual(projection.runs[1]!.status, "queued");
+
+      // The receipt replays before the guard, so a resend of the accepted send is not refused.
+      yield* openApproval(threadId, "thread");
+      const fresh = yield* send(threadId, "spoken-again", { spoken: true }).pipe(Effect.flip);
+      assert.equal(fresh._tag, "OrchestratorSpokenMessageRefusedError");
+      yield* send(threadId, "spoken", { spoken: true, queue: true });
+      assert.lengthOf(
+        (yield* messageIds(threadId)).filter(
+          (id) => id === MessageId.make(`message:${threadId}:spoken`),
+        ),
+        1,
+      );
     }),
   );
 
