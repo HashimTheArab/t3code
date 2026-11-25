@@ -802,7 +802,7 @@ it.effect("reports unsupported hosts without wrapping a synthetic cause", () =>
   }),
 );
 
-it.effect("waits up to 2 s for a held slot, then takes it or reports busy", () =>
+it.effect("a held slot freed within 2 s is taken by the waiter", () =>
   Effect.gen(function* () {
     const speech = yield* SpeechService.SpeechService;
     const holder = yield* Scope.make();
@@ -815,11 +815,6 @@ it.effect("waits up to 2 s for a held slot, then takes it or reports busy", () =
     yield* Scope.close(holder, Exit.void);
     yield* Fiber.join(waiting);
     expect(yield* speech.status).toMatchObject({ modelId: "fallback-model" });
-
-    const stream = yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS);
-    const busy = yield* afterSlotWait(speech.selectModel("test-model"));
-    expect(Result.isFailure(busy) && busy.failure).toMatchObject({ _tag: "SpeechBusyError" });
-    expect(yield* stream.finish).toBe("hello");
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 

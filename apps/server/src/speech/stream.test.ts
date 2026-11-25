@@ -1074,7 +1074,7 @@ it.live("uploads only the endpointed utterance to the chosen vendor, once, on fi
       asrInstalled = false;
       const session = yield* route.pair;
       const a = route.connect(yield* session.url, true, router);
-      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true, cloud: true });
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
       a.socket.send(speech);
       a.socket.send(endpointChunk);
       a.socket.send(afterEndpoint);

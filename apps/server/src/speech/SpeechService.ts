@@ -183,8 +183,8 @@ export class SpeechService extends Context.Service<
       options: SpeechTranscriptionOptions,
     ) => Effect.Effect<SpeechStream, SpeechError, Scope.Scope>;
     /**
-     * With `transcribe`, no local speech model is needed or loaded; only Silero runs. Undefined
-     * when Silero cannot run here; the caller then releases the scope and the client batches.
+     * With `transcribe`, no local speech model is needed or loaded; only Silero runs.
+     * Undefined when Silero cannot run here.
      */
     readonly startEndpointingStream: (
       options: SpeechTranscriptionOptions,
@@ -477,50 +477,40 @@ const make = Effect.gen(function* () {
   const attempt = <A>(operation: string, run: (signal: AbortSignal) => Promise<A>) =>
     Effect.tryPromise({ try: run, catch: (cause) => speechError(operation, cause) });
 
-  // Call masked: only the wait for the holder is interruptible, and the take is synchronous,
-  // so a claimed slot always reaches the caller's release. Downloads run for minutes; never waited on.
-  const claimSlot = Effect.fnUntraced(function* (
-    operation: string,
-    restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
-  ) {
-    const deadline = now() + SLOT_WAIT_MILLISECONDS;
-    while (true) {
-      if (closing || downloading) return yield* new SpeechBusyError({ operation });
-      const holder = activeOperation;
-      if (!holder) {
+  // Holds the single native slot until the scope closes. Only the wait for the holder is
+  // interruptible, so a taken slot always gets its release. Downloads run for minutes; never waited on.
+  const holdSlot = (operation: string, unloadDelayMs = 0) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const deadline = now() + SLOT_WAIT_MILLISECONDS;
+        while (true) {
+          if (closing || downloading) return yield* new SpeechBusyError({ operation });
+          const holder = activeOperation;
+          if (!holder) break;
+          const freed = yield* restore(
+            Effect.promise(() => holder).pipe(Effect.timeoutOption(Math.max(0, deadline - now()))),
+          );
+          if (Option.isNone(freed)) return yield* new SpeechBusyError({ operation });
+        }
         const gate = Promise.withResolvers<void>();
         activeOperation = gate.promise;
-        return gate;
-      }
-      const freed = yield* restore(
-        Effect.promise(() => holder).pipe(Effect.timeoutOption(Math.max(0, deadline - now()))),
-      );
-      if (Option.isNone(freed)) return yield* new SpeechBusyError({ operation });
-    }
-  });
-  const releaseSlot = (gate: PromiseWithResolvers<void>, unloadDelayMs = 0) =>
-    Effect.sync(() => {
-      if (activeOperation === gate.promise) activeOperation = undefined;
-      scheduleUnload(unloadDelayMs);
-      gate.resolve();
-    });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (activeOperation === gate.promise) activeOperation = undefined;
+            scheduleUnload(unloadDelayMs);
+            gate.resolve();
+          }),
+        );
+      }),
+    );
 
-  // The busy slot is released by a finalizer, so interrupting the fiber frees it at
-  // once instead of waiting for native work that may never settle.
+  // A finalizer releases the slot, so interrupting frees it without waiting on native work.
   const exclusive = <A, E, R>(operation: string, effect: Effect.Effect<A, E, R>) =>
-    Effect.uninterruptibleMask((restore) =>
-      claimSlot(operation, restore).pipe(
-        Effect.flatMap((gate) =>
-          restore(effect).pipe(
-            Effect.ensuring(
-              releaseSlot(
-                gate,
-                operation === "model preparation" ? MAX_SPEECH_DURATION_SECONDS * 1000 : 0,
-              ),
-            ),
-          ),
-        ),
-      ),
+    Effect.scoped(
+      holdSlot(
+        operation,
+        operation === "model preparation" ? MAX_SPEECH_DURATION_SECONDS * 1000 : 0,
+      ).pipe(Effect.andThen(effect)),
     );
 
   const readSettings = (operation: string) =>
@@ -792,14 +782,6 @@ const make = Effect.gen(function* () {
       );
     },
   );
-
-  // Holds the single native slot until the stream scope closes.
-  const holdSlot = (operation: string) =>
-    Effect.uninterruptibleMask((restore) =>
-      claimSlot(operation, restore).pipe(
-        Effect.flatMap((gate) => Effect.addFinalizer(() => releaseSlot(gate))),
-      ),
-    );
 
   // Stream setup shares the public startStream span.
   const openStream = Effect.fnUntraced(function* (options: SpeechTranscriptionOptions) {

@@ -890,7 +890,7 @@ describe("conversation capture", () => {
     const socket = await h.socket(0);
     socket.open();
     expect(commands(socket)[0]).toMatchObject({ endpointing: true, cloud: { provider: "openai" } });
-    socket.receive({ type: "ready", endpointing: true, cloud: true });
+    socket.receive({ type: "ready", endpointing: true });
     h.play(300, "silence");
     socket.receive({ type: "endpoint", endSample: 8_000 + 800 * MS, voicedMs: 780 });
     const sent = audioFrames(socket).length;
@@ -972,7 +972,7 @@ describe("conversation capture", () => {
       h.play(800, "speech");
       const socket = await h.socket(0);
       socket.open();
-      socket.receive({ type: "ready", endpointing: true, cloud: true });
+      socket.receive({ type: "ready", endpointing: true });
       socket.receive({ type: "endpoint", endSample: 8_000 + 600 * MS, voicedMs: 580 });
       h.play(40, "silence"); // the worklet acknowledges the end; the socket window stays full
       h.hold(true);
@@ -993,7 +993,7 @@ describe("conversation capture", () => {
     h.play(200, "speech");
     const socket = await h.socket(0);
     socket.open();
-    socket.receive({ type: "ready", endpointing: true, cloud: true });
+    socket.receive({ type: "ready", endpointing: true });
     socket.receive({ type: "endpoint", endSample: 3_000, voicedMs: 300 });
     h.play(40, "silence");
     for (let ack = 1; ack <= 2; ack++)
@@ -1291,10 +1291,10 @@ describe("conversation capture", () => {
       });
       h.play(1_000, "silence");
       h.play(810, "speech"); // the last voiced frame ends at 1 820 ms, inside a 100 ms chunk
-      // An environment that does not confirm cloud streaming gets the cloud utterance as a batch.
+      // An environment that cannot endpoint gets the cloud utterance as a batch.
       const socket = transcriber.kind === "cloud" ? await h.socket(0) : null;
       socket?.open();
-      socket?.receive({ type: "ready", endpointing: true });
+      socket?.receive({ type: "ready" });
       await vi.waitFor(() => expect(h.state().status).toEqual({ kind: "capturing" }));
       h.play(1_400, "silence");
       await vi.waitFor(() => expect(h.submits.map((submit) => submit.text)).toEqual(["batched"]));
