@@ -377,7 +377,7 @@ it("a voice send whose socket drops after its frame is resent with the same comm
   await sync.releaseMarker();
 
   await vi.waitFor(() => expect(voice()?.sends).toEqual([]));
-  expect(voice()?.sentCount).toBe(1);
+  expect(voice()?.latest).toMatchObject({ sent: true });
   const [sent, resent] = spokenSends();
   expect(spokenSends()).toHaveLength(2);
   expect(resent).toMatchObject({ commandId: sent!.commandId, messageId: sent!.messageId });

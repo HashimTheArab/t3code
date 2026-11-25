@@ -33,7 +33,7 @@ function fakeVoice(patch: Partial<VoiceConversation> = {}) {
     availability: null,
     state: conversationState(),
     sends: [],
-    sentCount: 0,
+    latest: null,
     sending: false,
     resumeBlocked: null,
     captionsNotice: null,
@@ -74,6 +74,12 @@ const sendItem = (
   status: SpokenSendItem["status"],
   reason: SpokenSendItem["reason"] = null,
 ): SpokenSendItem => ({ id, text: `said ${id}`, status, reason, messageId: MessageId.make(id) });
+const latestOf = (item: SpokenSendItem, sent = false) => ({
+  id: item.id,
+  text: item.text,
+  messageId: item.messageId,
+  sent,
+});
 
 function strip(
   voice: VoiceConversation,
@@ -295,14 +301,15 @@ it("shows each voice message's status, with a way out for one that was not sent"
   await using screen = await render(strip(voice), { router: false });
 
   const sending = sendItem("one", "sending");
-  await screen.rerender(strip({ ...voice, sends: [sending] }));
+  await screen.rerender(strip({ ...voice, sends: [sending], latest: latestOf(sending) }));
   await expect.element(screen.getByText("Sending", { exact: true })).toBeVisible();
-  await screen.rerender(strip({ ...voice, sends: [], sentCount: 1 }));
+  const sent = latestOf(sending, true);
+  await screen.rerender(strip({ ...voice, sends: [], latest: sent }));
   await expect.element(screen.getByText("Sent", { exact: true })).toBeVisible();
   await expect.element(screen.getByText("said one")).toBeVisible();
   await screen.rerender(
     strip(
-      { ...voice, sends: [], sentCount: 1 },
+      { ...voice, sends: [], latest: sent },
       { runs: [{ userMessageId: sending.messageId, status: "queued" }] },
     ),
   );
@@ -310,7 +317,7 @@ it("shows each voice message's status, with a way out for one that was not sent"
 
   const refused = sendItem("two", "unsent", { kind: "refused", refusal: "request-pending" });
   const uncertain = sendItem("three", "uncertain");
-  await screen.rerender(strip({ ...voice, sends: [refused, uncertain], sentCount: 1 }, { onMove }));
+  await screen.rerender(strip({ ...voice, sends: [refused, uncertain], latest: sent }, { onMove }));
   await expect
     .element(screen.getByText("Refused: a request is waiting for your answer"))
     .toBeVisible();
@@ -483,13 +490,14 @@ it("a voice message dropped before it was sent never turns Sent when an earlier 
   const { voice } = fakeVoice();
   const inFlight = sendItem("a", "sending");
   const behind = sendItem("b", "waiting");
-  await using screen = await render(strip({ ...voice, sends: [inFlight, behind] }), {
-    router: false,
-  });
+  await using screen = await render(
+    strip({ ...voice, sends: [inFlight, behind], latest: latestOf(behind) }),
+    { router: false },
+  );
   await expect.element(screen.getByText("said b")).toBeVisible();
-  // Stop discards b; a was already admitted and confirms afterwards.
+  // Stop discards b and clears the line; a was already admitted and confirms afterwards.
   await screen.rerender(strip({ ...voice, sends: [inFlight] }));
-  await screen.rerender(strip({ ...voice, sends: [], sentCount: 1 }));
+  await screen.rerender(strip({ ...voice, sends: [] }));
   await expect.element(screen.getByText("said b")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Sent", { exact: true })).not.toBeInTheDocument();
 });

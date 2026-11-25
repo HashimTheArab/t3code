@@ -37,9 +37,7 @@ import { Toggle } from "../ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerBanner } from "./ComposerBanner";
 import {
-  followLastSpoken,
   lastSpokenDelivery,
-  type LastSpoken,
   type SpokenDelivery,
   spokenItemDelivery,
   voiceCaptureClosed,
@@ -383,10 +381,7 @@ function ActiveStrip(props: {
   const held = phase.kind === "paused" || phase.kind === "standby";
   const pushToTalk = voice.listen === "push-to-talk";
 
-  const [last, setLast] = useState<LastSpoken | null>(null);
-  const nextLast = followLastSpoken(last, voice.sends, voice.sentCount);
-  if (nextLast !== last) setLast(nextLast);
-  const lastDelivery = lastSpokenDelivery(nextLast, voice.sends, props.runs);
+  const lastDelivery = lastSpokenDelivery(voice.latest, voice.sends, props.runs);
 
   // A drop notice lasts until the next transcript arrives.
   const noticeSeq = state.notice?.seq ?? 0;
@@ -501,7 +496,7 @@ function ActiveStrip(props: {
           lastDelivery.kind !== "unsent" &&
           lastDelivery.kind !== "uncertain" ? (
             <p className="flex min-w-0 items-center gap-2">
-              <span className="min-w-0 truncate italic">{nextLast!.item.text}</span>
+              <span className="min-w-0 truncate italic">{voice.latest!.text}</span>
               <span className="shrink-0 text-muted-foreground">
                 {deliveryLabel(lastDelivery, m)}
               </span>

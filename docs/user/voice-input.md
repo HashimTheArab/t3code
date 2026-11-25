@@ -138,8 +138,8 @@ thread ends it too, and the agent keeps working in text.
 - Speech never stops the agent and never answers an approval or question. Use the
   composer's Stop button, and answer requests on screen: the strip says **Answer on
   screen** and listens again once you have.
-- After a few quiet minutes, or many sends without a tap or key press, the conversation
-  goes to standby and releases the microphone. Press **Resume** to continue.
+- After a few quiet minutes, or half an hour without a tap, key press or hold, the
+  conversation goes to standby and releases the microphone. Press **Resume** to continue.
 - Only one tab or window of the same app address can hold a conversation or dictate at
   a time.
 

@@ -378,8 +378,6 @@ export const SpeechStreamEvent = Schema.Union([
   Schema.Struct({ type: Schema.Literal("endpoint"), endSample: Schema.Int, voicedMs: Schema.Int }),
   // Terminal: later audio is discarded and a `finish` returns empty text.
   Schema.Struct({ type: Schema.Literal("no-speech") }),
-  // Endpointing stopped for this stream; audio keeps buffering until finish.
-  Schema.Struct({ type: Schema.Literal("endpointing-lost") }),
   Schema.Struct({
     type: Schema.Literal("update"),
     revision: Schema.Int,

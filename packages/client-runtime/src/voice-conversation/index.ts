@@ -10,7 +10,6 @@ export {
   type ConversationState,
   type ConversationStatus,
   type ConversationSuspension,
-  type StampedOnset,
   startConversation,
   type Utterance,
   type UtteranceCut,
@@ -25,7 +24,9 @@ export {
   type SpokenRecoveryReason,
   type SpokenRefusal,
   type SpokenSendItem,
+  type SpokenLatest,
   type SpokenSendLedger,
+  type SpokenSettlement,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
 } from "./ledger.ts";

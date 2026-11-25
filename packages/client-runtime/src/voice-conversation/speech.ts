@@ -13,7 +13,7 @@ export interface SpeechVoice {
   readonly language: string;
 }
 
-/** Where speech and cues play; each call settles when its sound ends or `signal` aborts. */
+/** Where speech and cues play; each call settles when its sound ends or `signal` aborts, and rejects, never throws. */
 export interface SpeechOutput {
   readonly kind: "device"; // installed system voices
   speak(
@@ -100,34 +100,26 @@ export function createSpeechQueue(
 
   // Returns whether a sound started.
   function pump(): boolean {
-    while (!ended && !held && playing === null && queue.length > 0) {
-      const item = queue.shift()!;
-      const abort = new AbortController();
-      let unwatch = () => {};
-      const entry = {
-        item,
-        settle() {
-          if (playing !== entry) return;
-          unwatch();
-          abort.abort();
-          playing = null;
-          if (!pump()) deps.onChange();
-        },
-      };
-      playing = entry;
-      deps.onChange(); // a half-duplex microphone closes before the sound starts
-      let started: ReturnType<typeof sound>;
-      try {
-        started = sound(item, abort.signal);
-      } catch {
+    if (ended || held || playing !== null || queue.length === 0) return false;
+    const item = queue.shift()!;
+    const abort = new AbortController();
+    let unwatch = () => {};
+    const entry = {
+      item,
+      settle() {
+        if (playing !== entry) return;
+        unwatch();
+        abort.abort();
         playing = null;
-        continue;
-      }
-      unwatch = deps.timer(started.ms, entry.settle);
-      started.promise.then(entry.settle, entry.settle);
-      return true;
-    }
-    return false;
+        if (!pump()) deps.onChange();
+      },
+    };
+    playing = entry;
+    deps.onChange(); // a half-duplex microphone closes before the sound starts
+    const started = sound(item, abort.signal);
+    unwatch = deps.timer(started.ms, entry.settle);
+    started.promise.then(entry.settle, entry.settle);
+    return true;
   }
 
   function stop() {

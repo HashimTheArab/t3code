@@ -3,7 +3,6 @@ import {
   type ConversationState,
   createSpokenSendLedger,
   type FallbackEndpoint,
-  type FallbackEvent,
   type SpokenSubmit,
   startConversation,
 } from "@t3tools/client-runtime/voice-conversation";
@@ -696,11 +695,6 @@ async function conversation(
     /** The controller-clock time of capture sample `sample`. */
     timeOf: (sample: number) =>
       CLOCK_START + (ORIGIN_FRAME / RATE + sample / RATE - (options.latency ?? 0)) * 1000,
-    /** Waits until the controller armed a timer `ms` from now, such as a busy retry. */
-    timer: (ms: number) =>
-      vi.waitFor(() =>
-        expect(timers.some((timer) => timer.live && timer.at === clock + ms)).toBe(true),
-      ),
     async socket(index: number) {
       await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(index));
       return sockets[index]!;
@@ -740,23 +734,6 @@ function scriptedFallback(script: {
         },
       };
     },
-  };
-}
-
-// A fallback endpoint replaying `events`, each on the first frame at or past its capture sample.
-function fallbackScript(
-  events: ReadonlyArray<{ readonly at: number; readonly event: FallbackEvent }>,
-) {
-  return (): FallbackEndpoint => {
-    let next = 0;
-    return {
-      push(frame) {
-        const due = events[next];
-        if (!due || frame.sample < due.at) return null;
-        next++;
-        return due.event;
-      },
-    };
   };
 }
 
@@ -873,24 +850,20 @@ describe("conversation capture", () => {
     await h.socket(1);
   });
 
-  it("a busy environment is retried on a fresh socket fed from the pre-roll, probing status once", async () => {
+  it("a busy environment fails the utterance once: no second socket, could not make that out", async () => {
     await using h = await conversation();
     h.play(1_000, "silence");
     h.play(200, "speech");
     const busy = await h.socket(0);
     busy.open();
     busy.receive({ type: "error", code: "busy", message: "Speech is busy." });
-    await h.timer(250);
-    h.play(260, "speech");
-    const retry = await h.socket(1);
-    retry.open();
-    retry.receive({ type: "ready", endpointing: true });
-    expect(audioFrames(busy)).toEqual([]);
-    expect(positions(h.heard, 0, samplesOf(audioFrames(retry)[0]!)).start).toBe(500 * MS);
-    expect(h.requests.filter((request) => request.url.endsWith("/status"))).toHaveLength(1);
-    expect(h.requests.filter((request) => request.url.includes("websocket-ticket"))).toHaveLength(
-      2,
+    await vi.waitFor(() =>
+      expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } }),
     );
+    h.play(1_000, "silence");
+    expect(h.sockets).toHaveLength(1);
+    expect(audioFrames(busy)).toEqual([]);
+    expect(h.submits).toEqual([]);
   });
 
   it("cloud streams send one finish after the endpoint and no audio past it", async () => {
@@ -1112,132 +1085,6 @@ describe("conversation capture", () => {
     );
   });
 
-  it("a fallback end trims socket audio still queued past it", async () => {
-    const fallback = scriptedFallback({
-      speechAt: 1_100 * MS,
-      endAt: 3_000 * MS,
-      endSample: 1_800 * MS,
-    });
-    await using h = await conversation({ fallback: fallback.create });
-    h.play(1_000, "silence");
-    h.play(200, "speech");
-    const socket = await h.socket(0);
-    socket.open();
-    socket.receive({ type: "ready", endpointing: true });
-    socket.receive({ type: "endpointing-lost" });
-    h.play(600, "speech");
-    h.play(300, "silence");
-    h.play(400, "speech"); // a second phrase, queued behind the unacknowledged window
-    h.play(600, "silence");
-    for (let ack = 1; audioFrames(socket).length >= ack; ack++)
-      socket.receive({ type: "update", revision: ack, text: null });
-    await vi.waitFor(() =>
-      expect(commands(socket).filter((command) => command.type === "finish")).toHaveLength(1),
-    );
-    const sent = audioFrames(socket).map((frame) => positions(h.heard, 0, samplesOf(frame)));
-    expect(sent[0]!.start).toBe(500 * MS);
-    expect(Math.max(...sent.map(({ end }) => end))).toBe(1_800 * MS);
-  });
-
-  it("a fallback end the environment never saw bounds the finish, even for audio already sent", async () => {
-    const fallback = scriptedFallback({
-      speechAt: 1_100 * MS,
-      endAt: 3_000 * MS,
-      endSample: 1_800 * MS,
-    });
-    await using h = await conversation({ fallback: fallback.create });
-    h.play(1_000, "silence");
-    h.play(200, "speech");
-    const socket = await h.socket(0);
-    socket.open();
-    socket.receive({ type: "ready", endpointing: true });
-    let acked = 0;
-    const ack = () => {
-      while (acked < audioFrames(socket).length)
-        socket.receive({ type: "update", revision: ++acked, text: null });
-    };
-    socket.receive({ type: "endpointing-lost" });
-    for (const [ms, sound] of [
-      [600, "speech"],
-      [300, "silence"],
-      [400, "speech"], // a second phrase, sent before the fallback ends the first
-      [600, "silence"],
-    ] as const) {
-      h.play(ms, sound);
-      ack();
-    }
-    await vi.waitFor(() =>
-      expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 1_300 * MS }),
-    );
-    const sent = audioFrames(socket).map((frame) => positions(h.heard, 0, samplesOf(frame)));
-    expect(sent[0]!.start).toBe(500 * MS);
-    expect(Math.max(...sent.map(({ end }) => end))).toBeGreaterThan(2_100 * MS);
-  });
-
-  it("endpointing lost after the speaker resumed ignores the fallback's earlier end", async () => {
-    await using h = await conversation({
-      fallback: fallbackScript([
-        { at: 1_100 * MS, event: { kind: "speech" } },
-        { at: 2_000 * MS, event: { kind: "end", endSample: 1_800 * MS, voicedMs: 600 } },
-        { at: 2_600 * MS, event: { kind: "resume" } },
-        { at: 4_500 * MS, event: { kind: "end", endSample: 4_200 * MS, voicedMs: 2_000 } },
-      ]),
-    });
-    h.play(1_000, "silence");
-    h.play(200, "speech");
-    const socket = await h.socket(0);
-    socket.open();
-    socket.receive({ type: "ready", endpointing: true });
-    let acked = 0;
-    const ack = () => {
-      while (acked < audioFrames(socket).length)
-        socket.receive({ type: "update", revision: ++acked, text: null });
-    };
-    h.play(1_600, "speech");
-    ack();
-    socket.receive({ type: "endpointing-lost" });
-    h.play(200, "speech");
-    ack();
-    expect(commands(socket).map((command) => command.type)).toEqual(["start"]);
-    expect(h.state().status).toEqual({ kind: "capturing" });
-    h.play(1_600, "silence");
-    ack();
-    await vi.waitFor(() =>
-      expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 3_700 * MS }),
-    );
-  });
-
-  it("endpointing lost mid-stream hands the utterance to the fallback, which finishes it once", async () => {
-    const fallback = scriptedFallback({
-      speechAt: 1_100 * MS,
-      endAt: 3_000 * MS,
-      endSample: 1_800 * MS,
-    });
-    await using h = await conversation({ fallback: fallback.create });
-    h.play(1_000, "silence");
-    h.play(200, "speech");
-    const socket = await h.socket(0);
-    socket.open();
-    socket.receive({ type: "ready", endpointing: true });
-    let acked = 0;
-    const ack = () => {
-      while (acked < audioFrames(socket).length)
-        socket.receive({ type: "update", revision: ++acked, text: null });
-    };
-    h.play(600, "speech");
-    ack();
-    socket.receive({ type: "endpointing-lost" });
-    h.play(1_300, "silence");
-    ack();
-    await vi.waitFor(() =>
-      expect(commands(socket).filter((command) => command.type === "finish")).toHaveLength(1),
-    );
-    socket.receive({ type: "finished", text: "lost and found" });
-    await vi.waitFor(() =>
-      expect(h.submits.map((submit) => submit.text)).toEqual(["lost and found"]),
-    );
-  });
-
   it("a server that predates conversation mode gets no audio; the fallback's recording is uploaded once", async () => {
     const fallback = scriptedFallback({
       speechAt: 1_100 * MS,
@@ -1377,66 +1224,6 @@ describe("conversation capture", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("endpointing lost after the fallback's end keeps the audio the server heard and finishes once", async () => {
-    await using h = await conversation();
-    h.play(1_000, "silence");
-    h.play(200, "speech");
-    const socket = await h.socket(0);
-    socket.open();
-    socket.receive({ type: "ready", endpointing: true });
-    socket.receive({ type: "speech-start", startSample: 8_000 });
-    let acked = 0;
-    const ack = () => {
-      while (acked < audioFrames(socket).length)
-        socket.receive({ type: "update", revision: ++acked, text: null });
-    };
-    h.play(600, "speech");
-    h.play(1_500, "silence"); // the fallback ended at 1 800 ms while the server still listened
-    ack();
-    expect(h.state().status).toEqual({ kind: "capturing" });
-    socket.receive({ type: "endpointing-lost" });
-    h.play(40, "silence"); // the worklet acknowledges the cut
-    ack();
-    // The loss arrived at 3 300 ms; positions on the socket count from the pre-roll at 500 ms.
-    await vi.waitFor(() =>
-      expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 2_800 * MS }),
-    );
-    expect(commands(socket).filter((command) => command.type === "finish")).toHaveLength(1);
-    socket.receive({ type: "finished", text: "kept it all" });
-    await vi.waitFor(() => expect(h.submits.map((submit) => submit.text)).toEqual(["kept it all"]));
-  });
-
-  it("endpointing lost while resumed speech is still unconfirmed keeps the new phrase", async () => {
-    await using h = await conversation();
-    h.play(1_000, "silence");
-    h.play(200, "speech");
-    const socket = await h.socket(0);
-    socket.open();
-    socket.receive({ type: "ready", endpointing: true });
-    socket.receive({ type: "speech-start", startSample: 8_000 });
-    let acked = 0;
-    const ack = () => {
-      while (acked < audioFrames(socket).length)
-        socket.receive({ type: "update", revision: ++acked, text: null });
-    };
-    h.play(600, "speech");
-    h.play(1_400, "silence"); // the fallback ended at 1 800 ms while the server still listened
-    h.play(100, "speech"); // the speaker resumes; too short for the fallback to confirm
-    ack();
-    socket.receive({ type: "endpointing-lost" });
-    h.play(500, "speech");
-    ack();
-    expect(commands(socket).filter((command) => command.type === "finish")).toEqual([]);
-    h.play(1_240, "silence");
-    ack();
-    // The resumed phrase ended at 3 800 ms; positions on the socket count from the pre-roll at 500 ms.
-    await vi.waitFor(() =>
-      expect(commands(socket).filter((command) => command.type === "finish")).toEqual([
-        { type: "finish", endSample: 3_300 * MS },
-      ]),
-    );
-  });
-
   it("speech right after unmuting starts the pre-roll at the unmute, and the fallback sees no muted energy", async () => {
     const fallback = scriptedFallback({ endAt: Infinity, endSample: 0 });
     await using h = await conversation({ fallback: fallback.create });
@@ -1474,6 +1261,38 @@ describe("conversation capture", () => {
     expect(Math.min(...fallback.pushed)).toBeGreaterThanOrEqual(first.start);
   });
 
+  it("speech the microphone heard while muted, arriving after the unmute, opens no stream", async () => {
+    await using h = await conversation({ latency: 0.3 });
+    h.play(1_000, "silence");
+    h.controller.mute(true);
+    h.play(1_000, "speech");
+    h.controller.mute(false);
+    const unmuted = h.captured;
+    h.play(300, "speech"); // the input latency: still the speech from before the unmute
+    h.play(1_000, "silence");
+    h.play(400, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    // The first stream is the later phrase's, from its pre-roll: the gate never heard the muted one.
+    const first = positions(h.heard, 0, samplesOf(audioFrames(socket)[0]!));
+    expect(first.start).toBeGreaterThanOrEqual(unmuted + 780 * MS);
+    expect(h.sockets).toHaveLength(1);
+  });
+
+  it("a mute and unmute before the audio graph's first quantum leave the first onset alone", async () => {
+    await using h = await conversation({ latency: 0.02 });
+    // No quantum has run yet, so the graph's clock is unknown.
+    h.controller.mute(true);
+    h.controller.mute(false);
+    h.play(1_000, "silence");
+    h.play(400, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    expect(positions(h.heard, 0, samplesOf(audioFrames(socket)[0]!)).start).toBe(500 * MS);
+  });
+
   it("a destination that cannot be resolved releases the utterance's consent subscription", async () => {
     await using h = await conversation({
       transcriber: { kind: "cloud", prepared, provider: "openai", streams: true },
@@ -1492,48 +1311,53 @@ describe("conversation capture", () => {
     expect(h.sockets).toEqual([]);
   });
 
-  it("a recording refused by a socket uploads once that socket closed, retrying a busy slot", async () => {
-    const fallback = scriptedFallback({
-      speechAt: 1_100 * MS,
-      endAt: 2_000 * MS,
-      endSample: 1_800 * MS,
-    });
-    let released = false; // the environment holds its speech slot until the socket closes
-    const uploads: Array<{ readonly request: Request; readonly released: boolean }> = [];
-    await using h = await conversation({
-      fallback: fallback.create,
-      closeHandshake: true,
-      route: (request) => {
-        if (!request.url.endsWith("/api/voice/transcribe")) return undefined;
-        uploads.push({ request, released });
-        // Even once closed, the slot frees a moment after the close reaches the client.
-        const busy = !released || uploads.filter((upload) => upload.released).length === 1;
-        return Promise.resolve(busy ? speechBusy() : Response.json({ text: "after the slot" }));
-      },
-    });
-    h.play(1_000, "silence");
-    h.play(800, "speech");
-    const socket = await h.socket(0);
-    h.play(300, "silence"); // the fallback has found the end before the socket is ready
-    socket.open();
-    socket.receive({ type: "ready", endpointing: false });
-    expect(socket.closed).toBe(true);
-    await vi.waitFor(() => expect(h.state().status).toEqual({ kind: "transcribing" }));
-    h.play(100, "silence");
+  it.each([
+    ["is transcribed", false],
+    ["fails once when the slot is busy", true],
+  ])(
+    "a recording refused by a socket uploads once that socket closed, and %s",
+    async (_label, busy) => {
+      const fallback = scriptedFallback({
+        speechAt: 1_100 * MS,
+        endAt: 2_000 * MS,
+        endSample: 1_800 * MS,
+      });
+      let released = false; // the environment holds its speech slot until the socket closes
+      const uploads: Array<{ readonly request: Request; readonly released: boolean }> = [];
+      await using h = await conversation({
+        fallback: fallback.create,
+        closeHandshake: true,
+        route: (request) => {
+          if (!request.url.endsWith("/api/voice/transcribe")) return undefined;
+          uploads.push({ request, released });
+          return Promise.resolve(busy ? speechBusy() : Response.json({ text: "after the slot" }));
+        },
+      });
+      h.play(1_000, "silence");
+      h.play(800, "speech");
+      const socket = await h.socket(0);
+      h.play(300, "silence"); // the fallback has found the end before the socket is ready
+      socket.open();
+      socket.receive({ type: "ready", endpointing: false });
+      expect(socket.closed).toBe(true);
+      await vi.waitFor(() => expect(h.state().status).toEqual({ kind: "transcribing" }));
+      h.play(100, "silence");
 
-    released = true;
-    socket.acknowledgeClose();
-    await vi.waitFor(() => expect(uploads).toHaveLength(1));
-    h.play(100, "silence");
-    expect(uploads).toHaveLength(1);
-    h.play(200, "silence");
-    await vi.waitFor(() =>
-      expect(h.submits.map((submit) => submit.text)).toEqual(["after the slot"]),
-    );
-    expect(uploads.map((upload) => upload.released)).toEqual([true, true]);
-    const pcm = await transcribedPcm(uploads[1]!.request);
-    expect(positions(h.heard, 0, pcm)).toEqual({ start: 500 * MS, end: 1_800 * MS });
-  });
+      expect(uploads).toEqual([]);
+
+      released = true;
+      socket.acknowledgeClose();
+      await vi.waitFor(() => expect(h.state().status).not.toEqual({ kind: "transcribing" }));
+      h.play(500, "silence");
+      expect(uploads.map((upload) => upload.released)).toEqual([true]);
+      const pcm = await transcribedPcm(uploads[0]!.request);
+      expect(positions(h.heard, 0, pcm)).toEqual({ start: 500 * MS, end: 1_800 * MS });
+      if (busy) {
+        expect(h.submits).toEqual([]);
+        expect(h.state().notice).toMatchObject({ kind: "didnt-catch-that" });
+      } else expect(h.submits.map((submit) => submit.text)).toEqual(["after the slot"]);
+    },
+  );
 
   it("an older open that fails after a reopen leaves the newer capture's utterance and devicechange alone", async () => {
     const modules: Array<PromiseWithResolvers<void>> = [];

@@ -3,7 +3,6 @@ import { MessageId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  followLastSpoken,
   lastSpokenDelivery,
   voiceCaptureClosed,
   voiceStripPhase,
@@ -82,51 +81,27 @@ const item = (id: string, status: SpokenSendItem["status"] = "sending"): SpokenS
 });
 
 describe("the last voice message", () => {
-  it("is sent once a confirmed send takes it out of the ledger, or queued behind a run", () => {
-    const sending = [item("a")];
-    const last = followLastSpoken(null, sending, 0);
-    expect(lastSpokenDelivery(last, sending, [])).toEqual({ kind: "sending" });
-    const after = followLastSpoken(last, [], 1);
-    expect(lastSpokenDelivery(after, [], [])).toEqual({ kind: "sent" });
-    expect(followLastSpoken(after, [], 1)).toBe(after);
+  const latest = (id: string, sent: boolean) => ({
+    id,
+    text: `text ${id}`,
+    messageId: MessageId.make(`message-${id}`),
+    sent,
+  });
+
+  it("shows its own delivery while held, then sent, or queued behind a run", () => {
+    expect(lastSpokenDelivery(latest("a", false), [item("a")], [])).toEqual({ kind: "sending" });
+    expect(lastSpokenDelivery(latest("a", true), [], [])).toEqual({ kind: "sent" });
     const queuedRun = { userMessageId: MessageId.make("message-a"), status: "queued" as const };
-    expect(lastSpokenDelivery(after, [], [queuedRun])).toEqual({ kind: "queued" });
+    expect(lastSpokenDelivery(latest("a", true), [], [queuedRun])).toEqual({ kind: "queued" });
   });
 
-  it("shows nothing for one that left without a confirmed send, such as after Stop", () => {
-    const last = followLastSpoken(null, [item("a")], 3);
-    expect(lastSpokenDelivery(followLastSpoken(last, [], 3), [], [])).toBeNull();
+  it("shows nothing once it left without a confirmed send, or after Stop cleared it", () => {
+    expect(lastSpokenDelivery(latest("a", false), [], [])).toBeNull();
+    expect(lastSpokenDelivery(null, [item("b", "uncertain")], [])).toBeNull();
   });
 
-  it("never turns sent when an earlier send confirms after it was dropped by Stop", () => {
-    const inFlight = item("a");
-    let last = followLastSpoken(null, [inFlight, item("b", "waiting")], 0);
-    expect(last?.item.id).toBe("b");
-    last = followLastSpoken(last, [inFlight], 0); // Stop discards b
-    last = followLastSpoken(last, [], 1); // a confirms
-    expect(lastSpokenDelivery(last, [], [])).toBeNull();
-  });
-
-  it("never turns sent when an earlier send confirms after it was moved", () => {
-    const inFlight = item("a");
-    const withdrawn = item("b", "unsent");
-    let last = followLastSpoken(null, [inFlight, withdrawn], 4);
-    last = followLastSpoken(last, [inFlight], 4); // Move to composer takes b
-    last = followLastSpoken(last, [], 5); // a confirms
-    expect(lastSpokenDelivery(last, [], [])).toBeNull();
-  });
-
-  it("keeps following the newest message when an older one is still held", () => {
-    const uncertain = item("a", "uncertain");
-    let last = followLastSpoken(null, [uncertain], 0);
-    last = followLastSpoken(last, [uncertain, item("b")], 0);
-    expect(last?.item.id).toBe("b");
-    // b was confirmed; the older uncertain one never becomes the newest again.
-    last = followLastSpoken(last, [uncertain], 1);
-    expect(last?.item.id).toBe("b");
-    expect(lastSpokenDelivery(last, [uncertain], [])).toEqual({ kind: "sent" });
-    const refused = item("c", "unsent");
-    expect(lastSpokenDelivery(followLastSpoken(last, [refused], 1), [refused], [])).toEqual({
+  it("keeps an unsent newest message's reason", () => {
+    expect(lastSpokenDelivery(latest("c", false), [item("c", "unsent")], [])).toEqual({
       kind: "unsent",
       reason: { kind: "refused", refusal: "request-pending" },
     });

@@ -35,6 +35,17 @@ export interface SpokenSendItem {
   readonly messageId: MessageId;
 }
 
+/** The newest item handed to the ledger on a thread, until Stop or End. */
+export interface SpokenLatest {
+  readonly id: string;
+  readonly text: string;
+  readonly messageId: MessageId;
+  readonly sent: boolean; // confirmed while still the newest
+}
+
+/** A send on `threadId` was confirmed, or settled unsent or uncertain. */
+export type SpokenSettlement = { readonly kind: "sent" | "failed"; readonly threadId: ThreadId };
+
 /**
  * The only sender of spoken messages in one environment; outlives controllers so an outcome that
  * lands after the route closed is still recorded. A thread's items go out one at a time, in order.
@@ -57,14 +68,14 @@ export interface SpokenSendLedger {
   discard(threadId: ThreadId): void;
   /** The same array until the ledger next notifies. */
   items(threadId: ThreadId): ReadonlyArray<SpokenSendItem>;
-  /** How many sends on the thread were confirmed, ever. */
-  sent(threadId: ThreadId): number;
+  /** The same object until it changes; a send that settles behind a newer one leaves it. */
+  latest(threadId: ThreadId): SpokenLatest | null;
   /** Forgets an unsent or uncertain item. */
   dismiss(id: string): void;
   /** Returns an unsent item's text for the composer, else null. */
   take(id: string): string | null;
-  /** `failed` is the thread whose sending item just settled unsent or uncertain, else null. */
-  subscribe(listener: (failed: ThreadId | null) => void): () => void;
+  /** `settled` is set when the change was a sending item's outcome. */
+  subscribe(listener: (settled: SpokenSettlement | null) => void): () => void;
 }
 
 interface LedgerRecord {
@@ -80,14 +91,14 @@ interface LedgerRecord {
 
 export function createSpokenSendLedger(): SpokenSendLedger {
   const records = new Map<string, LedgerRecord>();
-  const listeners = new Set<(failed: ThreadId | null) => void>();
-  const sentCounts = new Map<ThreadId, number>();
+  const listeners = new Set<(settled: SpokenSettlement | null) => void>();
+  const latest = new Map<ThreadId, SpokenLatest>();
   let nextId = 0;
 
   const snapshots = new Map<ThreadId, ReadonlyArray<SpokenSendItem>>(); // until the next notify
-  const notify = (failed: ThreadId | null = null) => {
+  const notify = (settled: SpokenSettlement | null = null) => {
     snapshots.clear();
-    for (const listener of listeners) listener(failed);
+    for (const listener of listeners) listener(settled);
   };
   const onThread = (threadId: ThreadId) =>
     [...records.values()].filter((record) => record.threadId === threadId);
@@ -111,10 +122,11 @@ export function createSpokenSendLedger(): SpokenSendLedger {
     const settle = (outcome: SpokenSubmitOutcome) => {
       if (!live(record) || record.status !== "sending") return;
       if (outcome.kind === "sent") {
-        sentCounts.set(record.threadId, (sentCounts.get(record.threadId) ?? 0) + 1);
+        const newest = latest.get(record.threadId);
+        if (newest?.id === record.id) latest.set(record.threadId, { ...newest, sent: true });
         records.delete(record.id);
         pump(record.threadId);
-        return notify();
+        return notify({ kind: "sent", threadId: record.threadId });
       }
       if (outcome.kind === "unsent") {
         record.status = "unsent";
@@ -125,7 +137,7 @@ export function createSpokenSendLedger(): SpokenSendLedger {
         other.status = "unsent";
         other.reason = { kind: "preceding-unsent" };
       }
-      notify(record.threadId);
+      notify({ kind: "failed", threadId: record.threadId });
     };
     const ready = () => {
       if (!live(record) || record.status !== "sending") return false;
@@ -148,6 +160,12 @@ export function createSpokenSendLedger(): SpokenSendLedger {
         left: false,
       };
       records.set(record.id, record);
+      latest.set(threadId, {
+        id: record.id,
+        text: record.text,
+        messageId: record.messageId,
+        sent: false,
+      });
       pump(threadId);
       notify();
     },
@@ -162,7 +180,7 @@ export function createSpokenSendLedger(): SpokenSendLedger {
     discard(threadId) {
       const discarded = onThread(threadId).filter(neverLeft);
       for (const record of discarded) records.delete(record.id);
-      if (discarded.length > 0) notify();
+      if (latest.delete(threadId) || discarded.length > 0) notify();
     },
     items(threadId) {
       let items = snapshots.get(threadId);
@@ -178,7 +196,7 @@ export function createSpokenSendLedger(): SpokenSendLedger {
       }
       return items;
     },
-    sent: (threadId) => sentCounts.get(threadId) ?? 0,
+    latest: (threadId) => latest.get(threadId) ?? null,
     dismiss(id) {
       const record = records.get(id);
       if (record?.status !== "unsent" && record?.status !== "uncertain") return;

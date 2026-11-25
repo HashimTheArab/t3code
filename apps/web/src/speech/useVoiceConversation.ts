@@ -16,6 +16,7 @@ import {
   type ConversationThreadView,
   createSpokenSendLedger,
   createThreadEventReducer,
+  type SpokenLatest,
   type SpokenRecoveryReason,
   type SpokenSendItem,
   type SpokenSendLedger,
@@ -526,8 +527,8 @@ export interface VoiceConversation {
   readonly availability: string | null;
   readonly state: ConversationState | null;
   readonly sends: ReadonlyArray<SpokenSendItem>;
-  /** How many spoken sends on the thread were confirmed, ever. */
-  readonly sentCount: number;
+  /** This conversation's newest spoken message, for its delivery line. */
+  readonly latest: SpokenLatest | null;
   /** A send may still reach the thread, so a queued edit must not open. */
   readonly sending: boolean;
   /** Why Resume would be refused while a held pause lasts. */
@@ -594,7 +595,7 @@ export function useVoiceConversation(input: {
     connectedSession,
   );
   const sends = useSyncExternalStore(ledger.subscribe, () => ledger.items(threadId));
-  const sentCount = useSyncExternalStore(ledger.subscribe, () => ledger.sent(threadId));
+  const latestSpoken = useSyncExternalStore(ledger.subscribe, () => ledger.latest(threadId));
   const [state, setState] = useState<ConversationState | null>(null);
   const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
   const [listen, setListen] = useState<VoiceConversationListen | null>(null);
@@ -743,7 +744,7 @@ export function useVoiceConversation(input: {
     availability,
     state,
     sends,
-    sentCount,
+    latest: latestSpoken,
     sending: sends.some(unresolved),
     resumeBlocked,
     captionsNotice,

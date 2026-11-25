@@ -6,7 +6,6 @@ import {
   type SpeechVoice,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
-  type StampedOnset,
   type UtteranceCut,
   type UtteranceListener,
   type UtteranceStart,
@@ -15,6 +14,8 @@ import {
   type VoiceThreadEvent,
 } from "@t3tools/client-runtime/voice-conversation";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
+
+import type { Onset } from "./onset.ts";
 
 import {
   acquireVoiceSession,
@@ -136,7 +137,7 @@ async function harness(
   } = {},
 ) {
   const shared = options.shared ?? sharedLedger();
-  let listener!: { onset(onset: StampedOnset): void; frame(at: number): void };
+  let listener!: { onset(onset: Onset): void; frame(at: number): void };
   let opened = deferred<void>();
   let clock = 1000;
   let sample = 16_000;
@@ -144,6 +145,7 @@ async function harness(
   const capture = {
     gatedAtOpen: null as boolean | null,
     gate: [] as boolean[],
+    armed: true, // the onset gate fires once, then waits for a rearm
     rearms: 0,
     cuts: 0,
     opens: 0,
@@ -191,7 +193,11 @@ async function harness(
     view: options.view ?? idle(),
     capture: {
       open(next, { gated }) {
-        options.open?.();
+        try {
+          options.open?.();
+        } catch (error) {
+          return Promise.reject(error); // the contract: rejects, never throws
+        }
         listener = next;
         capture.gatedAtOpen = gated;
         capture.opens++;
@@ -216,6 +222,8 @@ async function harness(
         capture.log.push("cut");
       },
       rearm: () => {
+        if (capture.armed) return;
+        capture.armed = true;
         capture.rearms++;
         capture.log.push("rearm");
       },
@@ -348,17 +356,15 @@ async function harness(
       advance(target);
       return sample;
     },
-    /** Delivers an onset stamped now (or at `at`); returns the utterance it began, if any. */
-    onset(onset: Partial<StampedOnset> = {}) {
+    /** Delivers an onset at the current sample; returns the utterance it began, if any. */
+    onset(onset: Partial<Onset> = {}) {
       const before = utterances.length;
       const onsetSample = onset.onsetSample ?? sample;
-      listener.onset({
-        onsetSample,
-        preRollStart: onset.preRollStart ?? onsetSample - 8000,
-        at: onset.at ?? clock,
-      });
+      capture.armed = false;
+      listener.onset({ onsetSample, preRollStart: onset.preRollStart ?? onsetSample - 8000 });
       return utterances.length > before ? utterances.at(-1)! : null;
     },
+    request: (open: boolean) => controller.updateThread(idle({ pendingRequest: open })),
     /** Speaks one hands-free utterance up to its endpoint. */
     speak(voicedMs = 800) {
       h.pass(100);
@@ -443,25 +449,11 @@ describe("conversation controller", () => {
     },
   );
 
-  it("gives audio after an utterance's end only to the next utterance's pre-roll", async () => {
-    const h = await harness();
-    const first = h.speak();
-    const endSample = h.pass(0);
-    h.pass(300); // speech after the endpoint, before the transcript arrived
-    await h.finish(first, "first");
-    h.pass(20);
-
-    expect(h.onset({ onsetSample: endSample - 1 })).toBeNull();
-    const next = h.onset({ preRollStart: endSample - 4000 })!;
-    expect(next.start).toMatchObject({ kind: "onset", preRollStart: endSample });
-  });
-
   it("admits no speech while an utterance transcribes, then resumes capture with a cut before re-arming", async () => {
     const h = await harness();
     const utterance = h.speak();
     expect(h.status()).toEqual({ kind: "transcribing" });
     h.pass(200);
-    const inGap = h.clock;
     expect(h.onset()).toBeNull();
     expect(h.controller.hold.start()).toBe(false);
     expect(h.capture.cuts).toBe(0);
@@ -470,7 +462,6 @@ describe("conversation controller", () => {
     h.pass(100);
     await h.finish(utterance, "first");
     expect(h.capture.log).toEqual(["cut", "rearm"]);
-    expect(h.onset({ at: inGap })).toBeNull();
     h.pass(20);
     expect(h.onset()).not.toBeNull();
   });
@@ -511,7 +502,6 @@ describe("conversation filters", () => {
 
   it.each([
     ["a Silero-confirmed one-word answer", "Yes.", 260, "en"],
-    ["a Silero-confirmed phrase a fallback ended with little voice", "Run it.", 120, "en"],
     ["a cancel phrase inside longer text", "never mind, run the tests", 800, "en"],
     ["a word that is a hallucination only in another language", "Silence !", 800, "fr"],
   ])("sends %s", async (_label, text, voicedMs, language) => {
@@ -536,25 +526,6 @@ describe("conversation filters", () => {
     h.pass(20);
     expect(h.onset()).not.toBeNull();
   });
-
-  it.each([
-    ["the fallback's own onset", "fallback", false],
-    ["Silero's speech-start", "server", true],
-  ] as const)(
-    "a short fallback endpoint after %s is transcribed only when Silero confirmed",
-    async (_label, by, kept) => {
-      const h = await harness();
-      h.pass(100);
-      const utterance = h.onset()!;
-      utterance.streams[0]!.resolve("ok");
-      utterance.events.speechStart(by);
-      utterance.events.endpoint({ endSample: h.pass(200), voicedMs: 200, source: "server" });
-
-      expect(utterance.cancelled).toBe(!kept);
-      expect(h.state().notice?.kind ?? null).toBe(kept ? null : "too-short");
-      expect(h.state().status).toEqual({ kind: kept ? "transcribing" : "listening" });
-    },
-  );
 
   it("a stream attempt that rejects cancels its utterance, so nothing it staged outlives it", async () => {
     const h = await harness();
@@ -608,12 +579,11 @@ describe("conversation filters", () => {
     expect(h.texts()).toEqual(["long dictation"]);
   });
 
-  it("cancelling a hold drops only that utterance and ignores onsets captured before it", async () => {
+  it("cancelling a hold drops only that utterance and cuts capture", async () => {
     const h = await harness();
     await h.say("before the hold");
     h.controller.hold.start();
     const held = h.utterances[1]!;
-    const duringHold = h.clock + 500;
     h.pass(1000);
     h.controller.hold.cancel();
 
@@ -621,7 +591,6 @@ describe("conversation filters", () => {
     expect(h.capture.cuts).toBe(2); // the first handoff's, then the cancel's
     expect(h.state().utterance).toBeNull();
     expect(h.items()).toEqual([["before the hold", "sending", null]]);
-    expect(h.onset({ at: duringHold })).toBeNull();
     h.pass(100);
     expect(h.onset()).not.toBeNull();
   });
@@ -661,22 +630,18 @@ describe("conversation pipeline", () => {
     expect(h.texts()).toEqual(["first", "second", "third"]);
   });
 
-  it("retries a busy destination within the bound, then reports didn't catch that", async () => {
+  it("a busy destination fails the utterance once with didn't catch that", async () => {
     const h = await harness();
     h.pass(100);
     const utterance = h.onset()!;
-    for (let attempt = 0; attempt < 8; attempt++) {
-      utterance.streams[attempt]!.resolve("busy");
-      await utterance.streams[attempt]!.promise;
-      h.pass(249);
-      expect(utterance.streams).toHaveLength(attempt + 1);
-      h.pass(1);
-    }
-    utterance.streams[8]!.resolve("busy");
-    await utterance.streams[8]!.promise;
+    utterance.events.speechStart("server");
+    utterance.events.endpoint({ endSample: h.pass(800), voicedMs: 800, source: "server" });
+    utterance.streams[0]!.resolve("busy");
+    await utterance.streams[0]!.promise;
     h.pass(1000);
 
-    expect(utterance.streams).toHaveLength(9);
+    expect(utterance.streams).toHaveLength(1);
+    expect(utterance.ends).toEqual([]);
     expect(utterance.cancelled).toBe(true);
     expect(h.capture.log).toEqual(["utterance", "cut", "rearm"]);
     expect(h.state().notice).toMatchObject({ kind: "didnt-catch-that" });
@@ -696,13 +661,10 @@ describe("conversation pipeline", () => {
       const failing = h.onset()!;
       failing.streams[0]!.resolve("ok");
       if (started) failing.events.speechStart("server");
-      h.pass(200);
-      const duringFailed = h.clock;
-      h.pass(100);
+      h.pass(300);
       failing.events.failed();
 
       expect(h.capture.log).toEqual(["utterance", "cut", "rearm"]);
-      expect(h.onset({ at: duringFailed })).toBeNull();
       expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } });
       expect(h.items()).toEqual([]);
       await h.say("next");
@@ -722,11 +684,10 @@ describe("conversation pipeline", () => {
       },
     ],
   ])(
-    "%s after the endpoint gives the audio after it only to the next pre-roll",
+    "%s after the endpoint cuts capture before the next utterance can begin",
     async (_label, fail) => {
       const h = await harness();
       const failing = h.speak();
-      const endSample = h.pass(0);
       h.pass(300); // speech after the endpoint, before the failure
       await fail(failing);
 
@@ -734,9 +695,7 @@ describe("conversation pipeline", () => {
       expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } });
       expect(h.items()).toEqual([]);
       h.pass(20);
-      expect(h.onset({ onsetSample: endSample - 1 })).toBeNull();
-      const next = h.onset({ onsetSample: endSample + 1600, preRollStart: endSample - 4000 })!;
-      expect(next.start).toMatchObject({ kind: "onset", preRollStart: endSample });
+      expect(h.onset({ preRollStart: 1234 })!.start).toMatchObject({ preRollStart: 1234 });
     },
   );
 
@@ -749,8 +708,8 @@ describe("conversation pipeline", () => {
       const h = await harness();
       await h.say("first");
       await h.say("second");
-      h.controller.request(true); // "second" was never submitted: unsent
-      h.controller.request(false);
+      h.request(true); // "second" was never submitted: unsent
+      h.request(false);
       await h.say("third");
       h.pass(100);
       const hearing = h.onset()!;
@@ -769,7 +728,7 @@ describe("conversation pipeline", () => {
 });
 
 describe("conversation request gate", () => {
-  it("starts gated behind a pending request and admits only onsets captured after it clears", async () => {
+  it("starts gated behind a pending request and opens capture once it clears", async () => {
     const h = await harness({ view: idle({ pendingRequest: true }) });
 
     expect(h.capture.gatedAtOpen).toBe(true);
@@ -777,12 +736,10 @@ describe("conversation request gate", () => {
     expect(h.onset()).toBeNull();
     expect(h.controller.hold.start()).toBe(false);
 
-    const blocked = h.clock + 50;
     h.pass(100);
     h.controller.updateThread(idle());
     expect(h.capture.gate).toEqual([true]);
     expect(h.state().gate).toEqual([]);
-    expect(h.onset({ at: blocked })).toBeNull(); // delivered late from the gated interval
     h.pass(20);
     expect(h.onset()).not.toBeNull();
   });
@@ -801,13 +758,13 @@ describe("conversation request gate", () => {
       if (stage === "transcribing")
         utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 600, source: "server" });
       h.pass(100);
-      h.controller.request(true);
+      h.request(true);
 
       expect(h.capture.gate).toEqual([false]);
       expect(await h.sealed(utterance)).toEqual([
         stage === "hearing" ? { at: h.clock } : { sample: h.pass(0) - 1600 },
       ]);
-      h.controller.request(false);
+      h.request(false);
       await h.finish(utterance, "deploy it");
 
       expect(h.submits).toEqual([]);
@@ -848,7 +805,7 @@ describe("conversation request gate", () => {
     const noise = h.onset()!;
     const shownBefore = h.states.length;
     noise.streams[0]!.resolve("ok");
-    h.controller.request(true);
+    h.request(true);
 
     expect(noise.cancelled).toBe(true);
     expect(noise.ends).toEqual([]);
@@ -871,6 +828,29 @@ describe("spoken send ledger", () => {
     expect(after).not.toBe(before);
     expect(after.map((item) => item.text)).toEqual(["rename the file"]);
     expect(h.ledger.items(THREAD)).toBe(after);
+  });
+
+  it("latest stays on the newest send; an older one's confirmation cues sent without taking it", async () => {
+    const h = await harness();
+    await h.say("first");
+    await h.say("second");
+    const second = h.ledger.latest(THREAD);
+    expect(second).toMatchObject({ text: "second", sent: false });
+
+    await h.settle(0, { kind: "sent" });
+    expect(h.ledger.latest(THREAD)).toBe(second);
+    expect(await h.drain()).toEqual(["cue:sent"]);
+    await h.settle(1, { kind: "sent" });
+    expect(h.ledger.latest(THREAD)).toMatchObject({ text: "second", sent: true });
+  });
+
+  it("a send that confirms after Stop leaves latest empty", async () => {
+    const h = await harness();
+    await h.say("first");
+    h.controller.stop();
+    expect(h.ledger.latest(THREAD)).toBeNull();
+    await h.settle(0, { kind: "sent" });
+    expect(h.ledger.latest(THREAD)).toBeNull();
   });
 
   const refused: SpokenSubmitOutcome = {
@@ -956,11 +936,7 @@ describe("spoken send ledger", () => {
   it.each<[string, (h: Harness) => void, ReadonlyArray<ReadonlyArray<string | null>>]>([
     ["Stop forgets it", (h) => h.controller.stop(), []],
     ["End forgets it", (h) => void h.controller.end(), []],
-    [
-      "a request offers it back",
-      (h) => h.controller.request(true),
-      [["held", "unsent", "request"]],
-    ],
+    ["a request offers it back", (h) => h.request(true), [["held", "unsent", "request"]]],
     [
       "connection loss offers it back",
       (h) => h.controller.pause("connection-lost"),
@@ -1040,7 +1016,7 @@ describe("conversation lifecycle", () => {
       (h) => h.say("first"),
       (h) => h.settle(0, { kind: "uncertain" }),
     ],
-    ["a pending request", (h) => h.controller.request(true), (h) => h.controller.request(false)],
+    ["a pending request", (h) => h.request(true), (h) => h.request(false)],
     [
       "an open utterance",
       (h) => {
@@ -1093,17 +1069,15 @@ describe("conversation lifecycle", () => {
     expect(h.onset()).not.toBeNull();
   });
 
-  it("ten hands-free sends without a tap, key or hold reach standby; a tap resets the count", async () => {
+  it("hands-free sends without a tap, key or hold keep listening until thirty minutes pass", async () => {
     const h = await harness();
-    for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9]) await h.say(`message ${n}`);
-    h.controller.presence();
-    for (const n of [10, 11, 12, 13, 14, 15, 16, 17, 18]) await h.say(`message ${n}`);
+    for (let n = 1; n <= 11; n++) await h.say(`message ${n}`);
     expect(h.status()).toEqual({ kind: "sending" });
+    expect(h.capture.closes).toBe(0);
 
-    await h.say("message 19");
+    h.pass(30 * MINUTE);
     expect(h.status()).toEqual({ kind: "standby", reason: "presence" });
-    expect(h.capture.closes).toBe(1);
-    expect(h.items()).toHaveLength(19); // standby keeps what was already handed to the ledger
+    expect(h.items()).toHaveLength(11); // standby keeps what was already handed to the ledger
   });
 
   it("thirty minutes without a tap, key or hold reach standby even during a run", async () => {
@@ -1243,7 +1217,7 @@ describe("conversation lifecycle", () => {
   });
 
   it.each<[string, boolean]>([
-    ["throws", false],
+    ["rejects at once", false],
     ["is denied after a prompt", true],
   ])(
     "a capture that %s pauses with microphone lost and frees the lock; Resume retries",
@@ -1311,32 +1285,11 @@ describe("conversation lifecycle", () => {
     expect(held.seals).toEqual([{ at: releasedAt }]);
     expect(streamLog).toEqual(["stream", "seal"]);
 
-    held.streams[0]!.resolve("busy");
-    await held.streams[0]!.promise;
-    h.pass(250);
-    held.streams[1]!.resolve("ok");
+    held.streams[0]!.resolve("ok");
     expect(await h.sealed(held)).toEqual([{ at: releasedAt }]);
-    expect(streamLog).toEqual(["stream", "seal", "stream", "end"]);
+    expect(streamLog).toEqual(["stream", "seal", "end"]);
     await h.finish(held, "first hold");
     expect(h.texts()).toEqual(["first hold"]);
-  });
-
-  it("a hold released between a busy stream and its retry seals only once a stream is accepted", async () => {
-    const streamLog: string[] = [];
-    const h = await harness({ streamLog });
-    h.controller.hold.start();
-    const held = h.utterances[0]!;
-    held.streams[0]!.resolve("busy");
-    await held.streams[0]!.promise;
-    h.pass(200);
-    const releasedAt = h.clock;
-    h.controller.hold.release();
-    expect(streamLog).toEqual(["stream", "seal"]);
-
-    h.pass(50);
-    held.streams[1]!.resolve("ok");
-    expect(await h.sealed(held)).toEqual([{ at: releasedAt }]);
-    expect(streamLog).toEqual(["stream", "seal", "stream", "end"]);
   });
 
   it("a released hold that fails before its stream was accepted is never transcribed", async () => {
@@ -1547,7 +1500,7 @@ describe("conversation lifecycle", () => {
       (h) => h.controller.suspend("editing", true),
       [["second", "unsent", "editing"]],
     ],
-    ["a request opened", (h) => h.controller.request(true), [["second", "unsent", "request"]]],
+    ["a request opened", (h) => h.request(true), [["second", "unsent", "request"]]],
     [
       "the connection dropped",
       (h) => h.controller.pause("connection-lost"),
