@@ -13,26 +13,36 @@ const NEGATIVE = 0.35;
 const CONFIRM_POSITIVE_FRAMES = 8;
 const CONFIRM_WINDOW_FRAMES = 16;
 const HANGOVER_FRAMES = 22;
+// Smart Turn trained on 200 ms of trailing silence; an unfinished thought may hold the pause to ~2 s.
+const TURN_ASK_FRAMES = 6;
+const UNFINISHED_HANGOVER_FRAMES = 62;
 const END_PAD_SAMPLES = 3200;
 const NO_SPEECH_FRAMES = 47;
 
-/** Turns in-order Silero frame probabilities into utterance events; emits nothing after endpoint or no-speech. */
+/**
+ * Turns in-order Silero frame probabilities into utterance events; emits nothing after endpoint or no-speech.
+ * A pause's hangover is extended only between pushes, so a verdict never ends a turn earlier.
+ */
 export function createEndpointer() {
   let frame = 0;
   let done = false;
   let candidate: number[] | undefined; // positive frame indices; the first is the onset
-  let speech: { positives: number; silentFrom: number | undefined } | undefined;
+  let speech:
+    | { positives: number; silentFrom: number | undefined; asked: boolean; hangover: number }
+    | undefined;
 
   const score = (probability: number): EndpointerEvent | undefined => {
     const index = frame++;
     if (speech) {
       if (probability >= NEGATIVE) {
         speech.silentFrom = undefined;
+        speech.asked = false;
+        speech.hangover = HANGOVER_FRAMES;
         if (probability >= POSITIVE) speech.positives += 1;
         return;
       }
       speech.silentFrom ??= index;
-      if (index - speech.silentFrom + 1 < HANGOVER_FRAMES) return;
+      if (index - speech.silentFrom + 1 < speech.hangover) return;
       done = true;
       return {
         type: "endpoint",
@@ -45,7 +55,12 @@ export function createEndpointer() {
       else {
         if (probability >= POSITIVE) candidate.push(index);
         if (candidate.length >= CONFIRM_POSITIVE_FRAMES) {
-          speech = { positives: candidate.length, silentFrom: undefined };
+          speech = {
+            positives: candidate.length,
+            silentFrom: undefined,
+            asked: false,
+            hangover: HANGOVER_FRAMES,
+          };
           const startSample = candidate[0]! * VAD_FRAME_SAMPLES;
           candidate = undefined;
           return { type: "speech-start", startSample };
@@ -77,6 +92,17 @@ export function createEndpointer() {
         if (event) events.push(event);
       }
       return events;
+    },
+    /** The current pause's id the first time it is long enough to judge, else undefined. */
+    askTurn(): number | undefined {
+      if (done || speech?.silentFrom === undefined || speech.asked) return;
+      if (frame - speech.silentFrom < TURN_ASK_FRAMES) return;
+      speech.asked = true;
+      return speech.silentFrom;
+    },
+    /** Holds that pause for an unfinished thought; ignored once speech resumed or the turn ended. */
+    extend(pause: number) {
+      if (!done && speech?.silentFrom === pause) speech.hangover = UNFINISHED_HANGOVER_FRAMES;
     },
   };
 }

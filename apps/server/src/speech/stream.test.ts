@@ -34,6 +34,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 import * as SpeechService from "./SpeechService.ts";
+import { SMART_TURN } from "./smartTurn.ts";
 import { runSpeechSocket, speechStreamRouteLayer } from "./stream.ts";
 import type * as NetAddress from "effect/net/NetAddress";
 
@@ -80,9 +81,15 @@ const loadVad = vi.hoisted(() =>
     },
   ),
 );
+const loadTurn = vi.hoisted(() =>
+  vi.fn(async (_path: string, _signal: AbortSignal): Promise<FakeTurn> => {
+    throw new Error("unset");
+  }),
+);
 vi.mock("./native.ts", () => ({
   loadNativeSpeechModel: loadNative,
   loadNativeVad: loadVad,
+  loadNativeTurn: loadTurn,
   listNativeSpeechGpuDevices: vi.fn(async () => []),
 }));
 
@@ -144,6 +151,35 @@ function fakeVad() {
   vadWorkers.push(worker);
   return worker;
 }
+/** Smart Turn stand-in: each ask records its audio and waits for the test's verdict. */
+type FakeTurn = {
+  readonly asked: Float32Array[];
+  readonly verdicts: PromiseWithResolvers<number>[];
+  readonly tryPredict: Mock<(pcm: Float32Array) => Promise<number> | undefined>;
+  readonly dispose: Mock<() => Promise<void>>;
+};
+const turnWorkers: FakeTurn[] = [];
+function fakeTurn() {
+  const worker: FakeTurn = {
+    asked: [],
+    verdicts: [],
+    tryPredict: vi.fn((pcm: Float32Array) => {
+      const verdict = Promise.withResolvers<number>();
+      worker.asked.push(pcm);
+      worker.verdicts.push(verdict);
+      journal.mark(`turn-asked:${turnWorkers.indexOf(worker)}:${worker.asked.length}`);
+      return verdict.promise;
+    }),
+    // Like the real worker, stopping it rejects the request in flight.
+    dispose: vi.fn(async () => {
+      for (const verdict of worker.verdicts) verdict.reject(new Error("Speech process stopped."));
+      journal.record("turn-dispose");
+    }),
+  };
+  turnWorkers.push(worker);
+  journal.mark(`turn-loaded:${turnWorkers.length - 1}`);
+  return worker;
+}
 const vadDownload = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["download"]>(() =>
   Effect.succeed("vad.onnx"),
 );
@@ -167,6 +203,10 @@ beforeEach(() => {
   holdVadFeed = async () => {};
   vadWorkers.length = 0;
   loadVad.mockReset().mockImplementation(async () => fakeVad());
+  turnWorkers.length = 0;
+  loadTurn.mockReset().mockImplementation(async () => {
+    throw new Error("unset");
+  });
   vadDownload.mockReset().mockImplementation(() => Effect.succeed("vad.onnx"));
   asrInstalled = true;
   vendorFetch.mockReset().mockImplementation(cloudVendor);
@@ -1258,6 +1298,203 @@ it.live("uploads nothing when the client closes while the upload is being prepar
       yield* wait(journal.seen("released"));
       catalog.resolve();
       expect(uploads()).toEqual([]);
+    }),
+  ),
+);
+
+// 96 ms of silence: three whole Silero frames, so pauses count in frames.
+const pauseChunk = samples(3 * 512, 0);
+const smartTurnDownloads = () =>
+  vadDownload.mock.calls.filter(([model]) => model.id === SMART_TURN.id).length;
+/** Streams `pauseChunk`s, each after the last one's acknowledgement, until the endpoint; returns its chunk. */
+const streamPause = (
+  connection: ReturnType<typeof client>,
+  afterChunk: (chunk: number) => Effect.Effect<void> = () => Effect.void,
+) =>
+  Effect.gen(function* () {
+    for (let chunk = 1; ; chunk++) {
+      connection.socket.send(pauseChunk);
+      const event = yield* wait(connection.next());
+      if (event.type === "endpoint") {
+        expect(yield* wait(connection.next())).toMatchObject({ type: "update" });
+        return { chunk, event };
+      }
+      yield* afterChunk(chunk);
+    }
+  });
+/** Settles the worker's nth ask once it is made; the verdict lands before the next chunk is scored. */
+const answer = (worker: number, ask: number, probability: number) =>
+  Effect.gen(function* () {
+    yield* wait(journal.seen(`turn-asked:${worker}:${ask}`));
+    const verdict = turnWorkers[worker]!.verdicts[ask - 1]!;
+    verdict.resolve(probability);
+    yield* wait(verdict.promise);
+  });
+
+it.live.each([
+  { case: "an unfinished thought at 62 silent frames", probability: 0.2, chunk: 21 },
+  { case: "a finished sentence at 22 silent frames", probability: 0.9, chunk: 8 },
+])("ends the pause after $case", ({ probability, chunk }) =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      loadTurn.mockImplementation(async () => fakeTurn());
+      const session = yield* route.pair;
+      const a = route.connect(yield* session.url, true);
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
+      yield* wait(journal.seen("turn-loaded:0"));
+      a.socket.send(speech);
+      yield* events(a, 2);
+      // The sixth silent frame arrives with the second chunk.
+      const ended = yield* streamPause(a, (sent) =>
+        sent === 2 ? answer(0, 1, probability) : Effect.void,
+      );
+      expect(ended).toEqual({ chunk, event: { type: "endpoint", endSample, voicedMs: 640 } });
+      expect(yield* wait(a.next())).toEqual({ type: "finished", text: "utterance" });
+      expect(transcribed()).toEqual([{ pcm: utterance, vadPath: "vad.onnx" }]);
+      expect(turnWorkers[0]?.asked).toEqual([joined(speech, pauseChunk, pauseChunk)]);
+    }),
+  ),
+);
+
+it.live("keeps one utterance when speech resumes inside the hold, judging only the last 8 s", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      loadTurn.mockImplementation(async () => fakeTurn());
+      const session = yield* route.pair;
+      const a = route.connect(yield* session.url, true);
+      yield* wait(a.next());
+      yield* wait(journal.seen("turn-loaded:0"));
+      // 217 frames (6.9 s) of speech, then a 36-frame pause, longer than the 22-frame rule.
+      const lead = Array.from({ length: 7 }, () => samples(31 * 512, 0.9));
+      for (const chunk of lead) a.socket.send(chunk);
+      yield* events(a, 8);
+      for (let chunk = 1; chunk <= 12; chunk++) {
+        a.socket.send(pauseChunk);
+        expect(yield* wait(a.next())).toMatchObject({ type: "update" });
+        if (chunk === 2) yield* answer(0, 1, 0.2);
+      }
+      const resumed = samples(8 * 512, 0.9);
+      a.socket.send(resumed);
+      yield* wait(a.next());
+      const ended = yield* streamPause(a, (sent) => (sent === 2 ? answer(0, 2, 0.9) : Effect.void));
+      expect(ended).toEqual({
+        chunk: 8,
+        event: { type: "endpoint", endSample: 261 * 512 + 3200, voicedMs: 225 * 32 },
+      });
+      expect(yield* wait(a.next())).toEqual({ type: "finished", text: "utterance" });
+      const heard = joined(...lead, ...Array<Float32Array>(12).fill(pauseChunk), resumed);
+      expect(transcribed()).toEqual([
+        { pcm: joined(heard, samples(3200, 0)), vadPath: "vad.onnx" },
+      ]);
+      const secondAsk = joined(heard, pauseChunk, pauseChunk);
+      expect(turnWorkers[0]?.asked[1]).toEqual(secondAsk.subarray(secondAsk.length - 128_000));
+    }),
+  ),
+);
+
+// Only closing a stream, which drops a hung worker, skips the retry delay: the next stream reloads.
+it.live.each([
+  { case: "missing", dropped: false, reloads: false },
+  { case: "busy", dropped: false, reloads: false },
+  { case: "rejecting", dropped: true, reloads: false },
+  { case: "hung", dropped: true, reloads: true },
+] as const)(
+  "keeps the 22-frame rule and one transcript when Smart Turn is $case, without blocking Silero",
+  ({ case: fault, dropped, reloads }) =>
+    withRoute((route) =>
+      Effect.gen(function* () {
+        if (fault === "missing")
+          vadDownload.mockImplementation((model) =>
+            model.id === SMART_TURN.id
+              ? Effect.fail(
+                  new PlatformError.PlatformError(
+                    new PlatformError.SystemError({
+                      _tag: "NotFound",
+                      module: "FileSystem",
+                      method: "open",
+                    }),
+                  ),
+                )
+              : Effect.succeed("vad.onnx"),
+          );
+        else
+          loadTurn.mockImplementation(async () => {
+            const worker = fakeTurn();
+            if (fault === "busy")
+              worker.tryPredict.mockImplementation(() => {
+                journal.mark("turn-asked:0:1");
+                return undefined;
+              });
+            if (fault === "rejecting")
+              worker.tryPredict.mockImplementation(() => {
+                journal.mark("turn-asked:0:1");
+                return Promise.reject(new Error("Speech process exited (SIGKILL)."));
+              });
+            return worker;
+          });
+        const session = yield* route.pair;
+        const run = Effect.gen(function* () {
+          const a = route.connect(yield* session.url, true);
+          yield* wait(a.next());
+          return a;
+        });
+        const a = yield* run;
+        if (fault !== "missing") yield* wait(journal.seen("turn-loaded:0"));
+        // Silero scores the third chunk only once the ask is out; the 22nd silent frame waits behind it.
+        let feeds = 0;
+        holdVadFeed = async () => {
+          if (++feeds === 4 && fault !== "missing") await journal.seen("turn-asked:0:1");
+        };
+        a.socket.send(speech);
+        for (let chunk = 0; chunk < 8; chunk++) a.socket.send(pauseChunk);
+        const sent = yield* events(a, 12);
+        expect(sent.filter((event) => event.type !== "update")).toEqual([
+          { type: "speech-start", startSample: 0 },
+          { type: "endpoint", endSample, voicedMs: 640 },
+          { type: "finished", text: "utterance" },
+        ]);
+        expect(transcribed()).toEqual([{ pcm: utterance, vadPath: "vad.onnx" }]);
+        yield* wait(journal.seen("released"));
+        expect(
+          turnWorkers.map((worker) => [
+            worker.tryPredict.mock.calls.length,
+            worker.dispose.mock.calls.length > 0,
+          ]),
+        ).toEqual(fault === "missing" ? [] : [[1, dropped]]);
+
+        yield* run;
+        expect(loadTurn).toHaveBeenCalledTimes(fault === "missing" ? 0 : reloads ? 2 : 1);
+        expect(smartTurnDownloads()).toBe(reloads ? 2 : 1);
+      }),
+    ),
+);
+
+it.live("drops the worker of an ask in flight at teardown and prepares a fresh one next time", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      loadTurn.mockImplementation(async () => fakeTurn());
+      const session = yield* route.pair;
+      const a = route.connect(yield* session.url, true);
+      yield* wait(a.next());
+      yield* wait(journal.seen("turn-loaded:0"));
+      a.socket.send(speech);
+      a.socket.send(pauseChunk);
+      a.socket.send(pauseChunk);
+      yield* wait(journal.seen("turn-asked:0:1"));
+      a.socket.close();
+      yield* wait(journal.seen("released"));
+      expect(turnWorkers[0]?.dispose).toHaveBeenCalledOnce();
+
+      const b = route.connect(yield* session.url, true);
+      yield* wait(b.next());
+      yield* wait(journal.seen("turn-loaded:1"));
+      b.socket.send(speech);
+      b.socket.send(pauseChunk);
+      b.socket.send(pauseChunk);
+      yield* answer(1, 1, 0.9);
+      b.socket.send(finish);
+      expect((yield* events(b, 5)).at(-1)).toEqual({ type: "finished", text: "utterance" });
+      expect(loadTurn).toHaveBeenCalledTimes(2);
     }),
   ),
 );

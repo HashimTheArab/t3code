@@ -64,3 +64,72 @@ it("emits the same events for every split of the same frames", () => {
     expect(endpointer.done).toBe(true);
   }
 });
+
+it("asks once per pause after 6 silent frames and holds an unfinished one to 62 silent frames", () => {
+  const speech = [...frames(10, 0.9), ...frames(5, 0)];
+  const held = createEndpointer();
+  expect(held.push(speech)).toEqual([{ type: "speech-start", startSample: 0 }]);
+  expect(held.askTurn()).toBeUndefined();
+  held.push(frames(1, 0));
+  const pause = held.askTurn();
+  expect(pause).toBe(10);
+  expect(held.askTurn()).toBeUndefined();
+  held.extend(pause!);
+  expect(held.push(frames(55, 0))).toEqual([]);
+  const endpoint = { type: "endpoint", endSample: 10 * 512 + 3200, voicedMs: 10 * 32 };
+  expect(held.push(frames(1, 0))).toEqual([endpoint]);
+
+  const finished = createEndpointer();
+  finished.push([...speech, 0]);
+  expect(finished.askTurn()).toBe(10);
+  expect(finished.push(frames(55, 0))).toEqual([endpoint]);
+});
+
+it("forgets an extension when speech resumes, so the next unjudged pause ends at 22 frames", () => {
+  const endpointer = createEndpointer();
+  endpointer.push([...frames(10, 0.9), ...frames(6, 0)]);
+  const first = endpointer.askTurn()!;
+  endpointer.extend(first);
+  expect(endpointer.push([...frames(30, 0), ...frames(4, 0.9), ...frames(6, 0)])).toEqual([]);
+  expect(endpointer.askTurn()).toBe(50);
+  endpointer.extend(first);
+  expect(endpointer.push(frames(16, 0))).toEqual([
+    { type: "endpoint", endSample: 50 * 512 + 3200, voicedMs: 14 * 32 },
+  ]);
+});
+
+it("extends identically for every split whose verdict lands before the 22nd silent frame", () => {
+  // Silence starts at frame 15; each size's asking push ends with 6–21 silent frames.
+  const sequence = [...frames(3, 0), ...frames(12, 0.8), ...frames(70, 0)];
+  const expected = [
+    { type: "speech-start", startSample: 3 * 512 },
+    { type: "endpoint", endSample: 15 * 512 + 3200, voicedMs: 12 * 32 },
+  ];
+  for (const size of [1, 2, 5, 7, 13, 22]) {
+    const endpointer = createEndpointer();
+    const events = [];
+    let endpointAt: number | undefined;
+    for (let offset = 0; offset < sequence.length; offset += size) {
+      const pushed = endpointer.push(sequence.slice(offset, offset + size));
+      if (pushed.some((event) => event.type === "endpoint")) endpointAt = offset;
+      events.push(...pushed);
+      const pause = endpointer.askTurn();
+      if (pause !== undefined) endpointer.extend(pause);
+    }
+    expect(events).toEqual(expected);
+    // The 62nd silent frame is frame 76.
+    expect(endpointAt! <= 76 && 76 < endpointAt! + size).toBe(true);
+  }
+});
+
+it("keeps the 22-frame endpoint when the pause is already over by the end of one push", () => {
+  const endpointer = createEndpointer();
+  const events = endpointer.push([...frames(3, 0), ...frames(12, 0.8), ...frames(70, 0)]);
+  expect(events).toEqual([
+    { type: "speech-start", startSample: 3 * 512 },
+    { type: "endpoint", endSample: 15 * 512 + 3200, voicedMs: 12 * 32 },
+  ]);
+  expect(endpointer.askTurn()).toBeUndefined();
+  endpointer.extend(15);
+  expect(endpointer.push(frames(10, 0.9))).toEqual([]);
+});
