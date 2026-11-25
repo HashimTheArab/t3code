@@ -442,12 +442,13 @@ let pendingDispatches: Array<{
 let pendingAssetUrls: Array<Deferred.Deferred<AssetCreateUrlResult>> = [];
 // Commands whose session dropped while held: the server committed them, so a resend replays.
 let receipts = new Set<string>();
-let syncHold: {
+interface SyncHold {
   readonly threadId: ThreadId;
   readonly start: Deferred.Deferred<void>;
   readonly marker: Deferred.Deferred<void>;
-} | null = null;
-const syncHolds: Array<NonNullable<typeof syncHold>> = [];
+}
+let syncHold: SyncHold | null = null;
+const syncHolds: SyncHold[] = [];
 let sequence = 1;
 let vcsStatusSubscriber: Queue.Queue<VcsStatusStreamEvent> | null = null;
 // Live config streams: a scenario's config reaches a connection an earlier test opened.
@@ -651,7 +652,7 @@ export async function dropSession(capabilities: Record<string, unknown> = {}): P
  * subscription's completion marker for `threadId`, until each is released.
  */
 export function holdThreadSync(threadId: ThreadId) {
-  const hold = {
+  const hold: SyncHold = {
     threadId,
     start: Deferred.makeUnsafe<void>(),
     marker: Deferred.makeUnsafe<void>(),

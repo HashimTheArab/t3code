@@ -221,10 +221,6 @@ function threadView(
 const NO_CONNECTION: ReturnType<typeof environmentConnectionAtom> = Atom.make(
   AsyncResult.success(null),
 );
-// A draft's reserved thread does not exist yet: loading it would poll the server until it does.
-const NO_THREAD_STATUS: ReturnType<typeof environmentThreadDetails.statusAtom> = Atom.make(
-  "empty" as const,
-);
 const connectionAtom = (environmentId: EnvironmentId | null) =>
   environmentId === null
     ? NO_CONNECTION
@@ -602,9 +598,6 @@ export function useVoiceConversation(input: {
   const destination = useVoiceTranscriptionDestination();
   const config = useEnvironment(threadRef.environmentId)?.serverConfig;
   const spokenMessages = config?.environment.capabilities.spokenMessages === true;
-  const threadStatus = useAtomValue(
-    input.serverThread ? environmentThreadDetails.statusAtom(threadRef) : NO_THREAD_STATUS,
-  );
   const currentSession = useAtomValue(connectionAtom(threadRef.environmentId), connectedSession);
   const transcriptionHost = useAtomValue(
     connectionAtom(destination.device ? null : destination.environmentId),
@@ -645,7 +638,7 @@ export function useVoiceConversation(input: {
   }>({ input, transcriber });
 
   const resumeBlocked =
-    currentSession === null || threadStatus !== "live" || !synced
+    currentSession === null || !synced
       ? gt("Waiting for the thread to sync")
       : !spokenMessages
         ? gt("This server cannot take spoken messages. Update it to talk.")
@@ -723,6 +716,11 @@ export function useVoiceConversation(input: {
   function open() {
     const grantId = destination.grantId;
     if (availability !== null || currentSession === null || grantId === null) return;
+    // Read here, not in render: a conversation binds to the session the thread is live on.
+    if (appAtomRegistry.get(environmentThreadDetails.statusAtom(threadRef)) !== "live") {
+      toastManager.add({ type: "info", title: gt("Waiting for the thread to sync") });
+      return;
+    }
     sessionRef.current?.end("user");
     let session: VoiceSession | undefined; // set before any callback fires
     const current = () => sessionRef.current === session;
