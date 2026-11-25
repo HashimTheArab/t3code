@@ -1293,6 +1293,21 @@ describe("conversation capture", () => {
     expect(positions(h.heard, 0, samplesOf(audioFrames(socket)[0]!)).start).toBe(500 * MS);
   });
 
+  it("an unmute before the audio graph's first quantum still floors the audio heard before it", async () => {
+    await using h = await conversation({ latency: 0.3 });
+    h.controller.mute(true);
+    h.controller.mute(false);
+    h.play(300, "speech"); // the input latency: heard before the unmute
+    h.play(1_000, "silence");
+    h.play(400, "speech");
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    const first = positions(h.heard, 0, samplesOf(audioFrames(socket)[0]!));
+    expect(first.start).toBeGreaterThanOrEqual(300 * MS);
+    expect(h.sockets).toHaveLength(1);
+  });
+
   it("a destination that cannot be resolved releases the utterance's consent subscription", async () => {
     await using h = await conversation({
       transcriber: { kind: "cloud", prepared, provider: "openai", streams: true },

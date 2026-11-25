@@ -344,6 +344,7 @@ class OpenCapture {
   private windowStart = -Infinity;
   clocked = false; // the graph reported its origin, so samples map to controller time
   floor = 0; // audio before this sample was captured while gated or before a cut
+  floorAt: number | null = null; // a floor marked before the clock existed, in controller ms
 
   constructor(
     readonly listener: Parameters<ConversationCapture["open"]>[0],
@@ -424,6 +425,7 @@ export function createBrowserConversationCapture(input: {
       case "origin":
         open.origin = message.frame / open.context!.sampleRate;
         open.clocked = true;
+        if (open.floorAt !== null) open.floor = open.sampleOf(open.floorAt);
         return;
       case "pcm":
         if (active?.id === message.id)
@@ -486,9 +488,10 @@ export function createBrowserConversationCapture(input: {
   }
 
   // Samples reach the graph `latency` after capture, so those just after now were heard before it.
-  // Before the graph's clock exists, every sample it will capture comes after now.
   const markFloor = () => {
-    if (session?.clocked) session.floor = session.sampleOf(now());
+    if (!session) return;
+    if (session.clocked) session.floor = session.sampleOf(now());
+    else session.floorAt = now();
   };
 
   const capture: ConversationCapture = {
