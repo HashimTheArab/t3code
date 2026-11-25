@@ -558,7 +558,6 @@ export interface VoiceConversation {
   readonly hold: ConversationController["hold"];
   /** Raw microphone RMS per capture frame, for a meter drawn outside React. */
   readonly subscribeLevel: (listener: (rms: number) => void) => () => void;
-  readonly timing: typeof voiceTiming;
   readonly dismiss: (id: string) => void;
   /** An unsent transcript's text for the composer, or null. */
   readonly take: (id: string) => string | null;
@@ -789,7 +788,6 @@ export function useVoiceConversation(input: {
       cancel: () => sessionRef.current?.controller?.hold.cancel(),
     },
     subscribeLevel,
-    timing: voiceTiming,
     dismiss: (id) => ledger.dismiss(id),
     take: (id) => ledger.take(id),
   };

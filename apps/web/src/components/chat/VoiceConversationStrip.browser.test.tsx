@@ -55,13 +55,6 @@ function fakeVoice(patch: Partial<VoiceConversation> = {}) {
         levels.delete(listener);
       };
     },
-    timing: () => ({
-      marks: [
-        { kind: "gate-onset", at: 1_000 },
-        { kind: "endpoint", at: 1_850, detail: "server" },
-      ],
-      noSpeech: 2,
-    }),
     dismiss: vi.fn(),
     take: vi.fn(() => null),
     ...patch,
@@ -231,11 +224,6 @@ it("names each state, and each action reaches the conversation", async () => {
   // On headphones, talking interrupts, so the half-duplex hint goes.
   await screen.rerender(strip({ ...voice, state: { ...playing, headphones: true } }));
   await expect.element(screen.getByText("To interrupt, press Stop audio.")).not.toBeInTheDocument();
-
-  await userEvent.click(screen.getByRole("button", { name: "Voice timing" }));
-  await expect.element(page.getByText("endpoint (server)")).toBeVisible();
-  await expect.element(page.getByText("+850 ms")).toBeVisible();
-  await expect.element(page.getByText("2 onsets heard no speech")).toBeVisible();
 });
 
 it("push-to-talk holds from its button, and a cloud notice opens nothing until Start", async () => {
@@ -316,21 +304,25 @@ it("shows each voice message's status, with a way out for one that was not sent"
   await expect.element(screen.getByText("Queued", { exact: true })).toBeVisible();
 
   const refused = sendItem("two", "unsent", { kind: "refused", refusal: "request-pending" });
+  const lost = sendItem("four", "unsent", { kind: "connection-lost" });
   const uncertain = sendItem("three", "uncertain");
-  await screen.rerender(strip({ ...voice, sends: [refused, uncertain], latest: sent }, { onMove }));
+  await screen.rerender(
+    strip({ ...voice, sends: [refused, lost, uncertain], latest: sent }, { onMove }),
+  );
   await expect
-    .element(screen.getByText("Refused: a request is waiting for your answer"))
+    .element(screen.getByText("Not sent: answer the request on screen first"))
     .toBeVisible();
+  await expect.element(screen.getByText("Not sent", { exact: true })).toBeVisible();
   await expect.element(screen.getByText("May not have been sent")).toBeVisible();
   // Only a message known unsent can move to the composer; an uncertain one may be on the thread.
   const moves = screen.getByRole("button", { name: "Move to composer" });
-  await expect.element(moves).toBeVisible();
-  expect(moves.elements()).toHaveLength(1);
-  await userEvent.click(moves);
+  await expect.element(moves.first()).toBeVisible();
+  expect(moves.elements()).toHaveLength(2);
+  await userEvent.click(moves.first());
   expect(onMove).toHaveBeenCalledWith(refused);
   const dismisses = screen.getByRole("button", { name: "Dismiss" });
-  expect(dismisses.elements()).toHaveLength(2);
-  await userEvent.click(dismisses.nth(1));
+  expect(dismisses.elements()).toHaveLength(3);
+  await userEvent.click(dismisses.nth(2));
   expect(voice.dismiss).toHaveBeenCalledWith("three");
   // A question or queued edit owns the editor, so the transcript waits for the thread draft.
   await screen.rerender(
@@ -371,6 +363,17 @@ it("shows each voice message's status, with a way out for one that was not sent"
   await expect
     .element(screen.getByText("Not sent: you said a cancel phrase"))
     .not.toBeInTheDocument();
+  // Too short, no words and a failed transcription read the same.
+  for (const [kind, seq] of [
+    ["too-short", 3],
+    ["empty", 4],
+    ["didnt-catch-that", 5],
+  ] as const) {
+    await screen.rerender(
+      strip({ ...voice, state: conversationState({ transcript: null, notice: { kind, seq } }) }),
+    );
+    await expect.element(screen.getByText("Not sent: could not make that out")).toBeVisible();
+  }
 });
 
 it("speaks state only while capture is closed, and never captions", async () => {

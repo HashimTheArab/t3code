@@ -612,7 +612,7 @@ it("the composer's voice button runs a conversation the strip follows, and End g
   await expect.element(page.getByText("Sending", { exact: true })).toBeVisible();
   await rejectPendingCommand("A request is waiting.", "request-pending");
   await expect
-    .element(page.getByText("Refused: a request is waiting for your answer"))
+    .element(page.getByText("Not sent: answer the request on screen first"))
     .toBeVisible();
   // While a queued edit owns the editor, the transcript cannot land in the edit.
   const move = page.getByRole("button", { name: "Move to composer" });
@@ -627,7 +627,7 @@ it("the composer's voice button runs a conversation the strip follows, and End g
   await move.click();
   await expect.element(editor).toHaveTextContent("typed draft refactor the parser");
   await expect
-    .element(page.getByText("Refused: a request is waiting for your answer"))
+    .element(page.getByText("Not sent: answer the request on screen first"))
     .not.toBeInTheDocument();
   await vi.waitFor(() => expect(voice()?.sends).toEqual([]));
 

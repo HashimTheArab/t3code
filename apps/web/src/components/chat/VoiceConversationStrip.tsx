@@ -2,7 +2,6 @@ import { isStopPhrase, type SpokenSendItem } from "@t3tools/client-runtime/voice
 import type { OrchestrationV2Run } from "@t3tools/contracts";
 import { msg, useGT, useMessages } from "gt-react";
 import {
-  ActivityIcon,
   AudioLinesIcon,
   ChevronsDownIcon,
   CloudIcon,
@@ -32,7 +31,6 @@ import { useMediaQuery } from "~/hooks/useMediaQuery";
 import type { MessageResolver } from "~/i18n/messages";
 import type { VoiceConversation } from "~/speech/useVoiceConversation";
 import { Button } from "../ui/button";
-import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { Toggle } from "../ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerBanner } from "./ComposerBanner";
@@ -108,23 +106,13 @@ function deliveryLabel(delivery: SpokenDelivery, resolve: MessageResolver): stri
       return resolve(msg("Queued", { $context: "voice message status" }));
     case "uncertain":
       return resolve(msg("May not have been sent"));
-    case "unsent":
-      switch (delivery.reason.kind) {
-        case "refused":
-          return delivery.reason.refusal === "request-pending"
-            ? resolve(msg("Refused: a request is waiting for your answer"))
-            : resolve(msg("Refused: this server cannot take spoken messages"));
-        case "request":
-          return resolve(msg("Not sent: answer the request on screen first"));
-        case "connection-lost":
-          return resolve(msg("Not sent: the connection dropped"));
-        case "editing":
-          return resolve(msg("Not sent: a queued message was being edited"));
-        case "preceding-unsent":
-          return resolve(msg("Not sent: the message before it was not sent"));
-        case "failed":
-          return resolve(msg("Not sent: sending failed"));
-      }
+    case "unsent": {
+      const { reason } = delivery;
+      return reason.kind === "request" ||
+        (reason.kind === "refused" && reason.refusal === "request-pending")
+        ? resolve(msg("Not sent: answer the request on screen first"))
+        : resolve(msg("Not sent", { $context: "voice message status" }));
+    }
   }
 }
 
@@ -138,9 +126,7 @@ function noticeLabel(
     case "hallucination":
       return resolve(msg("Not sent: it sounded like background noise"));
     case "too-short":
-      return resolve(msg("Not sent: too short"));
     case "empty":
-      return resolve(msg("Not sent: no words heard"));
     case "didnt-catch-that":
       return resolve(msg("Not sent: could not make that out"));
   }
@@ -474,7 +460,6 @@ function ActiveStrip(props: {
             >
               <HeadphonesIcon />
             </StripToggle>
-            <VoiceTimingPopover timing={voice.timing} />
             <StripButton label={gt("End voice conversation")} onClick={voice.end}>
               <XIcon />
             </StripButton>
@@ -659,49 +644,5 @@ function VoiceLevelMeter(props: {
         <span key={gain} className="h-full w-0.5 scale-y-20 rounded-full bg-current" />
       ))}
     </span>
-  );
-}
-
-/** The last utterances' timing marks, read when the popover opens. */
-function VoiceTimingPopover(props: { readonly timing: VoiceConversation["timing"] }) {
-  const gt = useGT();
-  const [snapshot, setSnapshot] = useState<ReturnType<VoiceConversation["timing"]> | null>(null);
-  const first = snapshot?.marks[0]?.at ?? 0;
-  return (
-    <Popover onOpenChange={(open) => setSnapshot(open ? props.timing() : null)}>
-      <PopoverTrigger
-        render={<Button size="icon-xs" variant="ghost" aria-label={gt("Voice timing")} />}
-      >
-        <ActivityIcon />
-      </PopoverTrigger>
-      <PopoverPopup side="top" className="w-64">
-        <PopoverTitle>{gt("Voice timing")}</PopoverTitle>
-        {snapshot === null || snapshot.marks.length === 0 ? (
-          <p className="mt-2 text-muted-foreground text-xs">{gt("No timing yet")}</p>
-        ) : (
-          <ol className="mt-2 grid gap-0.5 font-mono text-xs">
-            {snapshot.marks.map((mark, index) => (
-              // Marks repeat across utterances; their order is their identity.
-              // oxlint-disable-next-line react/no-array-index-key
-              <li key={index} className="flex justify-between gap-2">
-                <span>
-                  {mark.kind}
-                  {mark.detail ? ` (${mark.detail})` : ""}
-                </span>
-                <span className="tabular-nums">+{Math.round(mark.at - first)} ms</span>
-              </li>
-            ))}
-          </ol>
-        )}
-        {snapshot !== null && snapshot.noSpeech > 0 ? (
-          <p className="mt-2 text-muted-foreground text-xs">
-            {gt(
-              "{count, plural, one {{count} onset heard no speech} other {{count} onsets heard no speech}}",
-              { count: snapshot.noSpeech },
-            )}
-          </p>
-        ) : null}
-      </PopoverPopup>
-    </Popover>
   );
 }
