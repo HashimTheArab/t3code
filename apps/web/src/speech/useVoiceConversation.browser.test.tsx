@@ -496,7 +496,7 @@ it("leaving the thread and archiving it end the conversation and release the mic
   expect(voice()?.availability).not.toBeNull();
 });
 
-it("a voice send locks queued edits only while sending; one that may not have been sent gates nothing, offers only Dismiss, outlives the route and hides once the thread shows it", async () => {
+it("a voice send locks queued edits only while sending; one that may not have been sent gates nothing, offers only Dismiss, outlives the route and is retired once the thread shows it", async () => {
   const thread = THREADS.queued;
   const other = THREADS.aside;
   await using app = await openApp(thread, {
@@ -566,6 +566,10 @@ it("a voice send locks queued edits only while sending; one that may not have be
   await sync.releaseStart();
   await sync.releaseMarker();
   await vi.waitFor(() => expect(voice()?.resumeBlocked).toBeNull());
+  // The new session's snapshot lacks the message, as a bounded window can; it was retired.
+  await vi.waitFor(() => expect(threadStatus(thread.id)).toBe("live"));
+  await expect.element(page.getByText("held in flight")).not.toBeInTheDocument();
+  expect(voice()?.sends).toEqual([]);
 });
 
 it("the composer's voice button runs a conversation the strip follows, and End gives the composer back", async () => {

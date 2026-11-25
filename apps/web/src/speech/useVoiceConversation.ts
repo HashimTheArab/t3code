@@ -525,7 +525,6 @@ export interface VoiceConversation {
   /** Why a conversation cannot start here, or null when it can. */
   readonly availability: string | null;
   readonly state: ConversationState | null;
-  /** Without uncertain sends the thread already shows. */
   readonly sends: ReadonlyArray<SpokenSendItem>;
   /** How many spoken sends on the thread were confirmed, ever. */
   readonly sentCount: number;
@@ -594,10 +593,7 @@ export function useVoiceConversation(input: {
     connectionAtom(destination.device ? null : destination.environmentId),
     connectedSession,
   );
-  const items = useSyncExternalStore(ledger.subscribe, () => ledger.items(threadId));
-  const arrived = (item: SpokenSendItem) =>
-    item.status === "uncertain" && input.acknowledged.has(item.messageId);
-  const sends = items.some(arrived) ? items.filter((item) => !arrived(item)) : items;
+  const sends = useSyncExternalStore(ledger.subscribe, () => ledger.items(threadId));
   const sentCount = useSyncExternalStore(ledger.subscribe, () => ledger.sent(threadId));
   const [state, setState] = useState<ConversationState | null>(null);
   const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
@@ -800,6 +796,14 @@ export function useVoiceConversation(input: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed props and the conversation for sends, utterances and the dev console API
   useLayoutEffect(() => {
     latest.current = { input, transcriber, conversation };
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retires an uncertain send in the shared ledger once the server shows it, so a later bounded snapshot cannot revive it
+  useLayoutEffect(() => {
+    for (const send of sends) {
+      if (send.status === "uncertain" && input.acknowledged.has(send.messageId)) {
+        ledger.dismiss(send.id);
+      }
+    }
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hosts this thread's conversation for the command palette and the dev console API
   useEffect(() => {
