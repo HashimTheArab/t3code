@@ -4,10 +4,8 @@ import {
   type ConversationThreadView,
   createSpokenSendLedger,
   type SpeechVoice,
-  type SpokenAdmission,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
-  spokenDispatchMode,
   type StampedOnset,
   type UtteranceCut,
   type UtteranceListener,
@@ -85,56 +83,34 @@ const answer = (run: string, text: string, item = `${run}-answer`): VoiceThreadE
 
 const idle = (overrides: Partial<ConversationThreadView> = {}): ConversationThreadView => ({
   running: false,
-  turns: null,
-  followUpBehavior: "steer",
   pendingRequest: false,
-  live: true,
-  hasMessage: () => false,
   ...overrides,
 });
 
-// Fakes the server boundary: the submit command and the reconcile query. A submit admits at
-// once, as a send that reaches its frame does, unless `hold()` keeps it in preflight.
+// Fakes the server boundary. A submit writes its frame at once, unless `hold()` keeps it before
+// `ready`, as a send waiting for its lane does.
 function sharedLedger() {
   const submits: SpokenSubmit[] = [];
   const outcomes: Deferred<SpokenSubmitOutcome>[] = [];
-  const preflight: Array<() => SpokenAdmission> = [];
+  const preflight: Array<() => void> = [];
   let holding = false;
-  const reconciles: Array<{
-    readonly messageId: MessageId;
-    readonly result: Deferred<"committed" | "absent">;
-  }> = [];
-  const submit = (input: SpokenSubmit, admit: () => SpokenAdmission) => {
+  const submit = (input: SpokenSubmit, ready: () => boolean) => {
     const outcome = deferred<SpokenSubmitOutcome>();
     outcomes.push(outcome);
     const send = () => {
-      const refused = admit();
-      if (refused === null) submits.push(input);
-      else
-        outcome.resolve({
-          kind: "failed",
-          committed: "no",
-          ...(refused === "withdrawn" ? {} : { cause: refused }),
-        });
+      if (ready()) submits.push(input);
+      else outcome.resolve({ kind: "unsent", reason: { kind: "failed" } });
     };
-    if (holding) preflight.push(() => (send(), null));
+    if (holding) preflight.push(send);
     else send();
     return outcome.promise;
   };
-  const ledger = createSpokenSendLedger({
-    reconcile({ messageId }) {
-      const result = deferred<"committed" | "absent">();
-      reconciles.push({ messageId, result });
-      return result.promise;
-    },
-  });
   return {
-    ledger,
+    ledger: createSpokenSendLedger(),
     submit,
     submits,
-    reconciles,
     settled: (index: number) => outcomes[index]!.promise,
-    /** Later submits wait in preflight, before admission, until `release()`. */
+    /** Later submits wait before `ready` until `release()`. */
     hold() {
       holding = true;
     },
@@ -145,10 +121,6 @@ function sharedLedger() {
     async settle(index: number, outcome: SpokenSubmitOutcome) {
       outcomes[index]!.resolve(outcome);
       await outcomes[index]!.promise;
-    },
-    async reconcile(index: number, result: "committed" | "absent") {
-      reconciles[index]!.result.resolve(result);
-      await reconciles[index]!.result.promise;
     },
   };
 }
@@ -466,8 +438,6 @@ describe("conversation controller", () => {
           text: "fix the bug",
           messageId: MessageId.make("m1"),
           commandId: CommandId.make("c1"),
-          context: { spoken: true },
-          dispatchMode: "auto",
         },
       ]);
       expect(h.state().utterance).toBeNull();
@@ -523,21 +493,6 @@ describe("conversation controller", () => {
       status: { kind: "transcribing" },
       utterance: { mode: "hands-free", phase: "transcribing", text: "" },
     });
-  });
-
-  it("computes the dispatch mode when the send starts", async () => {
-    const h = await harness();
-    await h.say("first");
-    await h.say("second");
-    h.controller.updateThread(
-      idle({
-        running: true,
-        turns: { supportsActiveSteering: true, activeSteeringInterruptsTools: true },
-      }),
-    );
-    await h.settle(0, { kind: "sent" });
-
-    expect(h.submits.map((submit) => submit.dispatchMode)).toEqual(["auto", "queue"]);
   });
 });
 
@@ -812,7 +767,7 @@ describe("conversation pipeline", () => {
       expect(h.state().utterance).toBeNull();
       expect(h.capture.closed).toBe(label === "End");
       expect(h.status()).toEqual(status);
-      await h.settle(0, { kind: "failed", committed: "no" });
+      await h.settle(0, { kind: "unsent", reason: { kind: "failed" } });
       expect(h.texts()).toEqual(["first"]);
       expect(h.items()).toEqual([["first", "unsent", "failed"]]);
     },
@@ -878,79 +833,28 @@ describe("conversation request gate", () => {
     expect(h.items()).toEqual([["second", "unsent", "request"]]);
   });
 
-  it("a live snapshot that confirms an unknown send and shows a request sends nothing behind it", async () => {
-    const h = await harness();
-    await h.say("first");
-    h.pass(100);
-    const follower = h.onset()!;
-    follower.streams[0]!.resolve("ok");
-    follower.events.speechStart("server");
-    await h.settle(0, { kind: "failed", committed: "unknown" });
-    await h.finish(follower, "second");
-    h.controller.updateThread(idle({ pendingRequest: true, hasMessage: (id) => id === "m1" }));
-
-    expect(h.submits).toHaveLength(1);
-    expect(h.items()).toEqual([["second", "unsent", "request"]]);
-    expect(h.state().gate).toEqual(["request", "playback"]); // the confirmed send's cue
-  });
-
-  it("a start on a live snapshot that confirms an unknown send and shows a request sends nothing queued behind it", async () => {
-    const shared = sharedLedger();
-    const seed = (text: string, n: number) => {
-      const ids = { messageId: MessageId.make(`seed${n}`), commandId: CommandId.make(`seed${n}`) };
-      shared.ledger.begin(THREAD).send({
-        text,
-        ...ids,
-        submit: (admit) =>
-          shared.submit(
-            { threadId: THREAD, text, ...ids, context: { spoken: true }, dispatchMode: "auto" },
-            admit,
-          ),
-      });
-    };
-    seed("first", 1);
-    await shared.settle(0, { kind: "failed", committed: "unknown" });
-    seed("second", 2);
-
-    const h = await harness({
-      shared,
-      view: idle({ pendingRequest: true, hasMessage: (id) => id === "seed1" }),
-    });
-    expect(shared.submits).toHaveLength(1);
-    expect(h.items()).toEqual([["second", "unsent", "request"]]);
-  });
-
-  it("a second start forgets the first's unsubmitted speech, so a confirming snapshot sends nothing", async () => {
+  it("a second start forgets the first's waiting speech; the first's send keeps its outcome", async () => {
     const shared = sharedLedger();
     const first = await harness({ shared });
     await first.say("first");
     await first.say("second");
-    await shared.settle(0, { kind: "failed", committed: "unknown" });
 
-    const next = await harness({
-      shared,
-      view: idle({ pendingRequest: true, hasMessage: (id) => id === "m1" }),
-    });
+    const next = await harness({ shared });
     expect(first.status()).toEqual({ kind: "ended", reason: "replaced" });
+    expect(next.items()).toEqual([["first", "sending", null]]);
+    await shared.settle(0, { kind: "sent" });
     expect(shared.submits).toHaveLength(1);
     expect(next.items()).toEqual([]);
-    expect(next.state().gate).toEqual(["request", "playback"]); // the confirmed send's cue
   });
 
-  it.each([
-    ["a request opens", async (h: Harness) => h.controller.request(true)],
-    [
-      "the send before it turns unknown",
-      (h: Harness) => h.settle(0, { kind: "failed", committed: "unknown" }),
-    ],
-  ])("an onset Silero never confirmed is discarded silently when %s", async (_label, gate) => {
+  it("an onset Silero never confirmed is discarded silently when a request opens", async () => {
     const h = await harness();
     await h.say("first");
     h.pass(100);
     const noise = h.onset()!;
     const shownBefore = h.states.length;
     noise.streams[0]!.resolve("ok");
-    await gate(h);
+    h.controller.request(true);
 
     expect(noise.cancelled).toBe(true);
     expect(noise.ends).toEqual([]);
@@ -959,7 +863,6 @@ describe("conversation request gate", () => {
     );
     expect(h.state().notice).toBeNull();
     expect(h.items().map(([text]) => text)).toEqual(["first"]);
-    h.controller.updateThread(idle({ hasMessage: (id) => id === "m1" }));
     expect(h.texts()).toEqual(["first"]);
   });
 });
@@ -976,139 +879,81 @@ describe("spoken send ledger", () => {
     expect(h.ledger.items(THREAD)).toBe(after);
   });
 
-  it("keeps an unknown send unknown and gated until a live projection shows its message", async () => {
-    const h = await harness();
-    await h.say("rename the file");
-    h.pass(100);
-    const hearing = h.onset()!;
-    hearing.streams[0]!.resolve("ok");
-    hearing.events.speechStart("server");
-    // The server accepted the command; the socket closed before its response.
-    await h.settle(0, { kind: "failed", committed: "unknown" });
-
-    const [item] = h.ledger.items(THREAD);
-    expect(item).toMatchObject({ status: "unknown", messageId: "m1" });
-    expect(h.ledger.take(item!.id)).toBeNull();
-    expect(h.state().gate).toEqual(["send-unknown"]);
-    expect(h.capture.gate).toEqual([false]);
-    expect(await h.sealed(hearing)).toEqual([{ at: h.clock }]);
-    expect(h.reconciles.map(({ messageId }) => messageId)).toEqual(["m1"]);
-    await h.finish(hearing, "and the tests");
-
-    h.controller.updateThread(idle({ live: false, hasMessage: () => true })); // reconnecting
-    h.controller.updateThread(idle()); // a live projection without it
-    expect(h.items()).toEqual([
-      ["rename the file", "unknown", null],
-      ["and the tests", "waiting", null],
-    ]);
-    expect(h.onset()).toBeNull();
-
-    h.controller.updateThread(idle({ hasMessage: (id) => id === "m1" }));
-    expect(h.texts()).toEqual(["rename the file", "and the tests"]);
-    expect(h.state().gate).toEqual(["playback"]); // the confirmed send's cue
-  });
-
-  it("a live projection seen while sending resolves a later unknown outcome; a cached one proves nothing", async () => {
-    const seen = await harness();
-    await seen.say("rename the file");
-    seen.controller.updateThread(idle({ hasMessage: (id) => id === "m1" }));
-    await seen.settle(0, { kind: "failed", committed: "unknown" });
-    expect(seen.items()).toEqual([]);
-    expect(seen.reconciles).toEqual([]);
-
-    const cached = await harness();
-    await cached.say("rename the file");
-    cached.controller.updateThread(idle({ live: false, hasMessage: () => true }));
-    await cached.settle(0, { kind: "failed", committed: "unknown" });
-    expect(cached.items()).toEqual([["rename the file", "unknown", null]]);
-  });
-
-  it("offers an unknown send back for the composer only once reconciliation reports it absent", async () => {
-    const h = await harness();
-    await h.say("delete the old branch");
-    await h.settle(0, { kind: "failed", committed: "unknown" });
-    await h.reconcile(0, "absent");
-
-    const [item] = h.ledger.items(THREAD);
-    expect(item).toMatchObject({ status: "unsent", reason: { kind: "absent" } });
-    expect(h.state().gate).toEqual([]);
-    expect(h.ledger.take(item!.id)).toBe("delete the old branch");
-    expect(h.items()).toEqual([]);
-    expect(h.submits).toHaveLength(1);
-  });
-
-  it("dismissing an unknown send releases the gate without submitting anything", async () => {
-    const h = await harness();
-    await h.say("rename the file");
-    await h.settle(0, { kind: "failed", committed: "unknown" });
-    h.ledger.dismiss(h.ledger.items(THREAD)[0]!.id);
-
-    expect(h.state().gate).toEqual([]);
-    expect(h.items()).toEqual([]);
-    await h.reconcile(0, "committed");
-    expect(h.submits).toHaveLength(1);
-    await h.say("next");
-    expect(h.texts()).toEqual(["rename the file", "next"]);
-  });
-
-  it.each([
-    [
-      "request-pending refused",
-      { kind: "refused", reason: "request-pending" },
-      { kind: "refused", refusal: "request-pending" },
-    ],
-    ["failed", { kind: "failed", committed: "no" }, { kind: "failed" }],
-    ["reconciled absent", { kind: "failed", committed: "unknown" }, { kind: "absent" }],
-  ] as const)(
-    "speech behind a %s send is offered back, not sent",
-    async (_label, outcome, reason) => {
+  const refused: SpokenSubmitOutcome = {
+    kind: "unsent",
+    reason: { kind: "refused", refusal: "request-pending" },
+  };
+  it.each<[string, SpokenSubmitOutcome, "hearing" | "transcribing", ReadonlyArray<string | null>]>([
+    ["refused", refused, "transcribing", ["unsent", "refused"]],
+    ["not sent", { kind: "unsent", reason: { kind: "failed" } }, "hearing", ["unsent", "failed"]],
+    ["may not have been sent", { kind: "uncertain" }, "transcribing", ["uncertain", null]],
+    ["may not have been sent", { kind: "uncertain" }, "hearing", ["uncertain", null]],
+  ])(
+    "speech behind a send that settles %s, the follower %s then, is offered back, not sent",
+    async (_label, outcome, stage, settled) => {
       const h = await harness();
       await h.say("delete the old branch");
       await h.say("and push main");
-      const hearing = h.speak(); // still transcribing when the send settles
+      h.pass(100);
+      const follower = h.onset()!;
+      follower.streams[0]!.resolve("ok");
+      follower.events.speechStart("server");
+      const endpoint = () =>
+        follower.events.endpoint({ endSample: h.pass(600), voicedMs: 600, source: "server" });
+      if (stage === "transcribing") endpoint();
       await h.settle(0, outcome);
-      if (outcome.kind === "failed" && outcome.committed === "unknown")
-        await h.reconcile(0, "absent");
-      await h.finish(hearing, "and tag it");
+      if (stage === "hearing") endpoint();
+      await h.finish(follower, "and tag it");
 
       expect(h.texts()).toEqual(["delete the old branch"]);
-      expect(h.ledger.items(THREAD)[0]).toEqual({
-        id: expect.any(String),
-        text: "delete the old branch",
-        status: "unsent",
-        reason,
-        messageId: MessageId.make("m1"),
-      });
-      expect(h.state().gate).toEqual([]);
       expect(h.items()).toEqual([
-        ["delete the old branch", "unsent", reason.kind],
+        ["delete the old branch", ...settled],
         ["and push main", "unsent", "preceding-unsent"],
         ["and tag it", "unsent", "preceding-unsent"],
       ]);
-      await h.say("next");
-      expect(h.texts()).toEqual(["delete the old branch", "next"]);
+      expect(h.state().gate).toEqual([]);
+      const [first] = h.ledger.items(THREAD);
+      expect(h.ledger.take(first!.id)).toBe(
+        outcome.kind === "uncertain" ? null : "delete the old branch",
+      );
     },
   );
 
-  it("an unknown send does not submit a hold before it is released", async () => {
+  it("an utterance opened after a failed send is sent as usual", async () => {
     const h = await harness();
     await h.say("first");
-    h.controller.hold.start();
-    const held = h.utterances[1]!;
-    held.streams[0]!.resolve("ok");
-    await h.settle(0, { kind: "failed", committed: "unknown" });
-    expect(await h.sealed(held)).toEqual([{ at: h.clock }]);
-    await h.finish(held, "held words");
-    h.controller.updateThread(idle({ hasMessage: (id) => id === "m1" }));
+    await h.settle(0, { kind: "uncertain" });
+    await h.say("second");
 
-    expect(h.texts()).toEqual(["first"]);
-    expect(h.state().utterance).toEqual({
-      mode: "held",
-      phase: "transcribing",
-      text: "held words",
-    });
-    h.controller.hold.release();
-    expect(h.texts()).toEqual(["first", "held words"]);
+    expect(h.texts()).toEqual(["first", "second"]);
+    expect(h.items()).toEqual([
+      ["first", "uncertain", null],
+      ["second", "sending", null],
+    ]);
+  });
+
+  it("a send that may not have been sent gates nothing and leaves only through Dismiss", async () => {
+    const h = await harness();
+    await h.say("rename the file");
+    await h.settle(0, { kind: "uncertain" });
+    const [item] = h.ledger.items(THREAD);
+
+    expect(item).toMatchObject({ status: "uncertain", reason: null, messageId: "m1" });
+    expect(h.state().gate).toEqual([]);
+    expect(h.status()).toEqual({ kind: "listening" });
+    expect(h.ledger.take(item!.id)).toBeNull();
+    h.ledger.dismiss(item!.id);
+    expect(h.items()).toEqual([]);
+  });
+
+  it("a send that fails before its frame left is offered back, never uncertain", async () => {
+    const h = await harness();
+    h.hold();
+    await h.say("first");
+    await h.settle(0, { kind: "uncertain" }); // failed before `ready` ran
+    expect(h.items()).toEqual([["first", "unsent", "failed"]]);
+    h.release();
+    expect(h.submits).toEqual([]);
   });
 
   it("a replacement controller waits for the earlier controller's send", async () => {
@@ -1120,76 +965,17 @@ describe("spoken send ledger", () => {
     const second = await harness({ shared });
     await second.say("second route");
     expect(shared.submits).toHaveLength(1);
-    await shared.settle(0, { kind: "failed", committed: "unknown" });
-    expect(second.state().gate).toEqual(["send-unknown"]);
-    second.controller.updateThread(idle({ hasMessage: (id) => id === "m1" }));
+    await shared.settle(0, { kind: "sent" });
     expect(shared.submits.map((submit) => submit.text)).toEqual(["first route", "second route"]);
-
-    await shared.settle(1, { kind: "failed", committed: "unknown" });
-    const third = await harness({ shared });
-    expect(third.capture.gatedAtOpen).toBe(true);
-    expect(third.state().gate).toEqual(["send-unknown"]);
-    expect(third.onset()).toBeNull();
-    third.controller.updateThread(idle({ hasMessage: (id) => id === "m1" }));
-    expect(await third.drain()).toEqual(["cue:sent"]);
-    third.pass(300);
-    expect(third.capture.gate).toEqual([true]);
   });
 
   it("records an outcome that lands after End", async () => {
     const h = await harness();
     await h.say("first");
     h.controller.end();
-    await h.settle(0, { kind: "failed", committed: "unknown" });
+    await h.settle(0, { kind: "uncertain" });
 
-    expect(h.items()).toEqual([["first", "unknown", null]]);
-    await h.reconcile(0, "absent");
-    expect(h.items()).toEqual([["first", "unsent", "absent"]]);
-  });
-});
-
-describe("spoken dispatch mode", () => {
-  const activeSteer = { supportsActiveSteering: true } as const;
-  const noActiveSteer = { supportsActiveSteering: false } as const;
-  // Each row copies the adapter's declared turn capabilities.
-  it.each([
-    [
-      "Claude (ClaudeAdapterV2)",
-      { supportsActiveSteering: true, activeSteeringInterruptsTools: false },
-      "auto",
-    ],
-    ["Codex (CodexAdapterV2)", activeSteer, "auto"],
-    [
-      "Grok (provider-grok)",
-      { supportsActiveSteering: true, activeSteeringInterruptsTools: false },
-      "auto",
-    ],
-    ["OpenCode (provider-opencode)", activeSteer, "auto"],
-    ["OpenCode 2 (provider-opencode v2)", activeSteer, "auto"],
-    ["Muse (provider-muse)", activeSteer, "auto"],
-    ["Pi (provider-pi)", activeSteer, "auto"],
-    [
-      "Kiro (provider-kiro)",
-      { supportsActiveSteering: true, activeSteeringInterruptsTools: false },
-      "auto",
-    ],
-    ["Antigravity agy >= 1.5.0 (steersWithPrompt)", activeSteer, "auto"],
-    ["Antigravity agy < 1.5.0 (ACP base)", noActiveSteer, "queue"],
-    [
-      "Cursor (provider-cursor)",
-      { supportsActiveSteering: true, activeSteeringInterruptsTools: true },
-      "queue",
-    ],
-    ["fx (ACP base)", noActiveSteer, "queue"],
-    ["ACP base (AcpProviderCapabilitiesV2)", noActiveSteer, "queue"],
-    ["ACP registry (ACP base)", noActiveSteer, "queue"],
-    ["Replay (dev) (ACP base)", noActiveSteer, "queue"],
-    ["an interrupt-restart-only session", noActiveSteer, "queue"],
-    ["the provider-startup gap", null, "queue"],
-  ] as const)("%s", (_label, turns, steering) => {
-    expect(spokenDispatchMode({ running: true, turns, followUpBehavior: "steer" })).toBe(steering);
-    expect(spokenDispatchMode({ running: true, turns, followUpBehavior: "queue" })).toBe("queue");
-    expect(spokenDispatchMode({ running: false, turns, followUpBehavior: "queue" })).toBe("auto");
+    expect(h.items()).toEqual([["first", "uncertain", null]]);
   });
 });
 
@@ -1234,6 +1020,11 @@ describe("conversation lifecycle", () => {
         await h.settle(0, { kind: "sent" });
         await h.played(); // the sent cue
       },
+    ],
+    [
+      "a send that turns uncertain",
+      (h) => h.say("first"),
+      (h) => h.settle(0, { kind: "uncertain" }),
     ],
     ["a pending request", (h) => h.controller.request(true), (h) => h.controller.request(false)],
     [
@@ -1742,9 +1533,15 @@ describe("conversation lifecycle", () => {
       (h) => h.controller.suspend("editing", true),
       [["first", "unsent", "editing"]],
     ],
+    ["a request opened", (h) => h.controller.request(true), [["first", "unsent", "request"]]],
+    [
+      "the connection dropped",
+      (h) => h.controller.pause("connection-lost"),
+      [["first", "unsent", "connection-lost"]],
+    ],
     ["Stop", (h) => h.controller.stop(), []],
     ["End", (h) => void h.controller.end(), []],
-  ])("%s while a send is in preflight sends nothing", async (_label, act, items) => {
+  ])("%s while a send waits for its frame sends nothing", async (_label, act, items) => {
     const h = await harness();
     h.hold();
     await h.say("first");
@@ -2085,25 +1882,15 @@ describe("conversation speech", () => {
     expect(reading.signal.aborted).toBe(true);
   });
 
-  it("an uncertain send plays the sent cue once confirmed, and not when dismissed", async () => {
+  it("a send that may not have been sent plays no sent cue and leaves capture open", async () => {
     const h = await harness();
     await h.say("rename the file");
-    await h.settle(0, { kind: "failed", committed: "unknown" });
-    h.controller.updateThread(idle({ hasMessage: (id) => id === "m1" }));
-    expect(await h.drain()).toEqual(["cue:sent"]);
+    await h.settle(0, { kind: "uncertain" });
 
-    h.pass(300); // the echo tail
-    await h.say("and the tests");
-    await h.settle(1, { kind: "failed", committed: "unknown" });
-    await h.reconcile(1, "committed");
-    expect(await h.drain()).toEqual(["cue:sent", "cue:sent"]);
-
-    h.pass(300);
-    await h.say("and push");
-    await h.settle(2, { kind: "failed", committed: "unknown" });
-    h.ledger.dismiss(h.ledger.items(THREAD)[0]!.id);
-    await h.reconcile(2, "committed");
-    expect(h.heard()).toEqual(["cue:sent", "cue:sent"]);
+    expect(await h.drain()).toEqual([]);
+    expect(h.gateOpen()).toBe(true);
+    h.pass(100);
+    expect(h.onset()).not.toBeNull();
   });
 
   it("plays each cue once per event, and announcements in the UI language", async () => {

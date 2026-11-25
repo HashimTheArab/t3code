@@ -7,6 +7,7 @@ import {
   DEFAULT_RESOLVED_KEYBINDINGS,
 } from "@t3tools/shared/keybindings";
 import type * as Context from "effect/Context";
+import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -15,17 +16,20 @@ import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
 import { openCommandPalette } from "~/commandPaletteBus";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { environmentConnectionAtom, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { environmentCatalog } from "~/connection/catalog";
+import { connectionAtomRuntime } from "~/connection/runtime";
 import { __setClientSettingsForTests, updateClientSettings } from "~/hooks/useSettings";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { getRouter } from "~/router";
+import { environmentThreadDetails } from "~/state/threads";
 import {
   assistantItem,
   dispatchedCommands,
   dropSession,
   emitThreadEvent,
   ENVIRONMENT_ID,
+  holdThreadSync,
   installFakeEnvironment,
   PROJECT_ID,
   projectionOf,
@@ -69,6 +73,15 @@ const spokenSends = () =>
     (command): command is Extract<OrchestrationV2Command, { type: "message.dispatch" }> =>
       command.type === "message.dispatch" && command.context?.spoken === true,
   );
+const connectionPhase = () =>
+  AsyncResult.getOrElse(
+    appAtomRegistry.get(environmentConnectionAtom(connectionAtomRuntime, ENVIRONMENT_ID)),
+    () => null,
+  )?.[0].phase;
+const threadStatus = (threadId: ThreadId) =>
+  appAtomRegistry.get(
+    environmentThreadDetails.statusAtom({ environmentId: ENVIRONMENT_ID, threadId }),
+  );
 const voiceLockHeld = async () =>
   ((await navigator.locks.query()).held ?? []).some((lock) => lock.name === "t3code:voice");
 
@@ -89,6 +102,8 @@ const withQueuedRun = (thread: FakeThread): FakeThread => ({
 const THREADS = {
   voice: threadWithHistory("voice", 1),
   reconnect: threadWithHistory("reconnect", 1),
+  resend: threadWithHistory("resend", 1),
+  lane: threadWithHistory("lane", 1),
   resync: threadWithHistory("resync", 1),
   gated: threadWithQuestion("gated", "Which file should change?"),
   lock: threadWithHistory("lock", 1),
@@ -269,18 +284,33 @@ it("a new draft cannot talk and voice loads nothing for its reserved thread", as
 
 const SERVER_LACKS_SPOKEN = "This server cannot take spoken messages. Update it to talk.";
 
-it("a dropped connection pauses voice with capture gated until Resume on the new session; one without spoken messages refuses it", async () => {
+const WAITING_FOR_SYNC = "Waiting for the thread to sync";
+
+it("a dropped connection pauses voice until Resume, which waits for the thread to be live on the new session; one without spoken messages refuses it", async () => {
   const thread = THREADS.reconnect;
   await using app = await openApp(thread);
   await startListening(app.devices);
 
+  const sync = holdThreadSync(thread.id);
   await dropSession();
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
   await vi.waitFor(() =>
     expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" }),
   );
   app.devices.play(1_000, "silence");
   app.devices.play(800, "speech");
   expect(app.devices.sockets).toEqual([]);
+  // Connected again before the thread's subscription on the new session could start.
+  await vi.waitFor(() => expect(connectionPhase()).toBe("connected"));
+  expect(threadStatus(thread.id)).not.toBe("live");
+  expect(voice()?.resumeBlocked).toBe(WAITING_FOR_SYNC);
+  voice()!.resume();
+  await sync.releaseStart();
+  await vi.waitFor(() => expect(threadStatus(thread.id)).toBe("synchronizing"));
+  expect(voice()?.resumeBlocked).toBe(WAITING_FOR_SYNC);
+  voice()!.resume();
+  expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" });
+  await sync.releaseMarker();
   await vi.waitFor(() => expect(voice()?.resumeBlocked).toBeNull());
   voice()!.resume();
   await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
@@ -323,6 +353,82 @@ it("a thread resync on the same socket keeps voice listening and sending", async
   transcribe(await speak(app.devices), "after the resync");
   await vi.waitFor(() =>
     expect(spokenSends().map((send) => send.text)).toEqual(["after the resync"]),
+  );
+});
+
+it.each([
+  ["is resent with the same command id on the new session", true],
+  ["writes no frame to a new session without spoken messages and may not have been sent", false],
+])("a voice send whose socket drops after its frame %s", async (_label, speaks) => {
+  const thread = THREADS.resend;
+  await using app = await openApp(thread, {
+    holdCommand: (command) => command.type === "message.dispatch",
+  });
+  await startListening(app.devices);
+  transcribe(await speak(app.devices), "survive the drop");
+  await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
+
+  const sync = holdThreadSync(thread.id);
+  await dropSession(speaks ? {} : { spokenMessages: false });
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
+  await vi.waitFor(() =>
+    expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" }),
+  );
+  // Its frame left, so the lost connection does not offer it back.
+  expect(voice()?.sends.map((send) => send.status)).toEqual(["sending"]);
+  await sync.releaseStart();
+  await sync.releaseMarker();
+
+  if (speaks) {
+    await vi.waitFor(() => expect(voice()?.sends).toEqual([]));
+    expect(voice()?.sentCount).toBe(1);
+    const [sent, resent] = spokenSends();
+    expect(spokenSends()).toHaveLength(2);
+    expect(resent).toMatchObject({ commandId: sent!.commandId, messageId: sent!.messageId });
+  } else {
+    await vi.waitFor(() =>
+      expect(voice()?.sends.map((send) => send.status)).toEqual(["uncertain"]),
+    );
+    expect(spokenSends()).toHaveLength(1);
+    await expect.element(page.getByText("May not have been sent")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Dismiss" })).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Move to composer" }))
+      .not.toBeInTheDocument();
+    await vi.waitFor(() => expect(voice()?.resumeBlocked).toBe(SERVER_LACKS_SPOKEN));
+  }
+  expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" });
+});
+
+it("speech waiting in the thread's lane behind a typed send is forgotten by Stop and never sent", async () => {
+  const thread = THREADS.lane;
+  await using app = await openApp(thread, {
+    holdCommand: (command) =>
+      command.type === "message.dispatch" && command.context?.spoken !== true,
+  });
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.type(editor, "typed first");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(
+      dispatchedCommands().filter((command) => command.type === "message.dispatch"),
+    ).toHaveLength(1),
+  );
+  await startListening(app.devices);
+
+  transcribe(await speak(app.devices), "behind the typed send");
+  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["sending"]));
+  voice()!.stop();
+  await vi.waitFor(() => expect(voice()?.sends).toEqual([]));
+  await rejectPendingCommand("Not now.");
+
+  // The next send runs behind the forgotten one in the lane, so it proves that one wrote nothing.
+  voice()!.resume();
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
+  transcribe(await speak(app.devices), "after the stop");
+  await vi.waitFor(() =>
+    expect(spokenSends().map((send) => send.text)).toEqual(["after the stop"]),
   );
 });
 
@@ -411,7 +517,7 @@ it("leaving the thread and archiving it end the conversation and release the mic
   expect(voice()?.availability).not.toBeNull();
 });
 
-it("a voice send and a queued edit never overlap, and an unknown send outlives the route until dismissed", async () => {
+it("a voice send locks queued edits only while sending; one that may not have been sent gates nothing, offers only Dismiss, outlives the route and hides once the thread shows it", async () => {
   const thread = THREADS.queued;
   const other = THREADS.aside;
   await using app = await openApp(thread, {
@@ -428,27 +534,25 @@ it("a voice send and a queued edit never overlap, and an unknown send outlives t
   await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
   await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["sending"]));
   await expect.element(edit).toBeDisabled();
-  // The server may have committed it: a failure after the frame left is unknown.
-  await rejectPendingCommand("The connection dropped.");
-  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["unknown"]));
-  await vi.waitFor(() => expect(voice()?.state?.gate).toContain("send-unknown"));
+  // A rejection after the frame left can follow a commit.
+  await rejectPendingCommand("The server failed.");
+  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["uncertain"]));
+  expect(voice()?.state?.gate).toEqual([]);
+  await expect.element(edit).toBeEnabled();
   voice()!.end();
 
   await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${other.id}` });
   await expect.element(page.getByText(`Answer 0 for ${other.id}.`)).toBeVisible();
   await app.router.navigate({ to: `/${ENVIRONMENT_ID}/${thread.id}` });
   await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
-  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["unknown"]));
-  await expect.element(edit).toBeDisabled();
-  // Without a conversation the strip still shows why the edit waits, and its way out.
+  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["uncertain"]));
   await expect.element(page.getByText("May not have been sent")).toBeVisible();
   await expect.element(page.getByRole("button", { name: "Dismiss" })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Move to composer" }))
+    .not.toBeInTheDocument();
   await startListening(app.devices);
-  await vi.waitFor(() => expect(voice()?.state?.gate).toContain("send-unknown"));
-  // The dev console is an entry point too, so it offers the way out of an unknown send.
-  const [unknown] = window.t3dev!.voice.sends();
-  window.t3dev!.voice.dismiss(unknown!.id);
-  await vi.waitFor(() => expect(voice()?.state?.gate).toEqual([]));
+  expect(voice()?.state?.gate).toEqual([]);
 
   await edit.click();
   await vi.waitFor(() => expect(voice()?.state?.gate).toEqual(["editing"]));
@@ -459,6 +563,30 @@ it("a voice send and a queued edit never overlap, and an unknown send outlives t
   await expect.element(editor).toHaveTextContent("typed draft");
   expect(spokenSends()).toHaveLength(1);
   expect(app.devices.sockets.filter((socket) => !socket.closed)).toEqual([]);
+
+  // The thread showing its message proves it arrived.
+  const messageId = String(spokenSends()[0]!.messageId);
+  const run = runningRun(thread.id, `${thread.id}-voice-run`, 3, messageId);
+  await emitThreadEvent(thread.id, { type: "run.created", payload: run });
+  await emitThreadEvent(thread.id, {
+    type: "turn-item.updated",
+    payload: userItem(thread.id, run.id, messageId, 3, "held in flight"),
+  });
+  await expect.element(page.getByText("May not have been sent")).not.toBeInTheDocument();
+  expect(voice()?.sends).toEqual([]);
+  // A lost connection keeps the thread's messages, so it stays hidden.
+  const sync = holdThreadSync(thread.id);
+  await dropSession();
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
+  await vi.waitFor(() =>
+    expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" }),
+  );
+  await vi.waitFor(() => expect(connectionPhase()).toBe("connected"));
+  expect(voice()?.sends).toEqual([]);
+  await expect.element(page.getByText("May not have been sent")).not.toBeInTheDocument();
+  await sync.releaseStart();
+  await sync.releaseMarker();
+  await vi.waitFor(() => expect(voice()?.resumeBlocked).toBeNull());
 });
 
 it("the composer's voice button runs a conversation the strip follows, and End gives the composer back", async () => {

@@ -22,18 +22,13 @@ export {
 export {
   type ConversationThreadView,
   createSpokenSendLedger,
-  type SpokenAdmission,
-  type SpokenDispatchMode,
   type SpokenRecoveryReason,
   type SpokenRefusal,
   type SpokenSendItem,
   type SpokenSendLedger,
-  type SpokenSendLedgerDeps,
-  type SpokenSlot,
-  type SpokenSlotSubmit,
+  type SpokenSendSubmit,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
-  spokenDispatchMode,
 } from "./ledger.ts";
 export {
   createFallbackEndpoint,

@@ -44,13 +44,13 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
+  currentSession,
   EnvironmentRpcUnavailableError,
   getInitialServerConfig,
   isRpcClientError,
   request,
   requestInSession,
 } from "../rpc/client.ts";
-import type { RpcSession } from "../rpc/session.ts";
 import { repositoryCheckpointScopeIds } from "../state/threadRepositories.ts";
 
 interface CommandMetadata {
@@ -214,21 +214,7 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly freshContext?: boolean;
   /** Defaults to true. Callers with their own retry queue opt out so a dead socket fails fast. */
   readonly resendAfterSocketLoss?: boolean;
-  /** Sends only on `session`, only if it still is current and advertises spoken messages, and never resends. */
-  readonly pinned?: PinnedSpokenSend;
 }
-
-export interface PinnedSpokenSend {
-  readonly session: RpcSession;
-  /** Read synchronously just before the frame is written; false sends nothing. */
-  readonly admit: () => boolean;
-}
-
-/** Nothing was sent: the pinned session was replaced, lacks spoken messages, or `admit` refused. */
-export class SpokenSendNotAdmittedError extends Schema.TaggedError<SpokenSendNotAdmittedError>()(
-  "SpokenSendNotAdmittedError",
-  { reason: Schema.Literals(["session-replaced", "no-spoken-capability", "withdrawn"]) },
-) {}
 
 export interface InterruptThreadTurnInput extends ThreadCommandInput {
   readonly runId?: RunId;
@@ -320,8 +306,24 @@ const allocateCommandId = Effect.fn("EnvironmentCommands.allocateCommandId")(fun
   return CommandId.make(yield* random.uuidV4());
 });
 
-const dispatch = (command: OrchestrationV2Command) =>
-  request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
+/** Nothing was sent: the session this attempt would use does not honor spoken messages. */
+class SpokenMessagesUnsupportedError extends Schema.TaggedError<SpokenMessagesUnsupportedError>()(
+  "SpokenMessagesUnsupportedError",
+  {},
+) {}
+
+// Read per attempt: a resend can reach an older server, which drops `context.spoken` and may
+// restart or stop a run for it.
+const dispatch = Effect.fnUntraced(function* (command: OrchestrationV2Command) {
+  const session = yield* currentSession();
+  if (command.type === "message.dispatch" && command.context?.spoken === true) {
+    const config = yield* Effect.option(session.initialConfig);
+    if (Option.getOrUndefined(config)?.environment.capabilities.spokenMessages !== true) {
+      return yield* new SpokenMessagesUnsupportedError();
+    }
+  }
+  return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
+});
 
 // The socket can close after the server accepted the frame but before it answered.
 // The server replays an accepted commandId from its receipt, so the same command
@@ -367,56 +369,27 @@ const resendAfterSocketLoss = Effect.fn("EnvironmentCommands.resendAfterSocketLo
   }
 });
 
-// Config first: reading it can yield, and the session must still be current after that read.
-const admitPinned = Effect.fn("EnvironmentCommands.admitPinned")(function* (
-  supervisor: EnvironmentSupervisor.EnvironmentSupervisor["Service"],
-  pinned: PinnedSpokenSend,
-) {
-  const config = yield* Effect.option(pinned.session.initialConfig);
-  if (Option.getOrUndefined(config)?.environment.capabilities.spokenMessages !== true) {
-    return yield* new SpokenSendNotAdmittedError({ reason: "no-spoken-capability" });
-  }
-  const current = yield* SubscriptionRef.get(supervisor.session);
-  if (Option.getOrUndefined(current) !== pinned.session) {
-    return yield* new SpokenSendNotAdmittedError({ reason: "session-replaced" });
-  }
-  if (!pinned.admit()) return yield* new SpokenSendNotAdmittedError({ reason: "withdrawn" });
-});
-
 const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(function* (
   command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
   resend: boolean,
-  pinned?: PinnedSpokenSend,
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
-  const withTimeout = <A, E, R>(sent: Effect.Effect<A, E, R>) =>
-    sent.pipe(
-      Effect.timeoutOrElse({
-        duration: MESSAGE_DISPATCH_TIMEOUT,
-        orElse: () =>
-          Effect.fail(
-            new EnvironmentRpcUnavailableError({
-              environmentId: supervisor.target.environmentId,
-              ...translatableMessage(
-                msg("{host} did not confirm the message within 60 seconds.", {
-                  host: supervisor.target.label,
-                }),
-              ),
-            }),
-          ),
-      }),
-    );
-  if (pinned !== undefined) {
-    return yield* withTimeout(
-      requestInSession(
-        pinned.session,
-        ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
-        command,
-        admitPinned(supervisor, pinned),
-      ),
-    );
-  }
-  const attempt = withTimeout(dispatch(command));
+  const attempt = dispatch(command).pipe(
+    Effect.timeoutOrElse({
+      duration: MESSAGE_DISPATCH_TIMEOUT,
+      orElse: () =>
+        Effect.fail(
+          new EnvironmentRpcUnavailableError({
+            environmentId: supervisor.target.environmentId,
+            ...translatableMessage(
+              msg("{host} did not confirm the message within 60 seconds.", {
+                host: supervisor.target.label,
+              }),
+            ),
+          }),
+        ),
+    }),
+  );
   return yield* resend ? resendAfterSocketLoss(attempt) : attempt;
 });
 
@@ -828,14 +801,6 @@ const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
 ) {
-  if (
-    input.pinned !== undefined &&
-    (input.bootstrap !== undefined || input.dispatchMode === "start")
-  ) {
-    return yield* Effect.die(
-      new Error("A pinned send dispatches a message on an existing thread."),
-    );
-  }
   const commandId = yield* allocateCommandId(input);
   const attachments = yield* persistAttachments(
     input.threadId,
@@ -964,7 +929,6 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       dispatchMode,
     },
     resend,
-    input.pinned,
   );
 });
 

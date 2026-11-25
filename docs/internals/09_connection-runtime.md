@@ -49,7 +49,7 @@ active connections stay manageable without extending the credential's lifetime.
   cache.
 - Durable subscriptions follow replacement sessions automatically. Reconnection never auto-replays
   mutations—retry and idempotency belong to each operation.
-- Thread state names the session whose completion marker it last applied (`syncedSession`), and is
-  unbound while a newer attempt syncs. A send decided on that view can be pinned to it
-  (`startThreadTurn`'s `pinned`), which sends nothing if the socket was replaced or lacks the
-  capability; voice uses this so a spoken message reaches only the server that supplied its view.
+- A message send resent after a lost socket keeps its command id, and the server replays it from
+  its receipt, a spoken refusal included, so a resend never delivers speech the server refused. Each
+  attempt of a spoken send first checks that its session advertises `spokenMessages`: an older
+  server drops `context.spoken` and may restart or stop a run for it.

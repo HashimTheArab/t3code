@@ -2,10 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { RpcSession } from "@t3tools/client-runtime/rpc";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 import { environmentConnectionAtom, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
-import {
-  resolveActiveThreadRun,
-  threadTurnCapabilities,
-} from "@t3tools/client-runtime/state/thread-workflows";
+import { resolveActiveThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   type AppliedThreadEvent,
@@ -19,10 +16,11 @@ import {
   type ConversationThreadView,
   createSpokenSendLedger,
   createThreadEventReducer,
-  type SpokenAdmission,
+  type SpokenRecoveryReason,
   type SpokenSendItem,
   type SpokenSendLedger,
   type SpokenSubmit,
+  type SpokenSubmitOutcome,
   startConversation,
   type UtteranceListener,
   type VoiceThreadEvent,
@@ -82,7 +80,7 @@ import {
 /** The monotonic clock capture stamps audio with; tests drive it with the audio they play. */
 export const voiceClock = { now: () => performance.now() };
 
-// Outcomes outlive the route, so a re-entered thread is still gated by an unknown send.
+// Outcomes outlive the route, so a re-entered thread still shows them.
 const ledgers = new Map<EnvironmentId, SpokenSendLedger>();
 
 function environmentLedger(environmentId: EnvironmentId): SpokenSendLedger {
@@ -94,7 +92,7 @@ function environmentLedger(environmentId: EnvironmentId): SpokenSendLedger {
   return ledger;
 }
 
-const unresolved = (item: SpokenSendItem) => item.status === "sending" || item.status === "unknown";
+const unresolved = (item: SpokenSendItem) => item.status === "sending";
 
 /** A spoken send that may still reach the thread; a queued edit waits until it settles. */
 export function voiceSendUnresolved(ref: ScopedThreadRef): boolean {
@@ -212,22 +210,11 @@ export function agentVoice() {
 
 function threadView(
   projection: ThreadStructure | null,
-  live: boolean,
   pendingRequest: boolean,
 ): ConversationThreadView {
-  const turns = projection === null ? null : threadTurnCapabilities(projection);
   return {
     running: projection !== null && resolveActiveThreadRun(projection) !== null,
-    turns: turns && {
-      supportsActiveSteering: turns.supportsActiveSteering,
-      ...(turns.activeSteeringInterruptsTools === undefined
-        ? {}
-        : { activeSteeringInterruptsTools: turns.activeSteeringInterruptsTools }),
-    },
-    followUpBehavior: getClientSettings().followUpBehavior,
     pendingRequest,
-    live,
-    hasMessage: (id) => projection?.messages.some((message) => message.id === id) ?? false,
   };
 }
 
@@ -235,7 +222,9 @@ const NO_CONNECTION: ReturnType<typeof environmentConnectionAtom> = Atom.make(
   AsyncResult.success(null),
 );
 // A draft's reserved thread does not exist yet: loading it would poll the server until it does.
-const NO_SYNCED_SESSION = Atom.make<RpcSession | null>(null);
+const NO_THREAD_STATUS: ReturnType<typeof environmentThreadDetails.statusAtom> = Atom.make(
+  "empty" as const,
+);
 const connectionAtom = (environmentId: EnvironmentId | null) =>
   environmentId === null
     ? NO_CONNECTION
@@ -261,6 +250,8 @@ interface SessionInput {
   readonly editing: () => boolean;
   readonly suspended: ReadonlySet<ConversationSuspension>;
   readonly onState: (state: ConversationState) => void;
+  /** Whether the thread became live on the connected session, so Resume may rebind to it. */
+  readonly onSynced: (synced: boolean) => void;
   readonly onEnd: () => void;
 }
 
@@ -273,7 +264,6 @@ function openSession(input: SessionInput) {
   const quiet = environmentThreadDetails.quietThreadAtom(ref);
   const status = environmentThreadDetails.statusAtom(ref);
   const sequence = environmentThreadDetails.sequenceAtom(ref);
-  const synced = environmentThreadDetails.syncedSessionAtom(ref);
   const connection = connectionAtom(ref.environmentId);
   const children = childThreadApprovalsAtom(ref);
   const abort = new AbortController();
@@ -286,11 +276,14 @@ function openSession(input: SessionInput) {
   let initial: VoiceThreadEvent[] = [];
   let applied: AppliedThreadEvent[] = [];
 
-  const bindable = (session: RpcSession) =>
-    registry.get(synced) === session && connectedSession(registry.get(connection)) === session;
   const projection = () => registry.get(quiet)?.projection ?? null;
   const live = () => registry.get(status) === "live";
-  const view = () => threadView(projection(), live(), reducer.pendingRequest());
+  const transport = () => connectedSession(registry.get(connection));
+  const view = () => threadView(projection(), reducer.pendingRequest());
+  // The connected session when the status last turned live: status still live from the previous
+  // session is stale until the new session's attempt marks it synchronizing and then live.
+  let syncedOn: RpcSession | null = input.bound;
+  let wasLive = live();
 
   const deliver = (events: ReadonlyArray<VoiceThreadEvent>) => {
     if (events.length === 0) return;
@@ -312,14 +305,18 @@ function openSession(input: SessionInput) {
   const onThread = () => {
     flushApplied();
     const current = projection();
-    if (current !== null && live()) deliver(reducer.view(current, registry.get(sequence)));
+    const isLive = live();
+    const connected = transport();
+    if (!isLive) syncedOn = null;
+    else if (!wasLive) syncedOn = connected;
+    wasLive = isLive;
+    if (current !== null && isLive) deliver(reducer.view(current, registry.get(sequence)));
     controller?.updateThread(view());
-    // A resync on the same socket only gates sends (admission checks the synced session).
-    const transport = connectedSession(registry.get(connection));
-    if (controller !== null && !connectionLost && transport !== bound) {
+    if (controller !== null && !connectionLost && connected !== bound) {
       connectionLost = true;
       controller.pause("connection-lost");
     }
+    input.onSynced(syncedOn !== null && syncedOn === connected);
   };
   const onChildren = () => {
     deliver(reducer.childApprovals(registry.get(children)));
@@ -351,38 +348,37 @@ function openSession(input: SessionInput) {
     },
   });
 
-  // Every check a send needs that the controller cannot see, read just before its frame.
-  const submit = async (send: SpokenSubmit, admit: () => SpokenAdmission) => {
-    const session = bound;
+  const submit = async (send: SpokenSubmit, ready: () => boolean): Promise<SpokenSubmitOutcome> => {
     const thread = projection()?.thread;
-    if (thread === undefined)
-      return { kind: "failed", committed: "no", cause: "connection-lost" } as const;
-    let refusal: SpokenAdmission = null;
-    let admitted = false;
-    const pinnedAdmit = () => {
-      refusal =
-        registry.get(synced) !== session
-          ? "connection-lost"
-          : input.editing()
-            ? "editing"
-            : !readEnvironmentScope(ref.environmentId, AuthOrchestrationOperateScope) ||
-                input.sendBlocked() !== null
-              ? "withdrawn"
-              : admit();
-      admitted = refusal === null;
-      if (admitted) recordMarks([markNow("submit")]);
-      return admitted;
+    if (thread === undefined) return { kind: "unsent", reason: { kind: "connection-lost" } };
+    // Runs in the thread's command lane, once, right before the send.
+    const withheld = (): SpokenRecoveryReason | null => {
+      if (transport() !== bound || !live()) return { kind: "connection-lost" };
+      if (reducer.pendingRequest()) return { kind: "request" };
+      if (input.editing()) return { kind: "editing" };
+      if (
+        !readEnvironmentScope(ref.environmentId, AuthOrchestrationOperateScope) ||
+        input.sendBlocked() !== null ||
+        !ready() // withdrawn meanwhile; the ledger ignores this outcome
+      ) {
+        return { kind: "failed" };
+      }
+      recordMarks([markNow("submit")]);
+      return null;
     };
     const result = await runAtomCommand(
       registry,
-      threadEnvironment.startTurn,
+      threadEnvironment.startSpokenTurn,
       {
         environmentId: ref.environmentId,
-        input: { ...spokenTurnInput(thread, send), pinned: { session, admit: pinnedAdmit } },
+        input: {
+          ...spokenTurnInput(thread, send, getClientSettings().followUpBehavior),
+          withheld,
+        },
       },
       { reportFailure: false },
     );
-    return submitOutcome(result, admitted, refusal);
+    return submitOutcome(result);
   };
 
   const captionsOnly = () =>
@@ -397,7 +393,6 @@ function openSession(input: SessionInput) {
     }),
     registry.subscribe(quiet, onThread),
     registry.subscribe(status, onThread),
-    registry.subscribe(synced, onThread),
     registry.subscribe(connection, onThread),
     registry.subscribe(children, onChildren),
     observeThreadEvents(ref, (event) => {
@@ -482,10 +477,11 @@ function openSession(input: SessionInput) {
     pause(reason: ConversationHeldPause) {
       controller?.pause(reason);
     },
-    /** Rebinds sends to the session the thread synchronized on since the pause. */
-    resume(session: RpcSession | null) {
-      if (session !== null && bindable(session)) {
-        bound = session;
+    /** After a lost connection, rebinds sends once the thread became live on the new session. */
+    resume() {
+      const connected = transport();
+      if (connectionLost && connected !== null && syncedOn === connected) {
+        bound = connected;
         connectionLost = false;
       }
       if (!connectionLost) void controller?.resume();
@@ -542,6 +538,7 @@ export interface VoiceConversation {
   /** Why a conversation cannot start here, or null when it can. */
   readonly availability: string | null;
   readonly state: ConversationState | null;
+  /** Without uncertain sends the thread already shows. */
   readonly sends: ReadonlyArray<SpokenSendItem>;
   /** How many spoken sends on the thread were confirmed, ever. */
   readonly sentCount: number;
@@ -595,6 +592,8 @@ export function useVoiceConversation(input: {
   /** A queued-message edit is open; read again at each send. */
   readonly editing: boolean;
   readonly readEditing: () => boolean;
+  /** User messages the server has acknowledged on this thread. */
+  readonly acknowledged: ReadonlySet<string>;
 }): VoiceConversation {
   const gt = useGT();
   const { threadRef } = input;
@@ -603,17 +602,21 @@ export function useVoiceConversation(input: {
   const destination = useVoiceTranscriptionDestination();
   const config = useEnvironment(threadRef.environmentId)?.serverConfig;
   const spokenMessages = config?.environment.capabilities.spokenMessages === true;
-  const syncedSession = useAtomValue(
-    input.serverThread ? environmentThreadDetails.syncedSessionAtom(threadRef) : NO_SYNCED_SESSION,
+  const threadStatus = useAtomValue(
+    input.serverThread ? environmentThreadDetails.statusAtom(threadRef) : NO_THREAD_STATUS,
   );
   const currentSession = useAtomValue(connectionAtom(threadRef.environmentId), connectedSession);
   const transcriptionHost = useAtomValue(
     connectionAtom(destination.device ? null : destination.environmentId),
     connectedSession,
   );
-  const sends = useSyncExternalStore(ledger.subscribe, () => ledger.items(threadId));
+  const items = useSyncExternalStore(ledger.subscribe, () => ledger.items(threadId));
+  const arrived = (item: SpokenSendItem) =>
+    item.status === "uncertain" && input.acknowledged.has(item.messageId);
+  const sends = items.some(arrived) ? items.filter((item) => !arrived(item)) : items;
   const sentCount = useSyncExternalStore(ledger.subscribe, () => ledger.sent(threadId));
   const [state, setState] = useState<ConversationState | null>(null);
+  const [synced, setSynced] = useState(true);
   const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
   const [listen, setListen] = useState<VoiceConversationListen | null>(null);
   const [cloudNoticeFor, setCloudNoticeFor] = useState<string | null>(null); // its audio grant
@@ -641,14 +644,14 @@ export function useVoiceConversation(input: {
     conversation?: VoiceConversation;
   }>({ input, transcriber });
 
-  const bindable = syncedSession !== null && syncedSession === currentSession;
-  const resumeBlocked = !bindable
-    ? gt("Waiting for the thread to sync")
-    : !spokenMessages
-      ? gt("This server cannot take spoken messages. Update it to talk.")
-      : transcriber === null
-        ? gt("Transcription connection lost")
-        : null;
+  const resumeBlocked =
+    currentSession === null || threadStatus !== "live" || !synced
+      ? gt("Waiting for the thread to sync")
+      : !spokenMessages
+        ? gt("This server cannot take spoken messages. Update it to talk.")
+        : transcriber === null
+          ? gt("Transcription connection lost")
+          : null;
   const capable =
     typeof window !== "undefined" &&
     typeof AudioWorkletNode !== "undefined" &&
@@ -674,26 +677,6 @@ export function useVoiceConversation(input: {
   // Disclosed once per audio grant and listening mode, before its first capture.
   const cloudNoticeProvider =
     cloudProvider !== undefined && !noticed ? CLOUD_SPEECH_LABELS[cloudProvider] : null;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- confirms an unknown send from any live view, with or without a conversation
-  useEffect(() => {
-    if (!input.serverThread) return;
-    const quiet = environmentThreadDetails.quietThreadAtom({ environmentId, threadId });
-    const status = environmentThreadDetails.statusAtom({ environmentId, threadId });
-    const confirm = () => {
-      const projection = appAtomRegistry.get(quiet)?.projection;
-      if (projection === undefined || appAtomRegistry.get(status) !== "live") return;
-      ledger.confirmSent(threadId, (id) =>
-        projection.messages.some((message) => message.id === id),
-      );
-    };
-    const unsubscribe = [
-      appAtomRegistry.subscribe(quiet, confirm),
-      appAtomRegistry.subscribe(status, confirm),
-    ];
-    confirm();
-    return () => unsubscribe.forEach((stop) => stop());
-  }, [ledger, environmentId, threadId, input.serverThread]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- leaving the thread or unmounting ends the conversation and releases the microphone
   useEffect(() => {
@@ -739,14 +722,14 @@ export function useVoiceConversation(input: {
   // Inside the gesture that started it: speech must be primed while the page has activation.
   function open() {
     const grantId = destination.grantId;
-    if (availability !== null || syncedSession === null || grantId === null) return;
+    if (availability !== null || currentSession === null || grantId === null) return;
     sessionRef.current?.end("user");
     let session: VoiceSession | undefined; // set before any callback fires
     const current = () => sessionRef.current === session;
     session = openSession({
       ref: threadRef,
       listen: listenSetting,
-      bound: syncedSession,
+      bound: currentSession,
       grantId,
       transcriber: () => latest.current.transcriber,
       sendBlocked: () => latest.current.input.sendBlocked ?? latest.current.input.unavailable,
@@ -755,10 +738,14 @@ export function useVoiceConversation(input: {
       onState: (next) => {
         if (current()) setState(next);
       },
+      onSynced: (next) => {
+        if (current()) setSynced(next);
+      },
       onEnd: () => {
         if (!current()) return;
         sessionRef.current = null;
         setState(null);
+        setSynced(true);
         setCaptionsNotice(null);
         setListen(null);
       },
@@ -803,7 +790,7 @@ export function useVoiceConversation(input: {
     dismissCloudNotice: () => setCloudNoticeFor(null),
     end: () => sessionRef.current?.end("user"),
     resume: () => {
-      if (resumeBlocked === null) sessionRef.current?.resume(syncedSession);
+      if (resumeBlocked === null) sessionRef.current?.resume();
     },
     stop: () => sessionRef.current?.controller?.stop(),
     headphones: (on) => sessionRef.current?.controller?.headphones(on),
