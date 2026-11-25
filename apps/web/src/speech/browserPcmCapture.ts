@@ -307,6 +307,9 @@ const PROCESSING = {
 } satisfies MediaTrackConstraints;
 const ENERGY_FRAMES = 64; // ~1.3 s of ticks: covers the worklet's PCM pre-roll
 const CLOCK_WINDOW_MS = 2_000;
+// The environment frees its speech slot just after a refused socket closes.
+const UPLOAD_BUSY_RETRY_MS = 250;
+const UPLOAD_BUSY_RETRIES = 8;
 
 type ConversationStream = ReturnType<typeof openSpeechStream>;
 
@@ -555,7 +558,8 @@ export function createBrowserConversationCapture(input: {
     let fedThrough = from;
     let takeover = from; // a fallback end never cuts audio from before it took over
     let refused: Promise<void> | null = null; // a socket closed for batch; its slot frees on close
-    let heardThrough = from; // the end of the last tick
+    let heardThrough = from; // the end of the last tick, the clock busy retries wait on
+    let wake: (PromiseWithResolvers<void> & { readonly at: number }) | null = null;
 
     const canSend = () => !done && input.hasAudioConsent();
     const send = (command: ListenCommand) => {
@@ -587,6 +591,7 @@ export function createBrowserConversationCapture(input: {
       chunks = [];
       send({ t: "cancel", id });
       delivered.reject(cancelled());
+      wake?.reject(cancelled());
     };
     const fail = () => {
       if (done) return;
@@ -640,6 +645,24 @@ export function createBrowserConversationCapture(input: {
       send({ t: "end", id, through: sealed });
     };
 
+    // Retries a transient busy slot on capture time, which runs in hidden tabs too.
+    const upload = async (target: ConversationDestination, pcm: Uint8Array) => {
+      for (let retry = 0; ; retry++) {
+        try {
+          return await target.transcribe(pcm, abort.signal, canSend);
+        } catch (error) {
+          const busy = isVoiceTranscriptionError(error) && error.code === "busy";
+          if (!busy || retry >= UPLOAD_BUSY_RETRIES) throw error;
+          wake = Object.assign(Promise.withResolvers<void>(), {
+            at: heardThrough + (UPLOAD_BUSY_RETRY_MS * LISTEN_RATE) / 1000,
+          });
+          await wake.promise;
+          wake = null;
+          if (!canSend()) throw cancelled();
+        }
+      }
+    };
+
     const utterance: ActiveUtterance = {
       id,
       owner,
@@ -657,6 +680,7 @@ export function createBrowserConversationCapture(input: {
         if (done) return;
         if (!input.hasAudioConsent()) return fail();
         heardThrough = tick.sample + tick.samples;
+        if (wake && heardThrough >= wake.at) wake.resolve();
         if (sealed === null && heardThrough >= limit) {
           listener.capped({ endSample: limit });
           return;
@@ -734,7 +758,7 @@ export function createBrowserConversationCapture(input: {
             await refused;
             if (!canSend()) throw cancelled();
             uploading = true;
-            text = await target.transcribe(new Uint8Array(pcm.buffer), abort.signal, canSend);
+            text = await upload(target, new Uint8Array(pcm.buffer));
           }
           // The grant may have changed while the transcriber worked with no tick in between.
           if (!canSend()) throw cancelled();

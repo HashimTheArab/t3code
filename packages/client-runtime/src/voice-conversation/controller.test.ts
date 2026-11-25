@@ -712,15 +712,22 @@ describe("conversation pipeline", () => {
     expect(h.texts()).toEqual(["first", "second", "third"]);
   });
 
-  it("a busy destination, which already waited for its slot, reports didn't catch that at once", async () => {
+  it("retries a busy destination within the bound, then reports didn't catch that", async () => {
     const h = await harness();
     h.pass(100);
     const utterance = h.onset()!;
-    utterance.streams[0]!.resolve("busy");
-    await utterance.streams[0]!.promise;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      utterance.streams[attempt]!.resolve("busy");
+      await utterance.streams[attempt]!.promise;
+      h.pass(249);
+      expect(utterance.streams).toHaveLength(attempt + 1);
+      h.pass(1);
+    }
+    utterance.streams[8]!.resolve("busy");
+    await utterance.streams[8]!.promise;
     h.pass(1000);
 
-    expect(utterance.streams).toHaveLength(1);
+    expect(utterance.streams).toHaveLength(9);
     expect(utterance.cancelled).toBe(true);
     expect(h.capture.log).toEqual(["utterance", "cut", "rearm"]);
     expect(h.state().notice).toMatchObject({ kind: "didnt-catch-that" });
@@ -1499,11 +1506,32 @@ describe("conversation lifecycle", () => {
     expect(held.seals).toEqual([{ at: releasedAt }]);
     expect(streamLog).toEqual(["stream", "seal"]);
 
-    held.streams[0]!.resolve("ok");
+    held.streams[0]!.resolve("busy");
+    await held.streams[0]!.promise;
+    h.pass(250);
+    held.streams[1]!.resolve("ok");
     expect(await h.sealed(held)).toEqual([{ at: releasedAt }]);
-    expect(streamLog).toEqual(["stream", "seal", "end"]);
+    expect(streamLog).toEqual(["stream", "seal", "stream", "end"]);
     await h.finish(held, "first hold");
     expect(h.texts()).toEqual(["first hold"]);
+  });
+
+  it("a hold released between a busy stream and its retry seals only once a stream is accepted", async () => {
+    const streamLog: string[] = [];
+    const h = await harness({ streamLog });
+    h.controller.hold.start();
+    const held = h.utterances[0]!;
+    held.streams[0]!.resolve("busy");
+    await held.streams[0]!.promise;
+    h.pass(200);
+    const releasedAt = h.clock;
+    h.controller.hold.release();
+    expect(streamLog).toEqual(["stream", "seal"]);
+
+    h.pass(50);
+    held.streams[1]!.resolve("ok");
+    expect(await h.sealed(held)).toEqual([{ at: releasedAt }]);
+    expect(streamLog).toEqual(["stream", "seal", "stream", "end"]);
   });
 
   it("a released hold that fails before its stream was accepted is never transcribed", async () => {

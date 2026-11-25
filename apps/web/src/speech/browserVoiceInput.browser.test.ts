@@ -704,6 +704,11 @@ async function conversation(
     /** The controller-clock time of capture sample `sample`. */
     timeOf: (sample: number) =>
       CLOCK_START + (ORIGIN_FRAME / RATE + sample / RATE - (options.latency ?? 0)) * 1000,
+    /** Waits until the controller armed a timer `ms` from now, such as a busy retry. */
+    timer: (ms: number) =>
+      vi.waitFor(() =>
+        expect(timers.some((timer) => timer.live && timer.at === clock + ms)).toBe(true),
+      ),
     async socket(index: number) {
       await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(index));
       return sockets[index]!;
@@ -762,6 +767,17 @@ function fallbackScript(
     };
   };
 }
+
+const speechBusy = () =>
+  Response.json(
+    {
+      _tag: "EnvironmentRequestInvalidError",
+      code: "invalid_request",
+      reason: "speech_busy",
+      traceId: "trace-busy",
+    },
+    { status: 400 },
+  );
 
 const transcribedPcm = async (request: Request) =>
   new Float32Array(
@@ -865,20 +881,24 @@ describe("conversation capture", () => {
     await h.socket(1);
   });
 
-  it("a busy environment, which already waited for its slot, fails the utterance once with a retry cue", async () => {
+  it("a busy environment is retried on a fresh socket fed from the pre-roll, probing status once", async () => {
     await using h = await conversation();
     h.play(1_000, "silence");
     h.play(200, "speech");
     const busy = await h.socket(0);
     busy.open();
     busy.receive({ type: "error", code: "busy", message: "Speech is busy." });
-    await vi.waitFor(() =>
-      expect(h.state()).toMatchObject({ utterance: null, notice: { kind: "didnt-catch-that" } }),
-    );
-    h.play(500, "silence");
-    expect(h.sockets).toHaveLength(1);
+    await h.timer(250);
+    h.play(260, "speech");
+    const retry = await h.socket(1);
+    retry.open();
+    retry.receive({ type: "ready", endpointing: true });
     expect(audioFrames(busy)).toEqual([]);
-    expect(h.submits).toEqual([]);
+    expect(positions(h.heard, 0, samplesOf(audioFrames(retry)[0]!)).start).toBe(500 * MS);
+    expect(h.requests.filter((request) => request.url.endsWith("/status"))).toHaveLength(1);
+    expect(h.requests.filter((request) => request.url.includes("websocket-ticket"))).toHaveLength(
+      2,
+    );
   });
 
   it("cloud streams send one finish after the endpoint and no audio past it", async () => {
@@ -1454,7 +1474,7 @@ describe("conversation capture", () => {
     expect(h.sockets).toEqual([]);
   });
 
-  it("a recording refused by a socket uploads once, after that socket closed", async () => {
+  it("a recording refused by a socket uploads once that socket closed, retrying a busy slot", async () => {
     const fallback = scriptedFallback({
       speechAt: 1_100 * MS,
       endAt: 2_000 * MS,
@@ -1468,8 +1488,9 @@ describe("conversation capture", () => {
       route: (request) => {
         if (!request.url.endsWith("/api/voice/transcribe")) return undefined;
         uploads.push({ request, released });
-        // The environment waits for a slot still freeing just after the close.
-        return Promise.resolve(Response.json({ text: "after the slot" }));
+        // Even once closed, the slot frees a moment after the close reaches the client.
+        const busy = !released || uploads.filter((upload) => upload.released).length === 1;
+        return Promise.resolve(busy ? speechBusy() : Response.json({ text: "after the slot" }));
       },
     });
     h.play(1_000, "silence");
@@ -1482,14 +1503,17 @@ describe("conversation capture", () => {
     await vi.waitFor(() => expect(h.state().status).toEqual({ kind: "transcribing" }));
     h.play(100, "silence");
 
-    expect(uploads).toEqual([]);
     released = true;
     socket.acknowledgeClose();
+    await vi.waitFor(() => expect(uploads).toHaveLength(1));
+    h.play(100, "silence");
+    expect(uploads).toHaveLength(1);
+    h.play(200, "silence");
     await vi.waitFor(() =>
       expect(h.submits.map((submit) => submit.text)).toEqual(["after the slot"]),
     );
-    expect(uploads.map((upload) => upload.released)).toEqual([true]);
-    const pcm = await transcribedPcm(uploads[0]!.request);
+    expect(uploads.map((upload) => upload.released)).toEqual([true, true]);
+    const pcm = await transcribedPcm(uploads[1]!.request);
     expect(positions(h.heard, 0, pcm)).toEqual({ start: 500 * MS, end: 1_800 * MS });
   });
 
