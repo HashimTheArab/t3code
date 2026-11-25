@@ -5,7 +5,8 @@ import * as NodePath from "node:path";
 
 import { expect, it } from "vite-plus/test";
 
-import { loadNativeSpeechModel, loadNativeVad } from "./native.ts";
+import { loadNativeSpeechModel, loadNativeTurn, loadNativeVad } from "./native.ts";
+import { whisperFeatures } from "./smartTurn.ts";
 
 const fixture = (transcribe: string, maxAudioMs = 0, supportsVocabulary = false) =>
   `data:text/javascript,${encodeURIComponent(`export const TranscribeModel = { load: async () => ({ capabilities: { supportsStreaming: false, maxAudioMs: ${maxAudioMs}, languages: ["en-US", "de-DE"] }, supports: (feature) => feature === "vocabulary" && ${supportsVocabulary}, transcribe: ${transcribe} }) };`)}`;
@@ -434,3 +435,36 @@ it.each(["short", "long", "nan", "high", "first"])(
     }
   },
 );
+
+// Smart Turn's signature (input_features [n, 80, 800] -> [n, 1]) computing sigmoid(mean(features)).
+const turnSignatureModel =
+  "CAgSAnQzOvgBCkIKDmlucHV0X2ZlYXR1cmVzEgZmcmFtZXMiClJlZHVjZU1lYW4qCwoEYXhlc0ACoAEHKg8KCGtlZXBkaW1zGACgAQIKOAoGZnJhbWVzEgRtZWFuIgpSZWR1Y2VNZWFuKgsKBGF4ZXNAAaABByoPCghrZWVwZGltcxgBoAECChcKBG1lYW4SBmxvZ2l0cyIHU2lnbW9pZBIUc21hcnRfdHVybl9zaWduYXR1cmVaKgoOaW5wdXRfZmVhdHVyZXMSGAoWCAESEgoHEgViYXRjaAoCCFAKAwigBmIdCgZsb2dpdHMSEwoRCAESDQoHEgViYXRjaAoCCAFCBAoAEA0=";
+
+it("predicts through ONNX Runtime from the server package, one request at a time", async () => {
+  const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-smart-turn-"));
+  const launchedFrom = process.cwd();
+  const modelPath = NodePath.join(directory, "turn.onnx");
+  NodeFS.writeFileSync(modelPath, Buffer.from(turnSignatureModel, "base64"));
+  process.chdir(directory);
+  try {
+    const turn = await loadNativeTurn(modelPath, new AbortController().signal);
+    try {
+      const pcm = Float32Array.from({ length: 40_000 }, (_, index) => Math.sin(index / 9) / 3);
+      const prediction = turn.tryPredict(pcm);
+      expect(turn.tryPredict(pcm)).toBeUndefined();
+      const mean = whisperFeatures(pcm).reduce((sum, value) => sum + value, 0) / (80 * 800);
+      expect(await prediction).toBeCloseTo(1 / (1 + Math.exp(-mean)), 5);
+    } finally {
+      await turn.dispose();
+    }
+  } finally {
+    process.chdir(launchedFrom);
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it("rejects a Smart Turn model that cannot load only after its process exits", async () => {
+  await expect(loadNativeTurn("/missing/turn.onnx", new AbortController().signal)).rejects.toThrow(
+    "ENOENT",
+  );
+});
