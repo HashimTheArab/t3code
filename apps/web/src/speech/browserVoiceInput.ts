@@ -272,6 +272,8 @@ export type ConversationTranscriber =
       readonly prepared: PreparedConnection;
       readonly provider: CloudSpeechProvider;
       readonly model?: CloudSpeechModelId | undefined;
+      /** The environment takes `start.cloud`; otherwise every utterance is one batch call. */
+      readonly streams: boolean;
     }
   | { readonly kind: "device" };
 
@@ -316,8 +318,7 @@ export function createConversationDestination(input: {
               { signal: transcriptionSignal },
             )
           ).text,
-        // The stream confirms `start.cloud` in `ready`; an older environment gets this batch call.
-        ...(mode === "hands-free"
+        ...(mode === "hands-free" && transcriber.streams
           ? { openStream: stream(model ? { provider, model } : { provider }) }
           : {}),
       };

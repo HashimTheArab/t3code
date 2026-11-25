@@ -632,6 +632,7 @@ export function useVoiceConversation(input: {
             prepared: destination.prepared,
             provider: destination.cloudProvider,
             model: destination.cloudModel,
+            streams: destination.cloudStreams === true,
           }
         : { kind: "environment", prepared: destination.prepared };
   const latest = useRef<{

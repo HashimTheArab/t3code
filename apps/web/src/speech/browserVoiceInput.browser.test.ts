@@ -903,7 +903,7 @@ describe("conversation capture", () => {
 
   it("cloud streams send one finish after the endpoint and no audio past it", async () => {
     await using h = await conversation({
-      transcriber: { kind: "cloud", prepared, provider: "openai" },
+      transcriber: { kind: "cloud", prepared, provider: "openai", streams: true },
     });
     h.play(1_000, "silence");
     h.play(800, "speech");
@@ -935,7 +935,7 @@ describe("conversation capture", () => {
     });
     const uploads: Request[] = [];
     await using h = await conversation({
-      transcriber: { kind: "cloud", prepared, provider: "openai" },
+      transcriber: { kind: "cloud", prepared, provider: "openai", streams: true },
       fallback: fallback.create,
       route: (request) => {
         if (!request.url.endsWith("/api/voice/cloud/openai/transcribe")) return undefined;
@@ -962,6 +962,32 @@ describe("conversation capture", () => {
     );
   });
 
+  it("a cloud environment without the voice stream gets one cloud upload and no socket", async () => {
+    const fallback = scriptedFallback({
+      speechAt: 1_100 * MS,
+      endAt: 3_000 * MS,
+      endSample: 1_800 * MS,
+    });
+    const uploads: Request[] = [];
+    await using h = await conversation({
+      transcriber: { kind: "cloud", prepared, provider: "openai", streams: false },
+      fallback: fallback.create,
+      route: (request) => {
+        if (!request.url.endsWith("/api/voice/cloud/openai/transcribe")) return undefined;
+        uploads.push(request);
+        return Promise.resolve(Response.json({ text: "cloud phrase" }));
+      },
+    });
+    h.play(1_000, "silence");
+    h.play(800, "speech");
+    h.play(1_300, "silence");
+    await vi.waitFor(() =>
+      expect(h.submits.map((submit) => submit.text)).toEqual(["cloud phrase"]),
+    );
+    expect(uploads).toHaveLength(1);
+    expect(h.sockets).toEqual([]);
+  });
+
   it("a stream that fails right after ready, before any speech-start, cues a retry and submits nothing", async () => {
     await using h = await conversation();
     h.play(1_000, "silence");
@@ -986,7 +1012,7 @@ describe("conversation capture", () => {
     "a cloud utterance sealed but not yet uploaded sends no finish when %s",
     async (_label, stop) => {
       await using h = await conversation({
-        transcriber: { kind: "cloud", prepared, provider: "openai" },
+        transcriber: { kind: "cloud", prepared, provider: "openai", streams: true },
       });
       h.play(1_000, "silence");
       h.play(800, "speech");
@@ -1007,7 +1033,7 @@ describe("conversation capture", () => {
 
   it("a grant change after the cloud finish closes the socket even while the worklet is quiet", async () => {
     await using h = await conversation({
-      transcriber: { kind: "cloud", prepared, provider: "openai" },
+      transcriber: { kind: "cloud", prepared, provider: "openai", streams: true },
     });
     h.play(1_000, "silence");
     h.play(200, "speech");
@@ -1284,7 +1310,7 @@ describe("conversation capture", () => {
 
   it.each([
     ["Apple Speech", { kind: "device" } as const],
-    ["cloud batch", { kind: "cloud", prepared, provider: "openai" } as const],
+    ["cloud batch", { kind: "cloud", prepared, provider: "openai", streams: true } as const],
   ])(
     "%s takes its end from the fallback, cutting the chunk that straddles it",
     async (_label, transcriber) => {
@@ -1458,7 +1484,7 @@ describe("conversation capture", () => {
 
   it("a destination that cannot be resolved releases the utterance's consent subscription", async () => {
     await using h = await conversation({
-      transcriber: { kind: "cloud", prepared, provider: "openai" },
+      transcriber: { kind: "cloud", prepared, provider: "openai", streams: true },
       route: (request) =>
         request.url.endsWith("/api/voice/cloud/keys")
           ? Promise.resolve(Response.json({ openai: false, xai: false }))
@@ -1619,7 +1645,7 @@ describe("conversation capture", () => {
     ["the environment model", undefined, "/api/voice/transcribe"],
     [
       "a cloud provider",
-      { kind: "cloud", prepared, provider: "openai" } as const,
+      { kind: "cloud", prepared, provider: "openai", streams: true } as const,
       "/api/voice/cloud/openai/transcribe",
     ],
   ])(
