@@ -24,8 +24,6 @@ import {
 const MIN_VOICED_MS = 250;
 const HANDS_FREE_CAP_MS = 60_000;
 const HELD_CAP_MS = 300_000;
-const BUSY_RETRY_MS = 250;
-const BUSY_RETRIES = 8;
 const IDLE_STANDBY_MS = 5 * 60_000;
 // Unattended capture bounds: overheard speech must not keep feeding the agent.
 const PRESENCE_MS = 30 * 60_000;
@@ -455,7 +453,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     if ("sample" in cut) entry.endSample = cut.sample;
     entry.utterance.seal(cut);
     emit();
-    // The destination transcribes only a stream it accepted, after any busy retries.
+    // The destination transcribes only a stream it accepted.
     void entry.accepted.promise.then(() => {
       if (current === entry) transcribe(entry);
     });
@@ -517,15 +515,13 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     sync();
   }
 
-  function stream(entry: Current, retries: number) {
+  // The environment already waited for its speech slot, so busy fails the utterance once.
+  function stream(entry: Current) {
     entry.utterance!.stream().then(
       (result) => {
         if (current !== entry) return;
         if (result === "ok") return entry.accepted.resolve();
-        if (retries >= BUSY_RETRIES) return abandon(entry, true, true);
-        deps.timer(BUSY_RETRY_MS, () => {
-          if (current === entry) stream(entry, retries + 1);
-        });
+        abandon(entry, true, true);
       },
       // A failed attempt may still hold the audio it staged and its consent subscription.
       () => abandon(entry, true, entry.heard),
@@ -585,7 +581,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       // Even before speech-start: the capture may have heard speech its stream never confirmed.
       failed: () => abandon(entry, false, true),
     });
-    stream(entry, 0);
+    stream(entry);
     sync();
   }
 
