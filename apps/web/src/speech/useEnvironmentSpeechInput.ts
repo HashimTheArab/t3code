@@ -146,8 +146,9 @@ export function useVoiceTranscriptionDestination() {
     ...(device ? { device: true, onDevice: appleSpeechAvailable } : {}),
     ...(provider ? { cloudProvider: provider } : {}),
     ...(model ? { cloudModel: model } : {}),
-    // A released environment ignores `start.cloud` and would load its local model for nothing.
-    ...(provider && capabilities?.spokenMessages === true ? { cloudStreams: true } : {}),
+    // A released environment cannot endpoint a stream, and refuses its busy slot at once, so the
+    // closed stream could still hold the slot when the batch upload arrives.
+    ...(capabilities?.spokenMessages === true ? { streams: true } : {}),
     grantId: grant?.id ?? null,
     label: device
       ? APPLE_SPEECH_LABEL

@@ -266,18 +266,21 @@ export function createAppleSpeechVoiceInputPlatform(input: {
 
 /** Which engine a conversation's utterances go to; `device` is Apple Speech on this Mac. */
 export type ConversationTranscriber =
-  | { readonly kind: "environment"; readonly prepared: PreparedConnection }
+  | {
+      readonly kind: "environment";
+      readonly prepared: PreparedConnection;
+      readonly streams: boolean; // the environment endpoints streams; otherwise one batch call
+    }
   | {
       readonly kind: "cloud";
       readonly prepared: PreparedConnection;
       readonly provider: CloudSpeechProvider;
       readonly model?: CloudSpeechModelId | undefined;
-      /** The environment takes `start.cloud`; otherwise every utterance is one batch call. */
-      readonly streams: boolean;
+      readonly streams: boolean; // the environment takes `start.cloud`; otherwise one batch call
     }
   | { readonly kind: "device" };
 
-/** Hands-free speech to the environment model always streams; a hold is always one batch call. */
+/** Hands-free speech streams to a voice-era environment; a hold is always one batch call. */
 export function createConversationDestination(input: {
   readonly transcriber: ConversationTranscriber;
   readonly getTranscriptionOptions: () => SpeechTranscriptionOptions;
@@ -346,7 +349,7 @@ export function createConversationDestination(input: {
           });
         }
       },
-      ...(mode === "hands-free" ? { openStream: stream() } : {}),
+      ...(mode === "hands-free" && transcriber.streams ? { openStream: stream() } : {}),
     };
   };
 }

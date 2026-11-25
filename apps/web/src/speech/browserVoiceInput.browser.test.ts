@@ -577,7 +577,7 @@ async function conversation(
   });
   resources.defer(() => network.mockRestore());
 
-  const transcriber = options.transcriber ?? { kind: "environment", prepared };
+  const transcriber = options.transcriber ?? { kind: "environment", prepared, streams: true };
   const { capture, utterances } = createBrowserConversationCapture({
     getMicrophoneId: () => "",
     hasAudioConsent: () => consent,
@@ -948,6 +948,32 @@ describe("conversation capture", () => {
     h.play(1_300, "silence");
     await vi.waitFor(() =>
       expect(h.submits.map((submit) => submit.text)).toEqual(["cloud phrase"]),
+    );
+    expect(uploads).toHaveLength(1);
+    expect(h.sockets).toEqual([]);
+  });
+
+  it("an environment without the voice stream gets one upload and no socket to hold its slot", async () => {
+    const fallback = scriptedFallback({
+      speechAt: 1_100 * MS,
+      endAt: 3_000 * MS,
+      endSample: 1_800 * MS,
+    });
+    const uploads: Request[] = [];
+    await using h = await conversation({
+      transcriber: { kind: "environment", prepared, streams: false },
+      fallback: fallback.create,
+      route: (request) => {
+        if (!request.url.endsWith("/api/voice/transcribe")) return undefined;
+        uploads.push(request);
+        return Promise.resolve(Response.json({ text: "released phrase" }));
+      },
+    });
+    h.play(1_000, "silence");
+    h.play(800, "speech");
+    h.play(1_300, "silence");
+    await vi.waitFor(() =>
+      expect(h.submits.map((submit) => submit.text)).toEqual(["released phrase"]),
     );
     expect(uploads).toHaveLength(1);
     expect(h.sockets).toEqual([]);

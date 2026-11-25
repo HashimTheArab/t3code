@@ -614,9 +614,13 @@ export function useVoiceConversation(input: {
             prepared: destination.prepared,
             provider: destination.cloudProvider,
             model: destination.cloudModel,
-            streams: destination.cloudStreams === true,
+            streams: destination.streams === true,
           }
-        : { kind: "environment", prepared: destination.prepared };
+        : {
+            kind: "environment",
+            prepared: destination.prepared,
+            streams: destination.streams === true,
+          };
   const latest = useRef<{
     input: typeof input;
     transcriber: ConversationTranscriber | null;
