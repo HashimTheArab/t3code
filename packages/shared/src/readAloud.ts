@@ -83,6 +83,8 @@ function neutraliseCommands(text: string) {
   return text.replace(/\[{2,}/g, "[").replace(/\]{2,}/g, "]");
 }
 
+// One sentence per line. Fenced code becomes one `phrases.code` per run, URLs their host, long
+// paths their last segment and hex hashes `phrases.hash`.
 function speakableBlocks(markdown: string, phrases: ReadAloudPhrases) {
   const blocks: SpeakableBlock[] = [];
   let lines: string[] = [];
@@ -142,16 +144,6 @@ function speakableBlocks(markdown: string, phrases: ReadAloudPhrases) {
   return blocks;
 }
 
-/**
- * Plain text with one sentence per line. Fenced code becomes one `phrases.code` per run, URLs
- * their host, long paths their last segment and hex hashes `phrases.hash`.
- */
-export function readAloudText(markdown: string, phrases: ReadAloudPhrases) {
-  return speakableBlocks(markdown, phrases)
-    .map((block) => block.text)
-    .join("\n");
-}
-
 // End of the last whole word within `limit` code points, else of the last whole grapheme; a first
 // grapheme longer than `limit` is kept whole.
 function cutIndex(text: string, limit: number) {
@@ -203,9 +195,6 @@ export function readAloudLead(markdown: string, phrases: ReadAloudPhrases) {
  * `limit` exceeds it. The first chunk ends at the first clause boundary so speech starts sooner.
  */
 export function splitReadAloudText(text: string, limit = 3500) {
-  if (!Number.isInteger(limit) || limit <= 0) {
-    throw new RangeError(`limit must be a positive integer, got ${limit}`);
-  }
   const units = splitSentences(text.trim());
   const [first = ""] = units;
   const clause = CLAUSE_END.exec(first);
