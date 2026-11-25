@@ -1,8 +1,6 @@
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 
-import type { RpcSession } from "../rpc/session.ts";
-
 import { EMPTY_THREAD_HISTORY_META, type ThreadHistoryMeta } from "./threadHistoryMerge.ts";
 
 export type EnvironmentThreadStatus = "empty" | "cached" | "synchronizing" | "live" | "deleted";
@@ -18,8 +16,6 @@ export interface EnvironmentThreadState {
   readonly history: ThreadHistoryMeta;
   /** The last server sequence `data` reflects, so readers can tell a write has landed without searching paged-out history. */
   readonly sequence: number;
-  /** The session whose completion marker `data` last caught up on; unset while a newer attempt syncs. */
-  readonly syncedSession?: RpcSession | undefined;
 }
 
 /** One applied event's projections; `live` is false while a resume replays catch-up events. */
