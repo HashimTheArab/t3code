@@ -103,6 +103,7 @@ const THREADS = {
   voice: threadWithHistory("voice", 1),
   reconnect: threadWithHistory("reconnect", 1),
   resend: threadWithHistory("resend", 1),
+  lane: threadWithHistory("lane", 1),
   resync: threadWithHistory("resync", 1),
   gated: threadWithQuestion("gated", "Which file should change?"),
   lock: threadWithHistory("lock", 1),
@@ -381,6 +382,33 @@ it("a voice send whose socket drops after its frame is resent with the same comm
   expect(spokenSends()).toHaveLength(2);
   expect(resent).toMatchObject({ commandId: sent!.commandId, messageId: sent!.messageId });
   expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" });
+});
+
+it("a voice send waiting behind a typed send on the thread writes no frame once Stop forgets it", async () => {
+  const thread = THREADS.lane;
+  await using app = await openApp(thread, {
+    holdCommand: (command) => command.type === "message.dispatch" && !command.context?.spoken,
+  });
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("typed first{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands().map((command) => command.type)).toContain("message.dispatch"),
+  );
+  await startListening(app.devices);
+  transcribe(await speak(app.devices), "spoken second");
+  await vi.waitFor(() => expect(voice()?.sends.map((send) => send.status)).toEqual(["sending"]));
+  expect(spokenSends()).toEqual([]);
+
+  voice()!.stop();
+  await vi.waitFor(() => expect(voice()?.sends).toEqual([]));
+  await rejectPendingCommand("The typed send failed.");
+  voice()!.resume();
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
+  transcribe(await speak(app.devices), "after the stop");
+  // The lane is serial, so the forgotten send had its turn before this one.
+  await vi.waitFor(() =>
+    expect(spokenSends().map((send) => send.text)).toEqual(["after the stop"]),
+  );
 });
 
 it("a pending question gates capture, and the composer's Stop drops an utterance being heard", async () => {

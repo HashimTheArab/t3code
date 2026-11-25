@@ -60,7 +60,12 @@ describe("spoken sends", () => {
   );
 
   it.each([
-    ["sent", AsyncResult.success(undefined), { kind: "sent" }],
+    ["sent", AsyncResult.success(true), { kind: "sent" }],
+    [
+      "withdrawn in the lane",
+      AsyncResult.success(false),
+      { kind: "unsent", reason: { kind: "failed" } },
+    ],
     [
       "the server's spoken refusal",
       failure(dispatchError("request-pending")),

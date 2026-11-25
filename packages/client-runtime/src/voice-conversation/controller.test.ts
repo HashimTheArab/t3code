@@ -87,20 +87,31 @@ const idle = (overrides: Partial<ConversationThreadView> = {}): ConversationThre
   ...overrides,
 });
 
-// Fakes the server boundary: each submit is a sent frame whose outcome a test settles.
-function sharedLedger() {
+// Fakes the server boundary: each submit whose `ready()` holds is a sent frame whose outcome a test
+// settles. With `lane`, it waits behind another command on the thread until `free()`.
+function sharedLedger(options: { lane?: boolean } = {}) {
   const submits: SpokenSubmit[] = [];
   const outcomes: Deferred<SpokenSubmitOutcome>[] = [];
-  const submit = (input: SpokenSubmit) => {
+  const held: Array<() => void> = [];
+  const submit = (input: SpokenSubmit, ready: () => boolean) => {
     const outcome = deferred<SpokenSubmitOutcome>();
     outcomes.push(outcome);
-    submits.push(input);
+    const enter = () => {
+      if (ready()) submits.push(input);
+      else outcome.resolve({ kind: "unsent", reason: { kind: "failed" } });
+    };
+    if (options.lane) held.push(enter);
+    else enter();
     return outcome.promise;
   };
   return {
     ledger: createSpokenSendLedger(),
     submit,
     submits,
+    free: () => {
+      for (const enter of held.splice(0)) enter();
+    },
+    outcome: (index: number) => outcomes[index]!.promise,
     async settle(index: number, outcome: SpokenSubmitOutcome) {
       outcomes[index]!.resolve(outcome);
       await outcomes[index]!.promise;
@@ -941,6 +952,36 @@ describe("spoken send ledger", () => {
     await shared.settle(0, { kind: "sent" });
     expect(shared.submits.map((submit) => submit.text)).toEqual(["first route", "second route"]);
   });
+
+  it.each<[string, (h: Harness) => void, ReadonlyArray<ReadonlyArray<string | null>>]>([
+    ["Stop forgets it", (h) => h.controller.stop(), []],
+    ["End forgets it", (h) => void h.controller.end(), []],
+    [
+      "a request offers it back",
+      (h) => h.controller.request(true),
+      [["held", "unsent", "request"]],
+    ],
+    [
+      "connection loss offers it back",
+      (h) => h.controller.pause("connection-lost"),
+      [["held", "unsent", "connection-lost"]],
+    ],
+  ])(
+    "a send still behind another command on the thread writes no frame once withdrawn: %s",
+    async (_label, withdraw, after) => {
+      const shared = sharedLedger({ lane: true });
+      const h = await harness({ shared });
+      await h.say("held");
+      expect(h.items()).toEqual([["held", "sending", null]]);
+
+      withdraw(h);
+      expect(h.items()).toEqual(after);
+      shared.free();
+      await shared.outcome(0);
+      expect(h.texts()).toEqual([]);
+      expect(h.items()).toEqual(after);
+    },
+  );
 
   it("records an outcome that lands after End", async () => {
     const h = await harness();

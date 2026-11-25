@@ -25,6 +25,7 @@ import {
 import { waitForTitleRegenerationOutcome } from "./threadTitleRegeneration.ts";
 import {
   type InterruptThreadTurnInput,
+  type StartThreadTurnInput,
   type UpdateThreadMetadataInput,
   archiveThread,
   closeGuestShare,
@@ -170,6 +171,16 @@ export function createThreadEnvironmentAtoms<R, E>(
         }),
       ),
     );
+  });
+
+  // Checked inside the thread's lane: speech withdrawn while an earlier command held it sends nothing.
+  const startSpokenTurn = Effect.fn("ThreadCommands.startSpokenTurn")(function* ({
+    ready,
+    ...input
+  }: StartThreadTurnInput & { readonly ready: () => boolean }) {
+    if (!ready()) return false;
+    yield* startThreadTurn(input);
+    return true;
   });
 
   const armTitleRegeneration = Effect.fn("ThreadCommands.armTitleRegeneration")(function* (input: {
@@ -400,6 +411,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     startTurn: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:start-turn",
       execute: startThreadTurn,
+      scheduler,
+      concurrency,
+    }),
+    startSpokenTurn: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:start-spoken-turn",
+      execute: startSpokenTurn,
       scheduler,
       concurrency,
     }),

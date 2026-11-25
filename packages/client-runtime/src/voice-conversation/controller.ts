@@ -154,7 +154,8 @@ export interface ConversationControllerDeps {
     open(start: UtteranceStart, listener: UtteranceListener): Utterance;
   };
   readonly ledger: SpokenSendLedger;
-  submit(input: SpokenSubmit): Promise<SpokenSubmitOutcome>;
+  /** `ready()` runs right before the frame is written; false sends nothing. */
+  submit(input: SpokenSubmit, ready: () => boolean): Promise<SpokenSubmitOutcome>;
   readonly speech: SpeechDeps;
   ids(): { readonly messageId: MessageId; readonly commandId: CommandId };
   now(): number; // monotonic, the clock capture stamps `at` with
@@ -485,7 +486,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       ledger.send(threadId, {
         text,
         messageId: ids.messageId,
-        submit: () => deps.submit({ threadId, text, ...ids }),
+        submit: (ready) => deps.submit({ threadId, text, ...ids }, ready),
         ...(entry.withheld === null ? {} : { withheld: entry.withheld }),
       });
       if (entry.mode === "hands-free" && ++sends >= PRESENCE_SENDS) {

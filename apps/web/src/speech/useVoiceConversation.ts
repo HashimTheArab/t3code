@@ -333,9 +333,9 @@ function openSession(input: SessionInput) {
   });
 
   const unsent = (reason: SpokenRecoveryReason) => ({ kind: "unsent", reason }) as const;
-  // Checked once, right before the send: the server refuses a spoken send while a request is
-  // pending, and a resend after a lost socket replays its receipt.
-  const submit = async (send: SpokenSubmit): Promise<SpokenSubmitOutcome> => {
+  // Checked at hand-off: the server refuses a spoken send while a request is pending, and a resend
+  // after a lost socket replays its receipt. `ready` is checked again once the thread's lane is free.
+  const submit = async (send: SpokenSubmit, ready: () => boolean): Promise<SpokenSubmitOutcome> => {
     const thread = projection()?.thread;
     if (thread === undefined || transport() !== bound || !live()) {
       return unsent({ kind: "connection-lost" });
@@ -356,10 +356,10 @@ function openSession(input: SessionInput) {
     recordMarks([markNow("submit")]);
     const result = await runAtomCommand(
       registry,
-      threadEnvironment.startTurn,
+      threadEnvironment.startSpokenTurn,
       {
         environmentId: ref.environmentId,
-        input: spokenTurnInput(thread, send, getClientSettings().followUpBehavior),
+        input: { ...spokenTurnInput(thread, send, getClientSettings().followUpBehavior), ready },
       },
       { reportFailure: false },
     );

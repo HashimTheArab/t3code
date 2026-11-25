@@ -46,11 +46,12 @@ export interface SpokenSendLedger {
     input: {
       readonly text: string;
       readonly messageId: MessageId;
-      readonly submit: () => Promise<SpokenSubmitOutcome>;
+      /** Calls `ready()` right before the frame is written; false means it was withdrawn: send nothing. */
+      readonly submit: (ready: () => boolean) => Promise<SpokenSubmitOutcome>;
       readonly withheld?: SpokenRecoveryReason;
     },
   ): void;
-  /** Every waiting item on the thread becomes unsent with `reason`. */
+  /** Every item on the thread whose frame has not left becomes unsent with `reason`. */
   withdraw(threadId: ThreadId, reason?: SpokenRecoveryReason): void;
   /** Stop or End: forgets what never reached the server; the rest keep their outcome. */
   discard(threadId: ThreadId): void;
@@ -71,9 +72,10 @@ interface LedgerRecord {
   readonly threadId: ThreadId;
   readonly text: string;
   readonly messageId: MessageId;
-  readonly submit: () => Promise<SpokenSubmitOutcome>;
+  readonly submit: (ready: () => boolean) => Promise<SpokenSubmitOutcome>;
   status: SpokenSendItem["status"];
   reason: SpokenRecoveryReason | null;
+  left: boolean; // its frame may have been written
 }
 
 export function createSpokenSendLedger(): SpokenSendLedger {
@@ -90,10 +92,12 @@ export function createSpokenSendLedger(): SpokenSendLedger {
   const onThread = (threadId: ThreadId) =>
     [...records.values()].filter((record) => record.threadId === threadId);
   const live = (record: LedgerRecord) => records.get(record.id) === record;
+  // A sending item can still wait behind another command on the thread before its frame leaves.
+  const withdrawable = (record: LedgerRecord) =>
+    record.status === "waiting" || (record.status === "sending" && !record.left);
   // Only a refusal reached the server; every other unsent item never left this client.
   const neverLeft = (record: LedgerRecord) =>
-    record.status === "waiting" ||
-    (record.status === "unsent" && record.reason?.kind !== "refused");
+    withdrawable(record) || (record.status === "unsent" && record.reason?.kind !== "refused");
 
   function pump(threadId: ThreadId) {
     const thread = onThread(threadId);
@@ -123,7 +127,12 @@ export function createSpokenSendLedger(): SpokenSendLedger {
       }
       notify(record.threadId);
     };
-    record.submit().then(settle, () => settle({ kind: "uncertain" }));
+    const ready = () => {
+      if (!live(record) || record.status !== "sending") return false;
+      record.left = true;
+      return true;
+    };
+    record.submit(ready).then(settle, () => settle({ kind: "uncertain" }));
   }
 
   return {
@@ -136,13 +145,14 @@ export function createSpokenSendLedger(): SpokenSendLedger {
         submit: input.submit,
         status: input.withheld ? "unsent" : "waiting",
         reason: input.withheld ?? null,
+        left: false,
       };
       records.set(record.id, record);
       pump(threadId);
       notify();
     },
     withdraw(threadId, reason = { kind: "request" }) {
-      const withdrawn = onThread(threadId).filter((record) => record.status === "waiting");
+      const withdrawn = onThread(threadId).filter(withdrawable);
       for (const record of withdrawn) {
         record.status = "unsent";
         record.reason = reason;
