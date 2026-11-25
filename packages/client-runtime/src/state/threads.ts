@@ -43,7 +43,6 @@ import {
   subscribeDynamicWithInput,
   subscriptionRetryDelay,
 } from "../rpc/client.ts";
-import type { RpcSession } from "../rpc/session.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
 import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
@@ -239,10 +238,7 @@ function matchesThreadSnapshot(
   );
 }
 
-function cachedThreadState({
-  syncedSession: _session,
-  ...value
-}: EnvironmentThreadState): EnvironmentThreadState {
+function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadState {
   return {
     ...value,
     status:
@@ -666,8 +662,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         status: waiting ? "synchronizing" : "live",
         error: Option.none(),
         history,
-        // Events published with the marker carry its session, so the batch stays one change.
-        ...(waiting ? {} : { syncedSession: attemptSession }),
       };
       return [{ _tag: "applied", projection: next, history: updated.history }, updated];
     };
@@ -737,16 +731,14 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   ) {
     if (item.kind === "synchronized") {
       yield* Ref.set(awaitingCompletion, false);
-      yield* SubscriptionRef.updateSome(state, (current) => {
-        if (Option.isNone(current.data) || current.status === "deleted") return Option.none();
-        const live = current.status !== "live" && Option.isNone(current.error);
-        if (!live && current.syncedSession === attemptSession) return Option.none();
-        return Option.some({
-          ...current,
-          ...(live ? { status: "live" as const } : {}),
-          syncedSession: attemptSession,
-        });
-      });
+      yield* SubscriptionRef.updateSome(state, (current) =>
+        Option.isSome(current.data) &&
+        current.status !== "deleted" &&
+        current.status !== "live" &&
+        Option.isNone(current.error)
+          ? Option.some({ ...current, status: "live" as const })
+          : Option.none(),
+      );
       return;
     }
 
@@ -782,18 +774,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   // A new attempt drops the previous attempt's held and late items (unapplied, so its cursor
   // replays them). Both run under applyLock: each batch lands wholly before or after an attempt.
   let attempt: unknown;
-  let attemptSession: RpcSession | undefined;
   let catchUp: OrchestrationV2ThreadStreamItem[] = [];
   const startAttempt = applyLock.withPermits(1)(
-    Effect.gen(function* () {
+    Effect.sync(() => {
       attempt = undefined;
-      attemptSession = undefined;
       catchUp = [];
-      yield* SubscriptionRef.updateSome(state, (current) =>
-        current.syncedSession === undefined
-          ? Option.none()
-          : Option.some({ ...current, syncedSession: undefined }),
-      );
     }),
   );
   // Keep this per-batch streaming path untraced for the same reason as applyEventsLocked.
@@ -1253,7 +1238,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           acceptDedupedBodies: true as const,
         };
         attempt = input;
-        attemptSession = session;
         return input;
       }),
       {

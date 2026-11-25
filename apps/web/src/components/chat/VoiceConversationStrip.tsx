@@ -91,8 +91,6 @@ function phaseLabel(phase: VoiceStripPhase, resolve: MessageResolver): string {
       return resolve(msg("Paused while you edit a queued message"));
     case "background":
       return resolve(msg("Paused while the thread is in the background"));
-    case "send-unknown":
-      return resolve(msg("A voice message may not have been sent"));
     case "sending":
       return resolve(msg("Still sending"));
     case "working":
@@ -110,7 +108,7 @@ function deliveryLabel(delivery: SpokenDelivery, resolve: MessageResolver): stri
       return resolve(msg("Sent", { $context: "voice message status" }));
     case "queued":
       return resolve(msg("Queued", { $context: "voice message status" }));
-    case "unknown":
+    case "uncertain":
       return resolve(msg("May not have been sent"));
     case "unsent":
       switch (delivery.reason.kind) {
@@ -124,8 +122,6 @@ function deliveryLabel(delivery: SpokenDelivery, resolve: MessageResolver): stri
           return resolve(msg("Not sent: the connection dropped"));
         case "editing":
           return resolve(msg("Not sent: a queued message was being edited"));
-        case "absent":
-          return resolve(msg("Not sent: the server never got it"));
         case "preceding-unsent":
           return resolve(msg("Not sent: the message before it was not sent"));
         case "failed":
@@ -265,7 +261,7 @@ export function VoiceConversationStrip(props: {
     return <ActiveStrip {...props} state={state} />;
   }
   if (cloudNotice !== null) return <CloudNotice voice={props.voice} notice={cloudNotice} />;
-  // An unknown or unsent send outlives its conversation, so its way out does too.
+  // An uncertain or unsent send outlives its conversation, so its way out does too.
   if (!props.voice.sends.some(needsAction)) return null;
   return (
     <ComposerBanner.Attachment>
@@ -326,9 +322,10 @@ function CloudNotice(props: {
   );
 }
 
-const needsAction = (item: SpokenSendItem) => item.status === "unsent" || item.status === "unknown";
+const needsAction = (item: SpokenSendItem) =>
+  item.status === "unsent" || item.status === "uncertain";
 
-/** Unsent transcripts can move to the draft; an unknown one may still arrive, so only Dismiss. */
+/** Unsent transcripts can move to the draft; an uncertain one may be on the thread, so only Dismiss. */
 function SpokenRecoveryRows(props: {
   readonly voice: VoiceConversation;
   readonly onMoveToComposer: (item: SpokenSendItem) => void;
@@ -502,7 +499,7 @@ function ActiveStrip(props: {
           )}
           {lastDelivery !== null &&
           lastDelivery.kind !== "unsent" &&
-          lastDelivery.kind !== "unknown" ? (
+          lastDelivery.kind !== "uncertain" ? (
             <p className="flex min-w-0 items-center gap-2">
               <span className="min-w-0 truncate italic">{nextLast!.item.text}</span>
               <span className="shrink-0 text-muted-foreground">

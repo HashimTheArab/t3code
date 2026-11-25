@@ -1,5 +1,8 @@
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
 import {
+  AuthOrchestrationOperateScope,
   CommandId,
+  EnvironmentAuthorizationError,
   MessageId,
   OrchestrationV2DispatchCommandError,
   ThreadId,
@@ -7,7 +10,6 @@ import {
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
-import { SpokenSendNotAdmittedError } from "@t3tools/client-runtime/operations";
 
 import { spokenTurnInput, submitOutcome } from "./useVoiceConversation.logic";
 
@@ -16,77 +18,80 @@ const send = {
   text: "run the tests",
   messageId: MessageId.make("message-voice"),
   commandId: CommandId.make("command-voice"),
-  context: { spoken: true },
-  dispatchMode: "queue",
-} as const;
+};
 
 const failure = (error: unknown) => AsyncResult.failure(Cause.fail(error));
-const refusal = new OrchestrationV2DispatchCommandError({
-  commandId: send.commandId,
-  commandType: "message.dispatch",
-  message: "A request is pending.",
-  refusal: "request-pending",
-});
-
-describe("spoken sends", () => {
-  it("carry the thread's own modes, the spoken context and no model, and are never resent", () => {
-    expect(
-      spokenTurnInput({ runtimeMode: "approval-required", interactionMode: "plan" }, send),
-    ).toStrictEqual({
-      threadId: send.threadId,
-      commandId: send.commandId,
-      message: {
-        messageId: send.messageId,
-        role: "user",
-        text: "run the tests",
-        attachments: [],
-        context: { version: 1, spoken: true, records: [] },
-      },
-      runtimeMode: "approval-required",
-      interactionMode: "plan",
-      dispatchMode: "queue",
-      resendAfterSocketLoss: false,
-    });
+const dispatchError = (refusal?: "request-pending") =>
+  new OrchestrationV2DispatchCommandError({
+    commandId: send.commandId,
+    commandType: "message.dispatch",
+    message: "Failed to dispatch orchestration V2 command",
+    ...(refusal === undefined ? {} : { refusal }),
   });
 
+describe("spoken sends", () => {
   it.each([
-    ["sent", AsyncResult.success({ sequence: 1 }), true, null, { kind: "sent" }],
+    ["queue", "queue"],
+    ["steer", "auto"],
+  ] as const)(
+    "carry the thread's modes, the spoken context and no model, resend on, and the %s preference",
+    (preference, dispatchMode) => {
+      expect(
+        spokenTurnInput(
+          { runtimeMode: "approval-required", interactionMode: "plan" },
+          send,
+          preference,
+        ),
+      ).toStrictEqual({
+        threadId: send.threadId,
+        commandId: send.commandId,
+        message: {
+          messageId: send.messageId,
+          role: "user",
+          text: "run the tests",
+          attachments: [],
+          context: { version: 1, spoken: true, records: [] },
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "plan",
+        dispatchMode,
+      });
+    },
+  );
+
+  it.each([
+    ["sent", AsyncResult.success(true), { kind: "sent" }],
     [
-      "a lost socket after admission",
-      failure(new Error("socket closed")),
-      true,
-      null,
-      { kind: "failed", committed: "unknown" },
+      "withdrawn in the lane",
+      AsyncResult.success(false),
+      { kind: "unsent", reason: { kind: "failed" } },
     ],
     [
       "the server's spoken refusal",
-      failure(refusal),
-      true,
-      null,
-      { kind: "refused", reason: "request-pending" },
+      failure(dispatchError("request-pending")),
+      { kind: "unsent", reason: { kind: "refused", refusal: "request-pending" } },
+    ],
+    // Each can follow a commit, so the send may be on the thread.
+    ["a rejected dispatch", failure(dispatchError()), { kind: "uncertain" }],
+    [
+      "a refused authorization",
+      failure(
+        new EnvironmentAuthorizationError({
+          message: "Not allowed",
+          requiredScope: AuthOrchestrationOperateScope,
+        }),
+      ),
+      { kind: "uncertain" },
     ],
     [
-      "a session replaced before the frame",
-      failure(new SpokenSendNotAdmittedError({ reason: "session-replaced" })),
-      false,
-      null,
-      { kind: "failed", committed: "no", cause: "connection-lost" },
+      "the resend giving up",
+      failure(
+        new EnvironmentRpcUnavailableError({ environmentId: "environment-1", message: "Offline" }),
+      ),
+      { kind: "uncertain" },
     ],
-    [
-      "a server without spoken messages",
-      failure(new SpokenSendNotAdmittedError({ reason: "no-spoken-capability" })),
-      false,
-      null,
-      { kind: "refused", reason: "no-spoken-capability" },
-    ],
-    [
-      "an edit open at the frame",
-      failure(new SpokenSendNotAdmittedError({ reason: "withdrawn" })),
-      false,
-      "editing",
-      { kind: "failed", committed: "no", cause: "editing" },
-    ],
-  ] as const)("classify %s by admission", (_label, result, admitted, refused, outcome) => {
-    expect(submitOutcome(result, admitted, refused)).toEqual(outcome);
+    ["a defect", AsyncResult.failure(Cause.die(new Error("boom"))), { kind: "uncertain" }],
+  ] as const)("classify %s", (_label, result, outcome) => {
+    expect(submitOutcome(result as Parameters<typeof submitOutcome>[0])).toEqual(outcome);
   });
 });

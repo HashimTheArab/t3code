@@ -193,7 +193,7 @@ const messageIds = (threadId: ThreadId) =>
 
 it.layer(layerTest)("spoken messages and pending requests", (it) => {
   it.effect.each(["thread", "child"] as const)(
-    "refuses a spoken send while the %s asks the user, recording nothing",
+    "refuses a spoken send while the %s asks the user, recording only the refusal",
     (where) =>
       Effect.gen(function* () {
         const threadId = ThreadId.make(`thread:spoken-refused:${where}`);
@@ -213,10 +213,19 @@ it.layer(layerTest)("spoken messages and pending requests", (it) => {
         ]);
 
         if (where === "thread") {
-          // No receipt was recorded, so the same send goes through once the request is answered.
+          // A resend whose refusal was lost stays refused once the request is answered.
           yield* openApproval(threadId, where, "resolved");
-          yield* send(threadId, "spoken", { spoken: true });
-          assert.include(yield* messageIds(threadId), MessageId.make(`message:${threadId}:spoken`));
+          const resent = yield* send(threadId, "spoken", { spoken: true }).pipe(Effect.flip);
+          assert.equal(resent._tag, "OrchestratorSpokenMessageRefusedError");
+          assert.notInclude(
+            yield* messageIds(threadId),
+            MessageId.make(`message:${threadId}:spoken`),
+          );
+          yield* send(threadId, "spoken-fresh", { spoken: true });
+          assert.include(
+            yield* messageIds(threadId),
+            MessageId.make(`message:${threadId}:spoken-fresh`),
+          );
         }
       }),
   );

@@ -1,25 +1,21 @@
-import {
-  SpokenSendNotAdmittedError,
-  type StartThreadTurnInput,
-} from "@t3tools/client-runtime/operations";
-import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
+import type { StartThreadTurnInput } from "@t3tools/client-runtime/operations";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 import {
   type AtomCommandResult,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  SpokenAdmission,
-  SpokenSubmit,
-  SpokenSubmitOutcome,
-} from "@t3tools/client-runtime/voice-conversation";
+import type { SpokenSubmit, SpokenSubmitOutcome } from "@t3tools/client-runtime/voice-conversation";
 import { OrchestrationV2DispatchCommandError } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
-/** The command for one spoken message: the thread's own modes, no model, never resent. */
+/**
+ * The command for one spoken message: the thread's own modes, no model. Resent after a lost
+ * socket like a typed send; the server turns a steer that would restart or cut a tool into a queue.
+ */
 export function spokenTurnInput(
   thread: Pick<ThreadStructure["thread"], "runtimeMode" | "interactionMode">,
   send: SpokenSubmit,
+  followUpBehavior: "queue" | "steer",
 ): StartThreadTurnInput {
   return {
     threadId: send.threadId,
@@ -33,35 +29,20 @@ export function spokenTurnInput(
     },
     runtimeMode: thread.runtimeMode,
     interactionMode: thread.interactionMode,
-    dispatchMode: send.dispatchMode,
-    resendAfterSocketLoss: false,
+    dispatchMode: followUpBehavior === "queue" ? "queue" : "auto",
   };
 }
 
 const isDispatchError = Schema.is(OrchestrationV2DispatchCommandError);
-const isNotAdmitted = Schema.is(SpokenSendNotAdmittedError);
-const isUnavailable = Schema.is(EnvironmentRpcUnavailableError);
 
-// Before admission nothing was sent, so a failure is unsent with its cause; after it, only a
-// refusal proves the command did not commit.
-export function submitOutcome(
-  result: AtomCommandResult<unknown, unknown>,
-  admitted: boolean,
-  refusal: SpokenAdmission,
-): SpokenSubmitOutcome {
-  if (result._tag === "Success") return { kind: "sent" };
+// Once the frame left, it may have committed: only the server's refusal proves it did not.
+// `false` is speech withdrawn in the lane, whose outcome the ledger ignores.
+export function submitOutcome(result: AtomCommandResult<boolean, unknown>): SpokenSubmitOutcome {
+  if (result._tag === "Success") {
+    return result.value ? { kind: "sent" } : { kind: "unsent", reason: { kind: "failed" } };
+  }
   const error = squashAtomCommandFailure(result);
-  if (admitted) {
-    return isDispatchError(error) && error.refusal !== undefined
-      ? { kind: "refused", reason: error.refusal }
-      : { kind: "failed", committed: "unknown" };
-  }
-  if (refusal !== null && refusal !== "withdrawn") {
-    return { kind: "failed", committed: "no", cause: refusal };
-  }
-  const reason = isNotAdmitted(error) ? error.reason : null;
-  if (reason === "no-spoken-capability") return { kind: "refused", reason };
-  return reason === "session-replaced" || isUnavailable(error)
-    ? { kind: "failed", committed: "no", cause: "connection-lost" }
-    : { kind: "failed", committed: "no" };
+  return isDispatchError(error) && error.refusal !== undefined
+    ? { kind: "unsent", reason: { kind: "refused", refusal: error.refusal } }
+    : { kind: "uncertain" };
 }

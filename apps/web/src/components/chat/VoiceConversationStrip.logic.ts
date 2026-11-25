@@ -20,7 +20,6 @@ export type VoiceStripPhase =
         | "request"
         | "editing"
         | "background"
-        | "send-unknown"
         | "sending"
         | "working"
         | "listening";
@@ -43,7 +42,7 @@ export function voiceStripPhase(state: ConversationState, working: boolean): Voi
   }
   // Half-duplex capture stays closed through cues and the echo tail, not just a spoken reply.
   if (state.speech.speaking || state.gate.includes("playback")) return { kind: "speaking" };
-  for (const reason of ["request", "editing", "background", "send-unknown"] as const) {
+  for (const reason of ["request", "editing", "background"] as const) {
     if (state.gate.includes(reason)) return { kind: reason };
   }
   if (status.kind === "sending") return { kind: "sending" };
@@ -58,13 +57,13 @@ export function voiceCaptureClosed(state: ConversationState | null): boolean {
 }
 
 export type SpokenDelivery =
-  | { readonly kind: "sending" | "unknown" | "sent" | "queued" }
+  | { readonly kind: "sending" | "uncertain" | "sent" | "queued" }
   | { readonly kind: "unsent"; readonly reason: SpokenRecoveryReason };
 
 export function spokenItemDelivery(item: SpokenSendItem): SpokenDelivery {
   if (item.status === "unsent")
     return { kind: "unsent", reason: item.reason ?? { kind: "failed" } };
-  return { kind: item.status === "unknown" ? "unknown" : "sending" };
+  return { kind: item.status === "uncertain" ? "uncertain" : "sending" };
 }
 
 /** The newest voice message, and the confirmed-send count when the ledger last held it. */

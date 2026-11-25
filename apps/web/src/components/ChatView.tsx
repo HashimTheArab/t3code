@@ -2010,6 +2010,7 @@ export default function ChatView(props: ChatViewProps) {
     background: backgroundThread,
     editing: queuedRunEdit.isEditing,
     readEditing: () => hasOpenQueuedRunEdit(routeThreadRef),
+    acknowledged: serverAcknowledgedUserMessageIds,
   });
   const canInterruptRunningThread =
     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);

@@ -34,9 +34,9 @@ describe("voiceStripPhase", () => {
       [state({ speech: speaking, gate: ["request"] }), true, { kind: "speaking" }],
       // A cue or the echo tail closes half-duplex capture without a spoken reply.
       [state({ gate: ["playback"] }), false, { kind: "speaking" }],
-      [state({ gate: ["send-unknown", "request"] }), true, { kind: "request" }],
-      [state({ gate: ["editing"] }), false, { kind: "editing" }],
-      [state({ gate: ["send-unknown"] }), false, { kind: "send-unknown" }],
+      [state({ gate: ["editing", "request"] }), true, { kind: "request" }],
+      [state({ gate: ["background", "editing"] }), false, { kind: "editing" }],
+      [state({ gate: ["background"] }), false, { kind: "background" }],
       [state({ status: { kind: "sending" } }), true, { kind: "sending" }],
       [state({}), true, { kind: "working" }],
       [state({}), false, { kind: "listening" }],
@@ -107,24 +107,24 @@ describe("the last voice message", () => {
     expect(lastSpokenDelivery(last, [], [])).toBeNull();
   });
 
-  it("never turns sent when an earlier unknown send confirms after it was moved", () => {
-    const unknown = item("a", "unknown");
+  it("never turns sent when an earlier send confirms after it was moved", () => {
+    const inFlight = item("a");
     const withdrawn = item("b", "unsent");
-    let last = followLastSpoken(null, [unknown, withdrawn], 4);
-    last = followLastSpoken(last, [unknown], 4); // Move to composer takes b
-    last = followLastSpoken(last, [], 5); // reconcile commits a
+    let last = followLastSpoken(null, [inFlight, withdrawn], 4);
+    last = followLastSpoken(last, [inFlight], 4); // Move to composer takes b
+    last = followLastSpoken(last, [], 5); // a confirms
     expect(lastSpokenDelivery(last, [], [])).toBeNull();
   });
 
   it("keeps following the newest message when an older one is still held", () => {
-    const unknown = item("a", "unknown");
-    let last = followLastSpoken(null, [unknown], 0);
-    last = followLastSpoken(last, [unknown, item("b")], 0);
+    const uncertain = item("a", "uncertain");
+    let last = followLastSpoken(null, [uncertain], 0);
+    last = followLastSpoken(last, [uncertain, item("b")], 0);
     expect(last?.item.id).toBe("b");
-    // b was confirmed; the older unknown one never becomes the newest again.
-    last = followLastSpoken(last, [unknown], 1);
+    // b was confirmed; the older uncertain one never becomes the newest again.
+    last = followLastSpoken(last, [uncertain], 1);
     expect(last?.item.id).toBe("b");
-    expect(lastSpokenDelivery(last, [unknown], [])).toEqual({ kind: "sent" });
+    expect(lastSpokenDelivery(last, [uncertain], [])).toEqual({ kind: "sent" });
     const refused = item("c", "unsent");
     expect(lastSpokenDelivery(followLastSpoken(last, [refused], 1), [refused], [])).toEqual({
       kind: "unsent",

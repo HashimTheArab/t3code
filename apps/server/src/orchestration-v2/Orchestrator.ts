@@ -16540,6 +16540,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     receipt: CommandReceiptV2,
   ) {
     if (receipt.status === "rejected") {
+      if (command.type === "message.dispatch" && isSpokenMessage(command)) {
+        const refused = new OrchestratorSpokenMessageRefusedError({
+          commandId: command.commandId,
+          threadId: command.threadId,
+          reason: "request-pending",
+        });
+        if (receipt.error === refused.message) return yield* refused;
+      }
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
         commandType: command.type,
@@ -16630,11 +16638,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .hasRequestNeedingUser(command.threadId)
         .pipe(mapDispatchError(command)))
     ) {
-      return yield* new OrchestratorSpokenMessageRefusedError({
+      const refused = new OrchestratorSpokenMessageRefusedError({
         commandId: command.commandId,
         threadId: command.threadId,
         reason: "request-pending",
       });
+      // Recorded, so a resend whose reply was lost stays refused after the request is answered.
+      yield* eventSink
+        .commitRejectedCommand({
+          commandId: command.commandId,
+          threadId: command.threadId,
+          commandType: command.type,
+          rejectedAt: yield* DateTime.now,
+          error: refused.message,
+        })
+        .pipe(mapDispatchError(command));
+      return yield* refused;
     }
 
     // The run-end release can lag behind a new send; start the queue first so the send waits behind it.

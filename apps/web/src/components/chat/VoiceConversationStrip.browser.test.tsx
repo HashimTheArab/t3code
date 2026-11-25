@@ -170,7 +170,7 @@ it("names each state, and each action reaches the conversation", async () => {
     [{ speech: speaking }, true, "Speaking"],
     [{ gate: ["request"] }, true, "Answer on screen"],
     [{ gate: ["editing"] }, false, "Paused while you edit a queued message"],
-    [{ gate: ["send-unknown"] }, false, "A voice message may not have been sent"],
+    [{ gate: ["background"] }, false, "Paused while the thread is in the background"],
     [{ status: { kind: "standby", reason: "idle" } }, false, "Standby after a quiet spell"],
     [{ status: { kind: "standby", reason: "presence" } }, false, "Standby: are you still there?"],
     [{ status: { kind: "muted" } }, false, "Muted"],
@@ -309,13 +309,13 @@ it("shows each voice message's status, with a way out for one that was not sent"
   await expect.element(screen.getByText("Queued", { exact: true })).toBeVisible();
 
   const refused = sendItem("two", "unsent", { kind: "refused", refusal: "request-pending" });
-  const unknown = sendItem("three", "unknown");
-  await screen.rerender(strip({ ...voice, sends: [refused, unknown], sentCount: 1 }, { onMove }));
+  const uncertain = sendItem("three", "uncertain");
+  await screen.rerender(strip({ ...voice, sends: [refused, uncertain], sentCount: 1 }, { onMove }));
   await expect
     .element(screen.getByText("Refused: a request is waiting for your answer"))
     .toBeVisible();
   await expect.element(screen.getByText("May not have been sent")).toBeVisible();
-  // Only a message known unsent can move to the composer; an unknown one may still arrive.
+  // Only a message known unsent can move to the composer; an uncertain one may be on the thread.
   const moves = screen.getByRole("button", { name: "Move to composer" });
   await expect.element(moves).toBeVisible();
   expect(moves.elements()).toHaveLength(1);
@@ -466,8 +466,8 @@ it("keeps a send that needs a decision, with its way out, after the conversation
   await expect.element(page.getByText("Voice messages")).not.toBeInTheDocument();
 
   const refused = sendItem("two", "unsent", { kind: "refused", refusal: "request-pending" });
-  const unknown = sendItem("three", "unknown");
-  await screen.rerender(strip({ ...voice, sends: [refused, unknown] }, { onMove }));
+  const uncertain = sendItem("three", "uncertain");
+  await screen.rerender(strip({ ...voice, sends: [refused, uncertain] }, { onMove }));
   await expect.element(screen.getByText("Voice messages")).toBeVisible();
   await expect.element(screen.getByText("May not have been sent")).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Move to composer" }));

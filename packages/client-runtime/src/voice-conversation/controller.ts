@@ -1,13 +1,11 @@
 import type { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 
-import {
-  type ConversationThreadView,
-  type SpokenAdmission,
-  type SpokenSendLedger,
-  type SpokenSlot,
-  type SpokenSubmit,
-  type SpokenSubmitOutcome,
-  spokenDispatchMode,
+import type {
+  ConversationThreadView,
+  SpokenRecoveryReason,
+  SpokenSendLedger,
+  SpokenSubmit,
+  SpokenSubmitOutcome,
 } from "./ledger.ts";
 import type { VoiceThreadEvent } from "./events.ts";
 import type { Onset } from "./onset.ts";
@@ -109,11 +107,7 @@ export interface Utterance {
 }
 
 // "playback" closes only hands-free capture: our audio or its echo tail in half-duplex.
-export type ConversationGateReason =
-  | "request"
-  | "send-unknown"
-  | "playback"
-  | ConversationSuspension;
+export type ConversationGateReason = "request" | "playback" | ConversationSuspension;
 /** Capture closes while one holds and reopens when it lifts, with no Resume. */
 export type ConversationSuspension = "editing" | "background";
 export type UtteranceDropReason = "empty" | "cancel-phrase" | "hallucination" | "too-short";
@@ -160,8 +154,8 @@ export interface ConversationControllerDeps {
     open(start: UtteranceStart, listener: UtteranceListener): Utterance;
   };
   readonly ledger: SpokenSendLedger;
-  /** Sends one spoken message; `admit` is the last check before its frame and gates nothing else. */
-  submit(input: SpokenSubmit, admit: () => SpokenAdmission): Promise<SpokenSubmitOutcome>;
+  /** `ready()` runs right before the frame is written; false sends nothing. */
+  submit(input: SpokenSubmit, ready: () => boolean): Promise<SpokenSubmitOutcome>;
   readonly speech: SpeechDeps;
   ids(): { readonly messageId: MessageId; readonly commandId: CommandId };
   now(): number; // monotonic, the clock capture stamps `at` with
@@ -219,7 +213,7 @@ export interface ConversationController {
 
 interface Current {
   readonly mode: "hands-free" | "held";
-  readonly slot: SpokenSlot;
+  withheld: SpokenRecoveryReason | null; // joins the ledger unsent: a request or a failed send meanwhile
   utterance: Utterance | null;
   stage: "hearing" | "transcribing";
   heard: boolean;
@@ -302,7 +296,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
 
   const gateReasons = (): ConversationGateReason[] => [
     ...(requestOpen ? (["request"] as const) : []),
-    ...(ledger.hasUnknown(threadId) ? (["send-unknown"] as const) : []),
     ...suspended,
   ];
   const show = (kind: NonNullable<ConversationState["notice"]>["kind"]) => {
@@ -312,9 +305,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   const held = () =>
     phase.kind === "paused" &&
     (phase.reason === "connection-lost" || phase.reason === "transcription-lost");
-  // Read at the instant before a send's frame. Stop, a lost connection and an edit already
-  // withdrew what was not admitted; the binding refuses on its live connection and edit.
-  const blocked = (): SpokenAdmission => (ended() ? "withdrawn" : requestOpen ? "request" : null);
   const listening = () => session !== null && !muted && gateReasons().length === 0;
   const echoGated = () => !headphones && (speech.playing || echoTail !== null);
   const handsFree = () => listening() && phase.kind === "open" && !echoGated();
@@ -331,7 +321,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     !view.running &&
     !speech.playing &&
     !requestOpen &&
-    ledger.items(threadId).every((item) => item.status === "unsent");
+    ledger.items(threadId).every((item) => item.status === "unsent" || item.status === "uncertain");
 
   // Fires once `ms` passed since `since()`, with one timer however often `since` moves.
   function watch(ms: number, since: () => number, fire: () => void): () => void {
@@ -438,7 +428,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     if (cancel) entry.utterance?.cancel();
     release(); // before the ledger's change can re-arm
     if (didntCatch) show("didnt-catch-that");
-    entry.slot.drop();
     sync();
   }
 
@@ -491,25 +480,14 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
             })
           ? "hallucination"
           : null;
-    if (reason) {
-      entry.slot.drop();
-      show(reason);
-    } else {
+    if (reason) show(reason);
+    else {
       const ids = deps.ids();
-      entry.slot.send({
+      ledger.send(threadId, {
         text,
-        ...ids,
-        submit: (admit) =>
-          deps.submit(
-            {
-              threadId,
-              text,
-              ...ids,
-              context: { spoken: true },
-              dispatchMode: spokenDispatchMode(view),
-            },
-            () => blocked() ?? admit(),
-          ),
+        messageId: ids.messageId,
+        submit: (ready) => deps.submit({ threadId, text, ...ids }, ready),
+        ...(entry.withheld === null ? {} : { withheld: entry.withheld }),
       });
       if (entry.mode === "hands-free" && ++sends >= PRESENCE_SENDS) {
         return shut({ kind: "standby", reason: "presence" });
@@ -540,7 +518,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     });
     const entry: Current = {
       mode,
-      slot: ledger.begin(threadId),
+      withheld: null,
       utterance: null,
       stage: "hearing",
       heard: mode === "held",
@@ -678,7 +656,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   function setRequest(open: boolean) {
     if (open === requestOpen) return;
     requestOpen = open;
-    if (open) ledger.withdraw(threadId);
+    if (open) {
+      ledger.withdraw(threadId);
+      if (current) current.withheld ??= { kind: "request" };
+    }
     sync();
   }
 
@@ -703,7 +684,9 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
   };
 
-  function ledgerChanged() {
+  // Only the open utterance can follow a send that failed meanwhile; waiting ones the ledger marked.
+  function ledgerChanged(failed: ThreadId | null) {
+    if (failed === threadId && current) current.withheld ??= { kind: "preceding-unsent" };
     for (const total = ledger.sent(threadId); sentSeen < total; sentSeen++) speech.sent();
     sync();
   }
@@ -717,16 +700,13 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   void openMic();
   const unsubscribe = ledger.subscribe(ledgerChanged);
   if (requestOpen) ledger.withdraw(threadId);
-  if (view.live) ledger.confirmSent(threadId, view.hasMessage);
   sync();
 
   return {
     updateThread(next) {
       if (ended()) return;
       view = next;
-      // Before confirming: a confirmed send must not pump a follower past a new request.
       setRequest(next.pendingRequest);
-      if (next.live) ledger.confirmSent(threadId, next.hasMessage);
       sync();
     },
     request(open) {

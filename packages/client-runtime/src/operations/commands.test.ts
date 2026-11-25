@@ -40,7 +40,6 @@ import {
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import { EnvironmentRpcRequestObserver } from "../rpc/client.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
@@ -81,7 +80,6 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
-  readonly spokenMessages?: boolean;
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -130,7 +128,6 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         capabilities: {
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
-          ...(input.spokenMessages === true ? { spokenMessages: true } : {}),
         },
       },
     } as never),
@@ -1024,11 +1021,8 @@ describe("V2 environment commands", () => {
   );
 });
 
-describe("pinned spoken sends", () => {
-  const spokenInput = (
-    session: RpcSession.RpcSession,
-    admit: () => boolean = () => true,
-  ): StartThreadTurnInput => ({
+describe("spoken sends", () => {
+  const spokenInput: StartThreadTurnInput = {
     commandId: CommandId.make("command-spoken"),
     threadId: v2ThreadId,
     message: {
@@ -1040,118 +1034,58 @@ describe("pinned spoken sends", () => {
     },
     runtimeMode: "full-access",
     interactionMode: "default",
-    dispatchMode: "queue",
-    resendAfterSocketLoss: false,
-    pinned: { session, admit },
-  });
+  };
 
-  it.effect("dispatches once on its session and is never resent after a lost socket", () =>
+  // The replacement replays a known command id from its receipt, as the server does.
+  it.effect("is resent with the same command id after a lost socket and committed once", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
-      const supervisor = yield* makeSupervisor({ commands, projects: [], spokenMessages: true });
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
       const healthy = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
-      const lost: RpcSession.RpcSession = {
+      const committed = new Set<string>();
+      const replacement: RpcSession.RpcSession = {
+        ...healthy,
+        client: {
+          ...healthy.client,
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+            Effect.sync(() => {
+              commands.push(command);
+              committed.add(command.commandId);
+              return { sequence: committed.size };
+            }),
+        } as unknown as WsRpcProtocolClient,
+      };
+      const frameWritten = yield* Deferred.make<void>();
+      const dropping: RpcSession.RpcSession = {
         ...healthy,
         client: {
           ...healthy.client,
           [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
             Effect.gen(function* () {
               commands.push(command);
-              yield* SubscriptionRef.set(supervisor.session, Option.some(healthy));
-              return yield* new RpcClientError.RpcClientError({
-                reason: new RpcClientError.RpcClientDefect({
-                  message: "socket closed",
-                  cause: new Error("socket closed"),
-                }),
-              });
+              committed.add(command.commandId);
+              yield* SubscriptionRef.set(supervisor.session, Option.none());
+              yield* Deferred.succeed(frameWritten, undefined);
+              return yield* Effect.failCause(Cause.interrupt());
             }),
         } as unknown as WsRpcProtocolClient,
       };
-      yield* SubscriptionRef.set(supervisor.session, Option.some(lost));
+      yield* SubscriptionRef.set(supervisor.session, Option.some(dropping));
 
-      const error = yield* startThreadTurn(spokenInput(lost)).pipe(
+      const sendFiber = yield* startThreadTurn(spokenInput).pipe(
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-        Effect.flip,
-      );
-
-      expect(error._tag).toBe("RpcClientError");
-      expect(commands).toEqual([
-        expect.objectContaining({
-          type: "message.dispatch",
-          commandId: "command-spoken",
-          context: { version: 1, spoken: true, records: [] },
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-        }),
-      ]);
-      expect(commands[0]).not.toHaveProperty("modelSelection");
-    }).pipe(Effect.provide(layerTestRandom)),
-  );
-
-  it.effect.each([
-    {
-      name: "a session without spoken messages",
-      spoken: false,
-      admit: true,
-      replace: false,
-      reason: "no-spoken-capability",
-    },
-    {
-      name: "a socket replaced after the check",
-      spoken: true,
-      admit: true,
-      replace: true,
-      reason: "session-replaced",
-    },
-    {
-      name: "a send withdrawn before the frame",
-      spoken: true,
-      admit: false,
-      replace: false,
-      reason: "withdrawn",
-    },
-  ] as const)("$name dispatches nothing on either session", ({ spoken, admit, replace, reason }) =>
-    Effect.gen(function* () {
-      const commands: OrchestrationV2Command[] = [];
-      const supervisor = yield* makeSupervisor({ commands, projects: [], spokenMessages: spoken });
-      const checked = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
-      const replacementCommands: OrchestrationV2Command[] = [];
-      const replacement = Option.getOrThrow(
-        yield* SubscriptionRef.get(
-          (yield* makeSupervisor({ commands: replacementCommands, projects: [] })).session,
-        ),
-      );
-      // The request observer runs in preflight, after the caller's own checks.
-      const preflight = yield* Deferred.make<void>();
-      const observing = yield* Deferred.make<void>();
-      let observations = 0;
-      let completed = 0;
-      const observer = {
-        observe: () =>
-          Effect.gen(function* () {
-            observations += 1;
-            yield* Deferred.succeed(observing, undefined);
-            yield* Deferred.await(preflight);
-            return Effect.sync(() => {
-              completed += 1;
-            });
-          }),
-      };
-      const sendFiber = yield* startThreadTurn(spokenInput(checked, () => admit)).pipe(
-        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-        Effect.provideService(EnvironmentRpcRequestObserver, observer),
-        Effect.flip,
         Effect.forkChild,
       );
-      yield* Deferred.await(observing);
-      if (replace) yield* SubscriptionRef.set(supervisor.session, Option.some(replacement));
-      yield* Deferred.succeed(preflight, undefined);
-      const error = yield* Fiber.join(sendFiber);
+      yield* Deferred.await(frameWritten);
+      yield* SubscriptionRef.set(supervisor.session, Option.some(replacement));
+      const exit = yield* Fiber.await(sendFiber);
 
-      expect(error).toMatchObject({ _tag: "SpokenSendNotAdmittedError", reason });
-      expect(commands).toEqual([]);
-      expect(replacementCommands).toEqual([]);
-      expect({ observations, completed }).toEqual({ observations: 1, completed: 1 });
+      expect(Exit.isSuccess(exit)).toBe(true);
+      expect(commands.map((command) => command.commandId)).toEqual([
+        "command-spoken",
+        "command-spoken",
+      ]);
+      expect([...committed]).toEqual(["command-spoken"]);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 });

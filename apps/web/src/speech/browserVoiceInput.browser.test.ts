@@ -601,19 +601,11 @@ async function conversation(
   const ledger = createSpokenSendLedger();
   const started = await startConversation({
     threadId: ThreadId.make("thread-voice"),
-    view: {
-      running: false,
-      turns: null,
-      followUpBehavior: "steer",
-      pendingRequest: false,
-      live: true,
-      hasMessage: () => false,
-    },
+    view: { running: false, pendingRequest: false },
     capture,
     utterances,
     ledger,
-    submit: async (input, admit) => {
-      if (admit() !== null) return { kind: "failed", committed: "no" };
+    submit: async (input) => {
       submits.push(input);
       return { kind: "sent" };
     },

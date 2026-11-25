@@ -440,6 +440,15 @@ let pendingDispatches: Array<{
   readonly reply: Deferred.Deferred<never, OrchestrationV2DispatchCommandError>;
 }> = [];
 let pendingAssetUrls: Array<Deferred.Deferred<AssetCreateUrlResult>> = [];
+// Commands whose session dropped while held: the server committed them, so a resend replays.
+let receipts = new Set<string>();
+interface SyncHold {
+  readonly threadId: ThreadId;
+  readonly start: Deferred.Deferred<void>;
+  readonly marker: Deferred.Deferred<void>;
+}
+let syncHold: SyncHold | null = null;
+const syncHolds: SyncHold[] = [];
 let sequence = 1;
 let vcsStatusSubscriber: Queue.Queue<VcsStatusStreamEvent> | null = null;
 // Live config streams: a scenario's config reaches a connection an earlier test opened.
@@ -474,6 +483,7 @@ const handlers: Record<string, (input: never) => unknown> = {
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
     Effect.suspend(() => {
       dispatched.push(command);
+      if (receipts.has(command.commandId)) return Effect.succeed({ sequence });
       if (acceptCommands && !holdCommand(command)) {
         if (command.type !== "thread.fork" || !command.sideChat || shellSubscriber === null)
           return Effect.succeed({ sequence: sequence + 1 });
@@ -537,13 +547,22 @@ const handlers: Record<string, (input: never) => unknown> = {
     threadSubscriptionRequests.push(input.threadId);
     const thread = threads.find((candidate) => candidate.id === input.threadId);
     if (!thread) return Stream.never;
+    const hold = syncHold?.threadId === thread.id ? syncHold : null;
+    if (hold) syncHold = null;
     return subscribe<OrchestrationV2ThreadStreamItem>(
       [
         { kind: "snapshot", snapshotSequence: sequence, projection: projectionOf(thread) },
-        { kind: "synchronized" },
+        ...(hold ? [] : [{ kind: "synchronized" } as const]),
       ],
       (queue) => {
         threadSubscribers.set(thread.id, queue);
+        if (hold) {
+          void Effect.runPromise(
+            Deferred.await(hold.marker).pipe(
+              Effect.andThen(Queue.offer(queue, { kind: "synchronized" })),
+            ),
+          );
+        }
 
         // A replaced subscription closes after its successor registers.
         return () => {
@@ -587,9 +606,12 @@ let closeSession: Deferred.Deferred<never, ConnectionAttemptError> | null = null
 function openSession(): EnvironmentConnectionLease["session"] {
   const closed = Deferred.makeUnsafe<never, ConnectionAttemptError>();
   closeSession = closed;
+  const hold = syncHold;
   return {
     client: client as unknown as WsRpcProtocolClient,
-    initialConfig: Effect.sync(serverConfig),
+    initialConfig: hold
+      ? Deferred.await(hold.start).pipe(Effect.andThen(Effect.sync(serverConfig)))
+      : Effect.sync(serverConfig),
     subscribeServerConfig: subscribeConfig,
     ready: Effect.void,
     probe: Effect.void,
@@ -610,6 +632,11 @@ export async function dropSession(capabilities: Record<string, unknown> = {}): P
     },
   };
   closeSession = null;
+  // Closing the socket interrupts unanswered commands; the server had committed them.
+  for (const { command, reply } of pendingDispatches.splice(0)) {
+    receipts.add(command.commandId);
+    await Effect.runPromise(Deferred.interrupt(reply));
+  }
   // Loaded late: the connection module imports the driver this file stands in for.
   const { ConnectionTransientError } = await import("@t3tools/client-runtime/connection");
   await Effect.runPromise(
@@ -618,6 +645,24 @@ export async function dropSession(capabilities: Record<string, unknown> = {}): P
       new ConnectionTransientError({ reason: "transport", detail: "The socket dropped." }),
     ),
   );
+}
+
+/**
+ * Holds the next session's config, so a thread subscription on it cannot start, and that
+ * subscription's completion marker for `threadId`, until each is released.
+ */
+export function holdThreadSync(threadId: ThreadId) {
+  const hold: SyncHold = {
+    threadId,
+    start: Deferred.makeUnsafe<void>(),
+    marker: Deferred.makeUnsafe<void>(),
+  };
+  syncHold = hold;
+  syncHolds.push(hold);
+  return {
+    releaseStart: () => Effect.runPromise(Deferred.succeed(hold.start, undefined)),
+    releaseMarker: () => Effect.runPromise(Deferred.succeed(hold.marker, undefined)),
+  };
 }
 
 /** Stands in for client-runtime's ConnectionDriver: every connection opens a fresh session. */
@@ -711,6 +756,13 @@ export function installFakeEnvironment(
       holdCommand = () => false;
       pendingDispatches = [];
       pendingAssetUrls = [];
+      receipts = new Set();
+      // The connection outlives the test, so a held session must not stay held.
+      for (const hold of syncHolds.splice(0)) {
+        Deferred.doneUnsafe(hold.start, Effect.void);
+        Deferred.doneUnsafe(hold.marker, Effect.void);
+      }
+      syncHold = null;
     },
   };
 }
