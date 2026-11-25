@@ -240,8 +240,8 @@ export function createThreadEventReducer(): ThreadEventReducer {
         for (const run of after.runs) {
           if (!inPlay(run.id)) continue;
           const old = runs.get(run.id);
-          // A queued message removed is not a stopped run; one still preparing or starting is.
-          const dequeued = old === undefined ? run.startedAt !== null : old.status !== "queued";
+          // A queued message removed is not a stopped run; one that started, or was seen preparing or starting, is.
+          const dequeued = run.startedAt !== null || (old !== undefined && old.status !== "queued");
           if (run.status === "completed") ended.push(...answers(after, run.id));
           else if (
             dequeued &&

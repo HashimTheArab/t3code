@@ -123,6 +123,7 @@ describe("thread events for voice", () => {
       ...t.run("rolled-back", "running"),
       ...t.run("queued-removed", "queued"),
       ...t.run("queued-failed", "queued"),
+      ...t.run("queued-stopped", "queued"),
     ]);
     expect(
       live.step([
@@ -134,6 +135,8 @@ describe("thread events for voice", () => {
         ...t.run("rolled-back", "rolled_back"),
         ...t.run("queued-removed", "cancelled"),
         ...t.run("queued-failed", "failed"),
+        ...t.run("queued-stopped", "running"),
+        ...t.run("queued-stopped", "interrupted"),
         ...t.run("brief", "running"),
         ...t.run("brief", "interrupted"),
       ]),
@@ -143,6 +146,7 @@ describe("thread events for voice", () => {
       { kind: "run-ended", runId: "failed", status: "failed" },
       { kind: "run-ended", runId: "stopped", status: "interrupted" },
       { kind: "run-ended", runId: "cancelled", status: "cancelled" },
+      { kind: "run-ended", runId: "queued-stopped", status: "interrupted" },
       { kind: "run-ended", runId: "brief", status: "interrupted" },
     ]);
   });
