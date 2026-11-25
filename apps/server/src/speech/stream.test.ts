@@ -446,6 +446,38 @@ it.effect("releases the stream when a started client goes silent", () =>
 
 const audio = (value: number) => new Float32Array([value]);
 
+/** An in-memory socket that answers each pull with the next batch and journals sent frames. */
+const scriptedSocket = (
+  script: ReadonlyArray<readonly [string | Uint8Array, ...Array<string | Uint8Array>]>,
+) => {
+  const frames: SpeechStreamEvent[] = [];
+  const closed = Deferred.makeUnsafe<number>();
+  let pulls = 0;
+  const socket = Socket.make({
+    reader: Effect.succeed({
+      pull: Effect.suspend(() => {
+        const batch = script[pulls++];
+        return batch ? Effect.succeed(batch) : Effect.never;
+      }),
+      upgrade: () => Effect.void,
+    }),
+    writer: Effect.succeed({
+      write: (chunk: string | Uint8Array | Socket.CloseEvent) => {
+        if (Socket.isCloseEvent(chunk))
+          return Deferred.succeed(closed, chunk.code).pipe(Effect.asVoid);
+        return Effect.sync(() => {
+          if (typeof chunk !== "string") return;
+          const event = decodeEvent(chunk);
+          frames.push(event);
+          journal.record(`sent:${event.type}`);
+        });
+      },
+      writeAll: () => Effect.void,
+    }),
+  });
+  return { socket, frames, closed };
+};
+
 const modelStore = Layer.succeed(
   SpeechModelStore.SpeechModelStore,
   SpeechModelStore.SpeechModelStore.of({
@@ -463,8 +495,10 @@ const speechLayer = Layer.effect(
   SpeechService.SpeechService,
   Effect.gen(function* () {
     const speech = yield* SpeechService.SpeechService;
+    let starts = 0;
     const milestones = <A, E, R>(start: Effect.Effect<A, E, R>) =>
       Effect.gen(function* () {
+        journal.mark(`start:${++starts}`);
         yield* Effect.addFinalizer(() => Effect.sync(() => journal.record("released")));
         const stream = yield* start;
         yield* Effect.addFinalizer(() =>
@@ -709,27 +743,21 @@ it.live("releases a failed stream before reporting its error", () =>
 it.live.each([
   { case: "dictation", endpointing: false, cloud: undefined },
   { case: "cloud", endpointing: true, cloud: router },
-])(
-  "refuses a concurrent $case stream as busy and leaves the holder running",
-  ({ endpointing, cloud }) =>
-    withRoute((route) =>
-      Effect.gen(function* () {
-        const session = yield* route.pair;
-        const [urlA, urlB] = [yield* session.url, yield* session.url];
-        const a = route.connect(urlA, endpointing, cloud);
-        expect(yield* wait(a.next())).toMatchObject({ type: "ready" });
-        const b = route.connect(urlB, endpointing, cloud);
-        expect(yield* wait(b.next())).toEqual({
-          type: "error",
-          code: "busy",
-          message: "Speech transcription is busy. Try again in a moment.",
-        });
-        expect((yield* wait(b.closed)).code).toBe(1008);
-        a.socket.send(JSON.stringify({ type: "finish" }));
-        expect(yield* wait(a.next())).toMatchObject({ type: "finished" });
-        expect(vendorFetch).not.toHaveBeenCalled();
-      }),
-    ),
+])("starts a concurrent $case stream once the holder finishes", ({ endpointing, cloud }) =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const session = yield* route.pair;
+      const [urlA, urlB] = [yield* session.url, yield* session.url];
+      const a = route.connect(urlA, endpointing, cloud);
+      expect(yield* wait(a.next())).toMatchObject({ type: "ready" });
+      const b = route.connect(urlB, endpointing, cloud);
+      yield* wait(journal.seen("start:2"));
+      a.socket.send(JSON.stringify({ type: "finish" }));
+      expect(yield* wait(a.next())).toMatchObject({ type: "finished" });
+      expect(yield* wait(b.next())).toMatchObject({ type: "ready" });
+      expect(vendorFetch).not.toHaveBeenCalled();
+    }),
+  ),
 );
 
 it.live("closes a revoked session's stream mid-utterance without processing queued audio", () =>
@@ -762,54 +790,6 @@ it.live("closes a revoked session's stream mid-utterance without processing queu
       yield* wait(journal.seen("released"));
       expect(a.events).toEqual([]);
       expect(native.feed).toHaveBeenCalledOnce();
-      const b = route.connect(yield* other.url);
-      expect(yield* wait(b.next())).toEqual({ type: "ready" });
-    }),
-  ),
-);
-
-it.live("closes a revoked session's socket while stream startup is still cleaning up", () =>
-  withRoute((route) =>
-    Effect.gen(function* () {
-      const [revoked, other] = [yield* route.pair, yield* route.pair];
-      const loaded = route.gate();
-      loadNative.mockImplementationOnce(async () => {
-        journal.mark("loading");
-        await loaded.promise;
-        return native;
-      });
-      const a = route.connect(yield* revoked.url);
-      yield* wait(journal.seen("loading"));
-      yield* route.revoke(revoked.sessionId);
-      yield* wait(a.closed);
-      expect(a.events).toEqual([]);
-      loaded.resolve();
-      yield* wait(journal.seen("released"));
-      const b = route.connect(yield* other.url);
-      expect(yield* wait(b.next())).toEqual({ type: "ready" });
-    }),
-  ),
-);
-
-it.live("closes a revoked session's socket while a failed stream is still releasing", () =>
-  withRoute((route) =>
-    Effect.gen(function* () {
-      const [revoked, other] = [yield* route.pair, yield* route.pair];
-      const disposing = route.gate();
-      native.feed.mockRejectedValueOnce(new Error("engine failed"));
-      native.dispose.mockImplementationOnce(async () => {
-        journal.record("dispose-start");
-        await disposing.promise;
-      });
-      const a = route.connect(yield* revoked.url);
-      expect(yield* wait(a.next())).toEqual({ type: "ready" });
-      a.socket.send(audio(0.25));
-      yield* wait(journal.seen("dispose-start"));
-      yield* route.revoke(revoked.sessionId);
-      yield* wait(a.closed);
-      expect(a.events).toEqual([]);
-      disposing.resolve();
-      yield* wait(journal.seen("released"));
       const b = route.connect(yield* other.url);
       expect(yield* wait(b.next())).toEqual({ type: "ready" });
     }),
@@ -916,121 +896,73 @@ it.live("sends the endpoint and acknowledgements without waiting for a slow engi
   ),
 );
 
-it.live.each([
-  { case: "Silero is unavailable", ready: false, lost: [] },
-  { case: "a Silero feed fails", ready: true, lost: [{ type: "endpointing-lost" }] },
-])("transcribes all buffered raw audio at finish when $case", ({ ready, lost }) =>
-  withRoute((route) =>
+it.effect.each(["fails", "hangs"] as const)(
+  "a Silero feed that %s fails the stream, drops the worker and frees the slot first",
+  (outcome) =>
     Effect.gen(function* () {
-      if (ready) holdVadFeed = () => Promise.reject(new Error("Silero failed"));
-      else
-        vadDownload.mockImplementation(() =>
-          Effect.fail(
-            new PlatformError.PlatformError(
-              new PlatformError.SystemError({
-                _tag: "NotFound",
-                module: "FileSystem",
-                method: "open",
-              }),
-            ),
-          ),
-        );
-      const session = yield* route.pair;
-      const a = route.connect(yield* session.url, true);
-      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: ready });
-      a.socket.send(speech);
-      a.socket.send(endpointChunk);
-      a.socket.send(JSON.stringify({ type: "finish" }));
-      const events = [];
-      for (let index = 0; index < lost.length + 3; index++) events.push(yield* wait(a.next()));
-      expect(events).toEqual([
-        ...lost,
-        { type: "update", revision: 1, text: null },
-        { type: "update", revision: 2, text: null },
-        { type: "finished", text: "utterance" },
+      const called = Promise.withResolvers<void>();
+      holdVadFeed = () => {
+        called.resolve();
+        return outcome === "fails"
+          ? Promise.reject(new Error("Silero failed"))
+          : new Promise(() => {});
+      };
+      const a = scriptedSocket([
+        [
+          JSON.stringify({
+            type: "start",
+            options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+            endpointing: true,
+          }),
+        ],
+        [new Uint8Array(speech.buffer), JSON.stringify({ type: "finish" })],
       ]);
-      expect(transcribed()).toEqual([{ pcm: joined(speech, endpointChunk), vadPath: undefined }]);
-      if (ready) expect(vadWorkers[0]?.dispose).toHaveBeenCalledOnce();
-    }),
-  ),
+      yield* runSpeechSocket(a.socket, yield* SpeechService.SpeechService, unusedCloud).pipe(
+        Effect.scoped,
+        Effect.forkChild,
+      );
+      yield* Effect.promise(() => called.promise);
+      if (outcome === "hangs") yield* TestClock.adjust("2 seconds");
+      expect(yield* Deferred.await(a.closed)).toBe(1008);
+      expect(a.frames).toEqual([
+        { type: "ready", endpointing: true },
+        { type: "error", message: "Live transcription failed. Please try recording again." },
+      ]);
+      expect(journal.order).toEqual([
+        "sent:ready",
+        "vad-dispose",
+        "releasing",
+        "released",
+        "sent:error",
+      ]);
+      expect(vadWorkers[0]?.dispose).toHaveBeenCalledOnce();
+      expect(native.transcribe).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(speechLayer.pipe(Layer.provide(NodeServices.layer)))),
 );
 
-it.live("transcribes only up to a finish's end sample once Silero is lost", () =>
-  withRoute((route) =>
-    Effect.gen(function* () {
-      holdVadFeed = () => Promise.reject(new Error("Silero failed"));
-      const session = yield* route.pair;
-      const a = route.connect(yield* session.url, true);
-      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
-      a.socket.send(speech);
-      a.socket.send(endpointChunk);
-      a.socket.send(JSON.stringify({ type: "finish", endSample: speech.length + 512 }));
-      const events = [];
-      for (let index = 0; index < 4; index++) events.push(yield* wait(a.next()));
-      expect(events.at(-1)).toEqual({ type: "finished", text: "utterance" });
-      expect(transcribed()).toEqual([{ pcm: joined(speech, samples(512, 0)), vadPath: undefined }]);
-    }),
-  ),
-);
-
-it.effect("drops a Silero request that never settles and finishes over all audio", () =>
+it.effect("refuses a stream as busy once it has waited 2 s for the slot", () =>
   Effect.gen(function* () {
-    const hung = Promise.withResolvers<void>();
-    holdVadFeed = () => {
-      hung.resolve();
-      return new Promise(() => {});
-    };
-    const closed = yield* Deferred.make<void>();
-    const frames: string[] = [];
-    let pulls = 0;
-    const script: ReadonlyArray<readonly [string | Uint8Array, ...Array<string | Uint8Array>]> = [
-      [
-        JSON.stringify({
-          type: "start",
-          options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-          endpointing: true,
-        }),
-      ],
-      [
-        new Uint8Array(speech.buffer),
-        new Uint8Array(endpointChunk.buffer),
-        JSON.stringify({ type: "finish" }),
-      ],
-    ];
-    const socket = Socket.make({
-      reader: Effect.succeed({
-        pull: Effect.suspend(() => {
-          const batch = script[pulls++];
-          return batch ? Effect.succeed(batch) : Effect.never;
-        }),
-        upgrade: () => Effect.void,
-      }),
-      writer: Effect.succeed({
-        write: (chunk: string | Uint8Array | Socket.CloseEvent) =>
-          typeof chunk === "string"
-            ? Effect.sync(() => frames.push(chunk))
-            : Deferred.succeed(closed, undefined).pipe(Effect.asVoid),
-        writeAll: () => Effect.void,
-      }),
-    });
     const speechService = yield* SpeechService.SpeechService;
-    yield* runSpeechSocket(socket, speechService, unusedCloud).pipe(
+    yield* speechService.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS);
+    const b = scriptedSocket([
+      [JSON.stringify({ type: "start", options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS })],
+    ]);
+    yield* runSpeechSocket(b.socket, speechService, unusedCloud).pipe(
       Effect.scoped,
       Effect.forkChild,
     );
-    yield* Effect.promise(() => hung.promise);
-    yield* TestClock.adjust("2 seconds");
-    yield* Deferred.await(closed);
-    expect(frames.map((frame) => JSON.parse(frame))).toEqual([
-      { type: "ready", endpointing: true },
-      { type: "endpointing-lost" },
-      { type: "update", revision: 1, text: null },
-      { type: "update", revision: 2, text: null },
-      { type: "finished", text: "utterance" },
+    yield* TestClock.adjust("1999 millis");
+    expect(b.frames).toEqual([]);
+    yield* TestClock.adjust("1 millis");
+    expect(yield* Deferred.await(b.closed)).toBe(1008);
+    expect(b.frames).toEqual([
+      {
+        type: "error",
+        code: "busy",
+        message: "Speech transcription is busy. Try again in a moment.",
+      },
     ]);
-    expect(vadWorkers[0]?.dispose).toHaveBeenCalledOnce();
-    expect(transcribed()).toEqual([{ pcm: joined(speech, endpointChunk), vadPath: undefined }]);
-  }).pipe(Effect.provide(speechLayer.pipe(Layer.provide(NodeServices.layer)))),
+  }).pipe(Effect.scoped, Effect.provide(speechLayer.pipe(Layer.provide(NodeServices.layer)))),
 );
 
 it.live("lets no audio from a stream closed mid-scoring reach the next stream", () =>
@@ -1218,40 +1150,41 @@ it.live.each([
   ),
 );
 
-it.live("uploads all received audio at finish when Silero is unavailable", () =>
-  withRoute((route) =>
-    Effect.gen(function* () {
-      asrInstalled = false;
-      vadDownload.mockImplementation(() =>
-        Effect.fail(
-          new PlatformError.PlatformError(
-            new PlatformError.SystemError({
-              _tag: "NotFound",
-              module: "FileSystem",
-              method: "open",
-            }),
+it.live.each([
+  { case: "local", cloud: undefined },
+  { case: "cloud", cloud: router },
+])(
+  "no Silero: a $case stream frees the slot, then answers ready without endpointing",
+  ({ cloud }) =>
+    withRoute((route) =>
+      Effect.gen(function* () {
+        vadDownload.mockImplementation(() =>
+          Effect.fail(
+            new PlatformError.PlatformError(
+              new PlatformError.SystemError({
+                _tag: "NotFound",
+                module: "FileSystem",
+                method: "open",
+              }),
+            ),
           ),
-        ),
-      );
-      const session = yield* route.pair;
-      const a = route.connect(yield* session.url, true, router);
-      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: false, cloud: true });
-      a.socket.send(speech);
-      a.socket.send(endpointChunk);
-      a.socket.send(finish);
-      expect(yield* events(a, 3)).toEqual([
-        { type: "update", revision: 1, text: null },
-        { type: "update", revision: 2, text: null },
-        { type: "finished", text: "cloud utterance" },
-      ]);
-      const [upload, ...more] = uploads();
-      expect(more).toEqual([]);
-      expect((yield* uploaded(upload!.init)).audio).toEqual(
-        quantized(joined(speech, endpointChunk)),
-      );
-      expect(loadNative).not.toHaveBeenCalled();
-    }),
-  ),
+        );
+        const session = yield* route.pair;
+        const [urlA, urlB] = [yield* session.url, yield* session.url];
+        const a = route.connect(urlA, true, cloud);
+        const b = Promise.withResolvers<SpeechStreamEvent>();
+        a.socket.addEventListener("message", () => {
+          journal.record("A:ready");
+          void route.connect(urlB, true, cloud).next().then(b.resolve, b.reject);
+        });
+        expect(yield* wait(a.next())).toEqual({ type: "ready" });
+        expect((yield* wait(a.closed)).code).toBe(1000);
+        expect(yield* wait(b.promise)).toEqual({ type: "ready" });
+        expect(journal.order.slice(0, 3)).toEqual(["releasing", "released", "A:ready"]);
+        expect(uploads()).toEqual([]);
+        expect(loadNative).not.toHaveBeenCalled();
+      }),
+    ),
 );
 
 it.live("fails a cloud stream without a saved key as batch transcription does", () =>

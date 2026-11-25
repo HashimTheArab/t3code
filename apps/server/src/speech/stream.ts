@@ -61,13 +61,14 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
     yield* send({ type: "error", message, ...(code ? { code } : {}) });
     yield* writer.write(new Socket.CloseEvent(1008, "Speech stream ended"));
   });
-  const finished = Effect.fn("speech.finishSocket")(function* (text: string) {
+  const end = Effect.fn("speech.endSocket")(function* (event: SpeechStreamEvent) {
     if (ended) return;
     ended = true;
     yield* release;
-    yield* send({ type: "finished", text });
+    yield* send(event);
     yield* writer.write(new Socket.CloseEvent(1000));
   });
+  const finished = (text: string) => end({ type: "finished", text });
   const answer = (
     effect: Effect.Effect<
       void,
@@ -123,7 +124,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
           if (stream || conversation) return yield* fail("Speech stream already started.");
           if (command.endpointing) {
             const { options, cloud: vendor } = command;
-            conversation = yield* speech
+            const started = yield* speech
               .startEndpointingStream(
                 options,
                 vendor &&
@@ -136,10 +137,13 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
                     )),
               )
               .pipe(Scope.provide(streamScope));
+            // Without Silero the client records the utterance itself, so the slot is freed first.
+            if (!started) return yield* end({ type: "ready" });
+            conversation = started;
             cloudStream = vendor !== undefined;
             yield* send({
               type: "ready",
-              endpointing: conversation.endpointing,
+              endpointing: true,
               ...(cloudStream ? { cloud: true as const } : {}),
             });
             return;

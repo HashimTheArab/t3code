@@ -153,15 +153,8 @@ export type UtteranceTranscriber = (
 
 /** Conversation-mode stream: Silero scores audio as it arrives; ASR runs once, in `finish`. */
 export type EndpointingStream = {
-  /** False when Silero could not start; the stream still buffers and transcribes at finish. */
-  readonly endpointing: boolean;
   /** Events to send before this chunk's acknowledgement; audio after an endpoint or no-speech is discarded. */
-  readonly feed: (
-    pcm: Uint8Array,
-  ) => Effect.Effect<
-    ReadonlyArray<EndpointerEvent | { readonly type: "endpointing-lost" }>,
-    SpeechError
-  >;
+  readonly feed: (pcm: Uint8Array) => Effect.Effect<ReadonlyArray<EndpointerEvent>, SpeechError>;
   /** Transcribes audio up to the endpoint and `endSample`, or everything received without them. */
   readonly finish: (
     endSample?: number,
@@ -189,11 +182,14 @@ export class SpeechService extends Context.Service<
     readonly startStream: (
       options: SpeechTranscriptionOptions,
     ) => Effect.Effect<SpeechStream, SpeechError, Scope.Scope>;
-    /** With `transcribe`, no local speech model is needed or loaded; only Silero runs. */
+    /**
+     * With `transcribe`, no local speech model is needed or loaded; only Silero runs. Undefined
+     * when Silero cannot run here; the caller then releases the scope and the client batches.
+     */
     readonly startEndpointingStream: (
       options: SpeechTranscriptionOptions,
       transcribe?: UtteranceTranscriber,
-    ) => Effect.Effect<EndpointingStream, SpeechError, Scope.Scope>;
+    ) => Effect.Effect<EndpointingStream | undefined, SpeechError, Scope.Scope>;
     readonly updateAcceleration: (
       acceleration: SpeechAcceleration,
     ) => Effect.Effect<EnvironmentSpeechStatus, SpeechError>;
@@ -214,11 +210,12 @@ const UNLOAD_MILLISECONDS: Record<Exclude<SpeechModelUnloadTimeout, "never">, nu
 
 // A VAD request that misses its deadline kills the worker, so a late reply can never reach another stream.
 const VAD_LOAD_DEADLINE = "5 seconds";
-const VAD_RESET_DEADLINE = "1 second";
-const VAD_FEED_DEADLINE = "2 seconds";
+const VAD_CALL_DEADLINE = "2 seconds";
 // A verdict after the 22nd silent frame can no longer extend the pause.
 const TURN_PREDICT_DEADLINE = "1 second";
 const TURN_RETRY_MILLISECONDS = 10 * 60_000;
+// A second recording waits this long for the single slot before it is refused as busy.
+const SLOT_WAIT_MILLISECONDS = 2_000;
 
 const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
@@ -480,26 +477,50 @@ const make = Effect.gen(function* () {
   const attempt = <A>(operation: string, run: (signal: AbortSignal) => Promise<A>) =>
     Effect.tryPromise({ try: run, catch: (cause) => speechError(operation, cause) });
 
+  // Call masked: only the wait for the holder is interruptible, and the take is synchronous,
+  // so a claimed slot always reaches the caller's release. Downloads run for minutes; never waited on.
+  const claimSlot = Effect.fnUntraced(function* (
+    operation: string,
+    restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
+  ) {
+    const deadline = now() + SLOT_WAIT_MILLISECONDS;
+    while (true) {
+      if (closing || downloading) return yield* new SpeechBusyError({ operation });
+      const holder = activeOperation;
+      if (!holder) {
+        const gate = Promise.withResolvers<void>();
+        activeOperation = gate.promise;
+        return gate;
+      }
+      const freed = yield* restore(
+        Effect.promise(() => holder).pipe(Effect.timeoutOption(Math.max(0, deadline - now()))),
+      );
+      if (Option.isNone(freed)) return yield* new SpeechBusyError({ operation });
+    }
+  });
+  const releaseSlot = (gate: PromiseWithResolvers<void>, unloadDelayMs = 0) =>
+    Effect.sync(() => {
+      if (activeOperation === gate.promise) activeOperation = undefined;
+      scheduleUnload(unloadDelayMs);
+      gate.resolve();
+    });
+
   // The busy slot is released by a finalizer, so interrupting the fiber frees it at
   // once instead of waiting for native work that may never settle.
   const exclusive = <A, E, R>(operation: string, effect: Effect.Effect<A, E, R>) =>
     Effect.uninterruptibleMask((restore) =>
-      Effect.suspend<A, E | SpeechBusyError, R>(() => {
-        if (closing || operationBusy()) return Effect.fail(new SpeechBusyError({ operation }));
-        const gate = Promise.withResolvers<void>();
-        activeOperation = gate.promise;
-        return restore(effect).pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              if (activeOperation === gate.promise) activeOperation = undefined;
-              scheduleUnload(
+      claimSlot(operation, restore).pipe(
+        Effect.flatMap((gate) =>
+          restore(effect).pipe(
+            Effect.ensuring(
+              releaseSlot(
+                gate,
                 operation === "model preparation" ? MAX_SPEECH_DURATION_SECONDS * 1000 : 0,
-              );
-              gate.resolve();
-            }),
+              ),
+            ),
           ),
-        );
-      }),
+        ),
+      ),
     );
 
   const readSettings = (operation: string) =>
@@ -547,7 +568,6 @@ const make = Effect.gen(function* () {
       supportsStreaming: definition.supportsStreaming,
       supportsBufferedStreaming: true,
       supportsModelLinking: true,
-      supportsCloudStreaming: true,
       supportsTranslation: definition.supportsTranslation,
       languages: definition.languages,
       supportsLanguageDetection: definition.supportsLanguageDetection,
@@ -630,31 +650,29 @@ const make = Effect.gen(function* () {
     ).trim();
   };
 
-  const prepareModel = readSettings("model preparation").pipe(
-    Effect.flatMap((settings) =>
-      exclusive(
-        "model preparation",
-        requireSupported.pipe(
-          Effect.andThen(installedModelPath(selectedModel(settings))),
-          Effect.flatMap((modelPath) =>
-            attempt("model preparation", (signal) =>
-              loadModel(
-                modelPath,
-                selectedModel(settings),
-                AbortSignal.any([signal, lifetime.signal]),
-                settings.speechAcceleration,
-              ),
-            ).pipe(
-              Effect.timeout("2 minutes"),
-              Effect.catchTags({
-                TimeoutError: (cause) =>
-                  Effect.fail(new SpeechOperationError({ operation: "model preparation", cause })),
-              }),
-            ),
-          ),
+  // Settings are read inside the slot: a waiter must not load a model removed while it waited.
+  const prepareModel = exclusive(
+    "model preparation",
+    Effect.gen(function* () {
+      yield* requireSupported;
+      const settings = yield* readSettings("model preparation");
+      const definition = selectedModel(settings);
+      const modelPath = yield* installedModelPath(definition);
+      yield* attempt("model preparation", (signal) =>
+        loadModel(
+          modelPath,
+          definition,
+          AbortSignal.any([signal, lifetime.signal]),
+          settings.speechAcceleration,
         ),
-      ),
-    ),
+      ).pipe(
+        Effect.timeout("2 minutes"),
+        Effect.catchTags({
+          TimeoutError: (cause) =>
+            Effect.fail(new SpeechOperationError({ operation: "model preparation", cause })),
+        }),
+      );
+    }),
   );
 
   const silenceModelPath = Effect.fn("SpeechService.silenceModelPath")(function* (
@@ -667,12 +685,11 @@ const make = Effect.gen(function* () {
     return yield* acquireSilenceModel("recording");
   });
 
-  // The batch path; callers hold the slot. Without `silero` the engine gets raw audio.
+  // The batch path; callers hold the slot.
   const transcribePcm = Effect.fnUntraced(function* (
     pcm: Float32Array,
     options: SpeechTranscriptionOptions,
     settings: SettingsSnapshot,
-    silero = true,
   ) {
     activeTranscriptions += 1;
     return yield* Effect.gen(function* () {
@@ -691,7 +708,7 @@ const make = Effect.gen(function* () {
           ),
         catch: (cause) => speechError("model preparation", cause),
       });
-      const vadPath = silero ? yield* silenceModelPath(loaded, options, false) : undefined;
+      const vadPath = yield* silenceModelPath(loaded, options, false);
       const dictionary = normalizeSpeechCustomWords(options.speechCustomWords);
       const customWords = dictionary.map(({ term }) => term);
       const recognitionWords = speechRecognitionWords(options.speechHints, customWords);
@@ -760,11 +777,11 @@ const make = Effect.gen(function* () {
 
   const transcribe: SpeechService["Service"]["transcribe"] = Effect.fn("SpeechService.transcribe")(
     function* (pcmBytes, options) {
-      const settings = yield* readSettings("transcription");
       return yield* exclusive(
         "transcription",
         Effect.gen(function* () {
           yield* requireSupported;
+          const settings = yield* readSettings("transcription");
           const pcm = yield* Effect.try({
             try: () => decodeSpeechPcm(pcmBytes),
             catch: (cause) => speechError("transcription", cause),
@@ -777,22 +794,12 @@ const make = Effect.gen(function* () {
   );
 
   // Holds the single native slot until the stream scope closes.
-  const holdSlot = (operation: string) => {
-    const released = Promise.withResolvers<void>();
-    return Effect.acquireRelease(
-      Effect.suspend(() => {
-        if (closing || operationBusy()) return Effect.fail(new SpeechBusyError({ operation }));
-        activeOperation = released.promise;
-        return Effect.void;
-      }),
-      () =>
-        Effect.sync(() => {
-          if (activeOperation === released.promise) activeOperation = undefined;
-          scheduleUnload();
-          released.resolve();
-        }),
+  const holdSlot = (operation: string) =>
+    Effect.uninterruptibleMask((restore) =>
+      claimSlot(operation, restore).pipe(
+        Effect.flatMap((gate) => Effect.addFinalizer(() => releaseSlot(gate))),
+      ),
     );
-  };
 
   // Stream setup shares the public startStream span.
   const openStream = Effect.fnUntraced(function* (options: SpeechTranscriptionOptions) {
@@ -1017,7 +1024,7 @@ const make = Effect.gen(function* () {
     const cached = vad;
     if (
       cached &&
-      Option.isSome(yield* workerCall(dropVad, cached, (v) => v.reset(), VAD_RESET_DEADLINE))
+      Option.isSome(yield* workerCall(dropVad, cached, (v) => v.reset(), VAD_CALL_DEADLINE))
     )
       return cached;
     const fresh = yield* loadVad(path);
@@ -1099,25 +1106,18 @@ const make = Effect.gen(function* () {
     options: SpeechTranscriptionOptions,
     transcribe: UtteranceTranscriber | undefined,
   ) {
-    yield* requireSupported;
+    if (unsupportedReason) return undefined;
     yield* holdSlot("streaming transcription");
     let utterance = transcribe;
     if (!utterance) {
       const settings = yield* readSettings("streaming transcription");
       yield* installedModelPath(selectedModel(settings));
-      // A Silero failure in this stream must not repeat inside the batch engine.
-      utterance = (pcm) => transcribePcm(pcm, options, settings, session !== undefined);
+      utterance = (pcm) => transcribePcm(pcm, options, settings);
     }
-    let session = yield* acquireVadSession();
-    if (session) yield* prepareTurn;
+    const session = yield* acquireVadSession();
+    if (!session) return undefined;
+    yield* prepareTurn;
     const streamScope = yield* Effect.scope;
-    let scoring: LoadedVad | undefined;
-    // Work still running when the stream closes must not outlive it into the next stream.
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        if (scoring) dropVad(scoring);
-      }),
-    );
     const endpointer = createEndpointer();
     const received: Float32Array[] = [];
     let byteLength = 0;
@@ -1134,7 +1134,6 @@ const make = Effect.gen(function* () {
       return pcm;
     };
     const stream: EndpointingStream = {
-      endpointing: session !== undefined,
       feed: Effect.fnUntraced(function* (bytes) {
         if (cutoff !== undefined) return [];
         if (byteLength + bytes.byteLength > MAX_SPEECH_BYTES)
@@ -1148,22 +1147,19 @@ const make = Effect.gen(function* () {
         });
         byteLength += bytes.byteLength;
         received.push(pcm);
-        const target = session;
-        if (!target || endpointer.done) return [];
-        scoring = target;
+        if (endpointer.done) return [];
+        // The worker is already dropped; the client says it was not sent and the user repeats it.
         const probabilities = yield* workerCall(
           dropVad,
-          target,
+          session,
           (v) => v.feed(pcm),
-          VAD_FEED_DEADLINE,
-        ).pipe(Effect.ensuring(Effect.sync(() => (scoring = undefined))));
-        if (Option.isNone(probabilities)) {
-          session = undefined;
-          yield* Effect.logWarning(
-            "Silero stopped responding; endpointing is off for this stream.",
-          );
-          return [{ type: "endpointing-lost" as const }];
-        }
+          VAD_CALL_DEADLINE,
+        );
+        if (Option.isNone(probabilities))
+          return yield* new SpeechOperationError({
+            operation: "voice activity detection",
+            cause: "Silero failed or missed its deadline",
+          });
         const events = endpointer.push(probabilities.value);
         for (const event of events) {
           if (event.type === "endpoint") cutoff = event.endSample;
@@ -1266,17 +1262,19 @@ const make = Effect.gen(function* () {
     ),
     linkModels: Effect.fn("SpeechService.linkModels")(function* (source) {
       yield* requireSupported;
-      const settings = yield* readSettings("model linking");
-      const linked = yield* exclusive(
+      yield* exclusive(
         "model linking",
-        store
-          .link(SPEECH_MODELS, source)
-          .pipe(Effect.mapError((cause) => speechError("model linking", cause))),
+        Effect.gen(function* () {
+          const settings = yield* readSettings("model linking");
+          const linked = yield* store
+            .link(SPEECH_MODELS, source)
+            .pipe(Effect.mapError((cause) => speechError("model linking", cause)));
+          const first = linked[0];
+          if (first === undefined) return yield* new SpeechModelNotFoundError({ modelId: source });
+          if (!(yield* store.isReady(selectedModel(settings))))
+            yield* writeSettings("model linking", { speechModelId: first });
+        }),
       );
-      const first = linked[0];
-      if (first === undefined) return yield* new SpeechModelNotFoundError({ modelId: source });
-      if (!(yield* store.isReady(selectedModel(settings))))
-        yield* writeSettings("model linking", { speechModelId: first });
       return yield* modelsEffect;
     }),
     updateAcceleration: Effect.fn("SpeechService.updateAcceleration")((acceleration) =>
