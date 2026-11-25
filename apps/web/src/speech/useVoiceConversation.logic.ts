@@ -4,11 +4,7 @@ import {
   type AtomCommandResult,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type {
-  SpokenRecoveryReason,
-  SpokenSubmit,
-  SpokenSubmitOutcome,
-} from "@t3tools/client-runtime/voice-conversation";
+import type { SpokenSubmit, SpokenSubmitOutcome } from "@t3tools/client-runtime/voice-conversation";
 import { OrchestrationV2DispatchCommandError } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -40,12 +36,8 @@ export function spokenTurnInput(
 const isDispatchError = Schema.is(OrchestrationV2DispatchCommandError);
 
 // Once the checks passed, a frame may have committed: only the server's refusal proves it did not.
-export function submitOutcome(
-  result: AtomCommandResult<SpokenRecoveryReason | null, unknown>,
-): SpokenSubmitOutcome {
-  if (result._tag === "Success") {
-    return result.value === null ? { kind: "sent" } : { kind: "unsent", reason: result.value };
-  }
+export function submitOutcome(result: AtomCommandResult<unknown, unknown>): SpokenSubmitOutcome {
+  if (result._tag === "Success") return { kind: "sent" };
   const error = squashAtomCommandFailure(result);
   return isDispatchError(error) && error.refusal !== undefined
     ? { kind: "unsent", reason: { kind: "refused", refusal: error.refusal } }

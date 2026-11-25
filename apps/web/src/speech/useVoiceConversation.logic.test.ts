@@ -60,17 +60,7 @@ describe("spoken sends", () => {
   );
 
   it.each([
-    ["sent", AsyncResult.success(null), { kind: "sent" }],
-    [
-      "a request at hand-off",
-      AsyncResult.success({ kind: "request" } as const),
-      { kind: "unsent", reason: { kind: "request" } },
-    ],
-    [
-      "a server without spoken messages",
-      AsyncResult.success({ kind: "refused", refusal: "no-spoken-capability" } as const),
-      { kind: "unsent", reason: { kind: "refused", refusal: "no-spoken-capability" } },
-    ],
+    ["sent", AsyncResult.success(undefined), { kind: "sent" }],
     [
       "the server's spoken refusal",
       failure(dispatchError("request-pending")),

@@ -80,7 +80,6 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
-  readonly spokenMessages?: boolean;
 }) {
   const client = {
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
@@ -129,7 +128,6 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         capabilities: {
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
-          ...(input.spokenMessages === true ? { spokenMessages: true } : {}),
         },
       },
     } as never),
@@ -1039,90 +1037,55 @@ describe("spoken sends", () => {
   };
 
   // The replacement replays a known command id from its receipt, as the server does.
-  it.effect.each([
-    ["honors spoken messages", true],
-    ["predates spoken messages", false],
-  ] as const)(
-    "resends after a lost socket only to a replacement that %s",
-    ([, replacementSpeaks]) =>
-      Effect.gen(function* () {
-        const commands: OrchestrationV2Command[] = [];
-        const supervisor = yield* makeSupervisor({ commands, projects: [], spokenMessages: true });
-        const healthy = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
-        const committed = new Set<string>();
-        const replacement: RpcSession.RpcSession = {
-          ...healthy,
-          initialConfig: Effect.succeed({
-            environment: {
-              capabilities: replacementSpeaks ? { spokenMessages: true } : {},
-            },
-          } as never),
-          client: {
-            ...healthy.client,
-            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
-              Effect.sync(() => {
-                commands.push(command);
-                committed.add(command.commandId);
-                return { sequence: committed.size };
-              }),
-          } as unknown as WsRpcProtocolClient,
-        };
-        const frameWritten = yield* Deferred.make<void>();
-        const dropping: RpcSession.RpcSession = {
-          ...healthy,
-          client: {
-            ...healthy.client,
-            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
-              Effect.gen(function* () {
-                commands.push(command);
-                committed.add(command.commandId);
-                yield* SubscriptionRef.set(supervisor.session, Option.none());
-                yield* Deferred.succeed(frameWritten, undefined);
-                return yield* Effect.failCause(Cause.interrupt());
-              }),
-          } as unknown as WsRpcProtocolClient,
-        };
-        yield* SubscriptionRef.set(supervisor.session, Option.some(dropping));
-
-        const sendFiber = yield* startThreadTurn(spokenInput).pipe(
-          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
-          Effect.forkChild,
-        );
-        yield* Deferred.await(frameWritten);
-        yield* SubscriptionRef.set(supervisor.session, Option.some(replacement));
-        const exit = yield* Fiber.await(sendFiber);
-
-        expect(commands.map((command) => command.commandId)).toEqual(
-          replacementSpeaks ? ["command-spoken", "command-spoken"] : ["command-spoken"],
-        );
-        expect([...committed]).toEqual(["command-spoken"]);
-        if (replacementSpeaks) expect(Exit.isSuccess(exit)).toBe(true);
-        else {
-          expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toMatchObject({
-            _tag: "SpokenMessagesUnsupportedError",
-          });
-        }
-      }).pipe(Effect.provide(layerTestRandom)),
-  );
-
-  it.effect("writes no frame to a session without spoken messages, while typed sends go", () =>
+  it.effect("is resent with the same command id after a lost socket and committed once", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
       const supervisor = yield* makeSupervisor({ commands, projects: [] });
-      const provide = Effect.provideService(
-        EnvironmentSupervisor.EnvironmentSupervisor,
-        supervisor,
+      const healthy = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      const committed = new Set<string>();
+      const replacement: RpcSession.RpcSession = {
+        ...healthy,
+        client: {
+          ...healthy.client,
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+            Effect.sync(() => {
+              commands.push(command);
+              committed.add(command.commandId);
+              return { sequence: committed.size };
+            }),
+        } as unknown as WsRpcProtocolClient,
+      };
+      const frameWritten = yield* Deferred.make<void>();
+      const dropping: RpcSession.RpcSession = {
+        ...healthy,
+        client: {
+          ...healthy.client,
+          [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+            Effect.gen(function* () {
+              commands.push(command);
+              committed.add(command.commandId);
+              yield* SubscriptionRef.set(supervisor.session, Option.none());
+              yield* Deferred.succeed(frameWritten, undefined);
+              return yield* Effect.failCause(Cause.interrupt());
+            }),
+        } as unknown as WsRpcProtocolClient,
+      };
+      yield* SubscriptionRef.set(supervisor.session, Option.some(dropping));
+
+      const sendFiber = yield* startThreadTurn(spokenInput).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild,
       );
+      yield* Deferred.await(frameWritten);
+      yield* SubscriptionRef.set(supervisor.session, Option.some(replacement));
+      const exit = yield* Fiber.await(sendFiber);
 
-      const exit = yield* startThreadTurn(spokenInput).pipe(provide, Effect.exit);
-      yield* startThreadTurn({
-        ...spokenInput,
-        commandId: CommandId.make("command-typed"),
-        message: { ...spokenInput.message, context: { version: 1, records: [] } },
-      }).pipe(provide);
-
-      expect(Exit.isFailure(exit)).toBe(true);
-      expect(commands.map((command) => command.commandId)).toEqual(["command-typed"]);
+      expect(Exit.isSuccess(exit)).toBe(true);
+      expect(commands.map((command) => command.commandId)).toEqual([
+        "command-spoken",
+        "command-spoken",
+      ]);
+      expect([...committed]).toEqual(["command-spoken"]);
     }).pipe(Effect.provide(layerTestRandom)),
   );
 });

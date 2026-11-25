@@ -87,37 +87,20 @@ const idle = (overrides: Partial<ConversationThreadView> = {}): ConversationThre
   ...overrides,
 });
 
-// Fakes the server boundary. A submit writes its frame at once, unless `hold()` keeps it before
-// `ready`, as a send waiting for its lane does.
+// Fakes the server boundary: each submit is a sent frame whose outcome a test settles.
 function sharedLedger() {
   const submits: SpokenSubmit[] = [];
   const outcomes: Deferred<SpokenSubmitOutcome>[] = [];
-  const preflight: Array<() => void> = [];
-  let holding = false;
-  const submit = (input: SpokenSubmit, ready: () => boolean) => {
+  const submit = (input: SpokenSubmit) => {
     const outcome = deferred<SpokenSubmitOutcome>();
     outcomes.push(outcome);
-    const send = () => {
-      if (ready()) submits.push(input);
-      else outcome.resolve({ kind: "unsent", reason: { kind: "failed" } });
-    };
-    if (holding) preflight.push(send);
-    else send();
+    submits.push(input);
     return outcome.promise;
   };
   return {
     ledger: createSpokenSendLedger(),
     submit,
     submits,
-    settled: (index: number) => outcomes[index]!.promise,
-    /** Later submits wait before `ready` until `release()`. */
-    hold() {
-      holding = true;
-    },
-    release() {
-      holding = false;
-      for (const send of preflight.splice(0)) send();
-    },
     async settle(index: number, outcome: SpokenSubmitOutcome) {
       outcomes[index]!.resolve(outcome);
       await outcomes[index]!.promise;
@@ -946,16 +929,6 @@ describe("spoken send ledger", () => {
     expect(h.items()).toEqual([]);
   });
 
-  it("a send that fails before its frame left is offered back, never uncertain", async () => {
-    const h = await harness();
-    h.hold();
-    await h.say("first");
-    await h.settle(0, { kind: "uncertain" }); // failed before `ready` ran
-    expect(h.items()).toEqual([["first", "unsent", "failed"]]);
-    h.release();
-    expect(h.submits).toEqual([]);
-  });
-
   it("a replacement controller waits for the earlier controller's send", async () => {
     const shared = sharedLedger();
     const first = await harness({ shared });
@@ -1531,27 +1504,29 @@ describe("conversation lifecycle", () => {
     [
       "an edit opened",
       (h) => h.controller.suspend("editing", true),
-      [["first", "unsent", "editing"]],
+      [["second", "unsent", "editing"]],
     ],
-    ["a request opened", (h) => h.controller.request(true), [["first", "unsent", "request"]]],
+    ["a request opened", (h) => h.controller.request(true), [["second", "unsent", "request"]]],
     [
       "the connection dropped",
       (h) => h.controller.pause("connection-lost"),
-      [["first", "unsent", "connection-lost"]],
+      [["second", "unsent", "connection-lost"]],
     ],
     ["Stop", (h) => h.controller.stop(), []],
     ["End", (h) => void h.controller.end(), []],
-  ])("%s while a send waits for its frame sends nothing", async (_label, act, items) => {
-    const h = await harness();
-    h.hold();
-    await h.say("first");
-    act(h);
-    h.release();
-    await h.settled(0);
+  ])(
+    "%s withdraws speech waiting behind a send, which keeps its outcome",
+    async (_label, act, items) => {
+      const h = await harness();
+      await h.say("first");
+      await h.say("second");
+      act(h);
+      await h.settle(0, { kind: "sent" });
 
-    expect(h.submits).toEqual([]);
-    expect(h.items()).toEqual(items);
-  });
+      expect(h.texts()).toEqual(["first"]);
+      expect(h.items()).toEqual(items);
+    },
+  );
 
   it("after Stop a hold still sends, and hands-free stays paused until Resume", async () => {
     const h = await harness();

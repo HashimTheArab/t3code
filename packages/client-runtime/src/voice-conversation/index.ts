@@ -26,7 +26,6 @@ export {
   type SpokenRefusal,
   type SpokenSendItem,
   type SpokenSendLedger,
-  type SpokenSendSubmit,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
 } from "./ledger.ts";

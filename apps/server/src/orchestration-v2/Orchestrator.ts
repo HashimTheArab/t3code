@@ -16535,22 +16535,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     };
   });
 
-  const spokenRefusal = (command: OrchestrationV2ServerCommand) =>
-    command.type === "message.dispatch" && isSpokenMessage(command)
-      ? new OrchestratorSpokenMessageRefusedError({
-          commandId: command.commandId,
-          threadId: command.threadId,
-          reason: "request-pending",
-        })
-      : undefined;
-
   const replayCommandReceipt = Effect.fn("orchestrationV2.dispatch.replayReceipt")(function* (
     command: OrchestrationV2ServerCommand,
     receipt: CommandReceiptV2,
   ) {
     if (receipt.status === "rejected") {
-      const refused = spokenRefusal(command);
-      if (refused !== undefined && receipt.error === refused.message) return yield* refused;
+      if (command.type === "message.dispatch" && isSpokenMessage(command)) {
+        const refused = new OrchestratorSpokenMessageRefusedError({
+          commandId: command.commandId,
+          threadId: command.threadId,
+          reason: "request-pending",
+        });
+        if (receipt.error === refused.message) return yield* refused;
+      }
       return yield* new OrchestratorCommandPreviouslyRejectedError({
         commandId: command.commandId,
         commandType: command.type,
@@ -16641,7 +16638,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .hasRequestNeedingUser(command.threadId)
         .pipe(mapDispatchError(command)))
     ) {
-      const refused = spokenRefusal(command)!;
+      const refused = new OrchestratorSpokenMessageRefusedError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+        reason: "request-pending",
+      });
       // Recorded, so a resend whose reply was lost stays refused after the request is answered.
       yield* eventSink
         .commitRejectedCommand({

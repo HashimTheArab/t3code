@@ -50,6 +50,4 @@ active connections stay manageable without extending the credential's lifetime.
 - Durable subscriptions follow replacement sessions automatically. Reconnection never auto-replays
   mutations—retry and idempotency belong to each operation.
 - A message send resent after a lost socket keeps its command id, and the server replays it from
-  its receipt, a spoken refusal included, so a resend never delivers speech the server refused. Each
-  attempt of a spoken send first checks that its session advertises `spokenMessages`: an older
-  server drops `context.spoken` and may restart or stop a run for it.
+  its receipt, a spoken refusal included, so a resend never delivers speech the server refused.

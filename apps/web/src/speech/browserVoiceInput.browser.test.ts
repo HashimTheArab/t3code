@@ -605,8 +605,7 @@ async function conversation(
     capture,
     utterances,
     ledger,
-    submit: async (input, ready) => {
-      if (!ready()) return { kind: "unsent", reason: { kind: "failed" } };
+    submit: async (input) => {
       submits.push(input);
       return { kind: "sent" };
     },

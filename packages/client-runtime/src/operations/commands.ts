@@ -38,18 +38,15 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import {
-  currentSession,
   EnvironmentRpcUnavailableError,
   getInitialServerConfig,
   isRpcClientError,
   request,
-  requestInSession,
 } from "../rpc/client.ts";
 import { repositoryCheckpointScopeIds } from "../state/threadRepositories.ts";
 
@@ -306,24 +303,8 @@ const allocateCommandId = Effect.fn("EnvironmentCommands.allocateCommandId")(fun
   return CommandId.make(yield* random.uuidV4());
 });
 
-/** Nothing was sent: the session this attempt would use does not honor spoken messages. */
-class SpokenMessagesUnsupportedError extends Schema.TaggedError<SpokenMessagesUnsupportedError>()(
-  "SpokenMessagesUnsupportedError",
-  {},
-) {}
-
-// Read per attempt: a resend can reach an older server, which drops `context.spoken` and may
-// restart or stop a run for it.
-const dispatch = Effect.fnUntraced(function* (command: OrchestrationV2Command) {
-  const session = yield* currentSession();
-  if (command.type === "message.dispatch" && command.context?.spoken === true) {
-    const config = yield* Effect.option(session.initialConfig);
-    if (Option.getOrUndefined(config)?.environment.capabilities.spokenMessages !== true) {
-      return yield* new SpokenMessagesUnsupportedError();
-    }
-  }
-  return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
-});
+const dispatch = (command: OrchestrationV2Command) =>
+  request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
 
 // The socket can close after the server accepted the frame but before it answered.
 // The server replays an accepted commandId from its receipt, so the same command

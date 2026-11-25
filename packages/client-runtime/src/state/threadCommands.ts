@@ -23,11 +23,8 @@ import {
   environmentConnectionAtom,
 } from "./runtime.ts";
 import { waitForTitleRegenerationOutcome } from "./threadTitleRegeneration.ts";
-import { getInitialServerConfig } from "../rpc/client.ts";
-import type { SpokenRecoveryReason } from "../voice-conversation/ledger.ts";
 import {
   type InterruptThreadTurnInput,
-  type StartThreadTurnInput,
   type UpdateThreadMetadataInput,
   archiveThread,
   closeGuestShare,
@@ -173,23 +170,6 @@ export function createThreadEnvironmentAtoms<R, E>(
         }),
       ),
     );
-  });
-
-  // Inside the thread's lane, so no other command on the thread lands between the checks and
-  // the send. Resolves why nothing was sent, or null once it was.
-  const startSpokenTurn = Effect.fn("ThreadCommands.startSpokenTurn")(function* ({
-    withheld,
-    ...input
-  }: StartThreadTurnInput & { readonly withheld: () => SpokenRecoveryReason | null }) {
-    const config = yield* Effect.option(getInitialServerConfig());
-    if (Option.isNone(config)) return { kind: "connection-lost" } satisfies SpokenRecoveryReason;
-    if (config.value.environment.capabilities.spokenMessages !== true) {
-      return { kind: "refused", refusal: "no-spoken-capability" } satisfies SpokenRecoveryReason;
-    }
-    const reason = withheld();
-    if (reason !== null) return reason;
-    yield* startThreadTurn(input);
-    return null;
   });
 
   const armTitleRegeneration = Effect.fn("ThreadCommands.armTitleRegeneration")(function* (input: {
@@ -420,12 +400,6 @@ export function createThreadEnvironmentAtoms<R, E>(
     startTurn: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:start-turn",
       execute: startThreadTurn,
-      scheduler,
-      concurrency,
-    }),
-    startSpokenTurn: createEnvironmentCommand(runtime, {
-      label: "environment-data:commands:thread:start-spoken-turn",
-      execute: startSpokenTurn,
       scheduler,
       concurrency,
     }),

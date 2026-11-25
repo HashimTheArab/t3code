@@ -52,7 +52,7 @@ import {
 import { getActiveLocale, m } from "../i18n/messages";
 import { newMessageId, randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { useEnvironment } from "../state/environments";
+import { readEnvironment, useEnvironment } from "../state/environments";
 import { readEnvironmentScope } from "../state/session";
 import {
   childThreadApprovalsAtom,
@@ -246,8 +246,6 @@ interface SessionInput {
   readonly editing: () => boolean;
   readonly suspended: ReadonlySet<ConversationSuspension>;
   readonly onState: (state: ConversationState) => void;
-  /** Whether the thread became live on the connected session, so Resume may rebind to it. */
-  readonly onSynced: (synced: boolean) => void;
   readonly onEnd: () => void;
 }
 
@@ -276,10 +274,6 @@ function openSession(input: SessionInput) {
   const live = () => registry.get(status) === "live";
   const transport = () => connectedSession(registry.get(connection));
   const view = () => threadView(projection(), reducer.pendingRequest());
-  // The connected session when the status last turned live: status still live from the previous
-  // session is stale until the new session's attempt marks it synchronizing and then live.
-  let syncedOn: RpcSession | null = input.bound;
-  let wasLive = live();
 
   const deliver = (events: ReadonlyArray<VoiceThreadEvent>) => {
     if (events.length === 0) return;
@@ -301,18 +295,12 @@ function openSession(input: SessionInput) {
   const onThread = () => {
     flushApplied();
     const current = projection();
-    const isLive = live();
-    const connected = transport();
-    if (!isLive) syncedOn = null;
-    else if (!wasLive) syncedOn = connected;
-    wasLive = isLive;
-    if (current !== null && isLive) deliver(reducer.view(current, registry.get(sequence)));
+    if (current !== null && live()) deliver(reducer.view(current, registry.get(sequence)));
     controller?.updateThread(view());
-    if (controller !== null && !connectionLost && connected !== bound) {
+    if (controller !== null && !connectionLost && transport() !== bound) {
       connectionLost = true;
       controller.pause("connection-lost");
     }
-    input.onSynced(syncedOn !== null && syncedOn === connected);
   };
   const onChildren = () => {
     deliver(reducer.childApprovals(registry.get(children)));
@@ -344,33 +332,34 @@ function openSession(input: SessionInput) {
     },
   });
 
-  const submit = async (send: SpokenSubmit, ready: () => boolean): Promise<SpokenSubmitOutcome> => {
+  const unsent = (reason: SpokenRecoveryReason) => ({ kind: "unsent", reason }) as const;
+  // Checked once, right before the send: the server refuses a spoken send while a request is
+  // pending, and a resend after a lost socket replays its receipt.
+  const submit = async (send: SpokenSubmit): Promise<SpokenSubmitOutcome> => {
     const thread = projection()?.thread;
-    if (thread === undefined) return { kind: "unsent", reason: { kind: "connection-lost" } };
-    // Runs in the thread's command lane, once, right before the send.
-    const withheld = (): SpokenRecoveryReason | null => {
-      if (transport() !== bound || !live()) return { kind: "connection-lost" };
-      if (reducer.pendingRequest()) return { kind: "request" };
-      if (input.editing()) return { kind: "editing" };
-      if (
-        !readEnvironmentScope(ref.environmentId, AuthOrchestrationOperateScope) ||
-        input.sendBlocked() !== null ||
-        !ready() // withdrawn meanwhile; the ledger ignores this outcome
-      ) {
-        return { kind: "failed" };
-      }
-      recordMarks([markNow("submit")]);
-      return null;
-    };
+    if (thread === undefined || transport() !== bound || !live()) {
+      return unsent({ kind: "connection-lost" });
+    }
+    if (reducer.pendingRequest()) return unsent({ kind: "request" });
+    if (input.editing()) return unsent({ kind: "editing" });
+    const capabilities = readEnvironment(ref.environmentId)?.serverConfig?.environment.capabilities;
+    if (capabilities?.spokenMessages !== true) {
+      return unsent({ kind: "refused", refusal: "no-spoken-capability" });
+    }
+    if (
+      abort.signal.aborted ||
+      !readEnvironmentScope(ref.environmentId, AuthOrchestrationOperateScope) ||
+      input.sendBlocked() !== null
+    ) {
+      return unsent({ kind: "failed" });
+    }
+    recordMarks([markNow("submit")]);
     const result = await runAtomCommand(
       registry,
-      threadEnvironment.startSpokenTurn,
+      threadEnvironment.startTurn,
       {
         environmentId: ref.environmentId,
-        input: {
-          ...spokenTurnInput(thread, send, getClientSettings().followUpBehavior),
-          withheld,
-        },
+        input: spokenTurnInput(thread, send, getClientSettings().followUpBehavior),
       },
       { reportFailure: false },
     );
@@ -473,14 +462,16 @@ function openSession(input: SessionInput) {
     pause(reason: ConversationHeldPause) {
       controller?.pause(reason);
     },
-    /** After a lost connection, rebinds sends once the thread became live on the new session. */
+    /** False while a lost connection's new session has no live thread yet; else resumes. */
     resume() {
-      const connected = transport();
-      if (connectionLost && connected !== null && syncedOn === connected) {
+      if (connectionLost) {
+        const connected = transport();
+        if (connected === null || !live()) return false;
         bound = connected;
         connectionLost = false;
       }
-      if (!connectionLost) void controller?.resume();
+      void controller?.resume();
+      return true;
     },
   };
 }
@@ -609,7 +600,6 @@ export function useVoiceConversation(input: {
   const sends = items.some(arrived) ? items.filter((item) => !arrived(item)) : items;
   const sentCount = useSyncExternalStore(ledger.subscribe, () => ledger.sent(threadId));
   const [state, setState] = useState<ConversationState | null>(null);
-  const [synced, setSynced] = useState(true);
   const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
   const [listen, setListen] = useState<VoiceConversationListen | null>(null);
   const [cloudNoticeFor, setCloudNoticeFor] = useState<string | null>(null); // its audio grant
@@ -638,7 +628,7 @@ export function useVoiceConversation(input: {
   }>({ input, transcriber });
 
   const resumeBlocked =
-    currentSession === null || !synced
+    currentSession === null
       ? gt("Waiting for the thread to sync")
       : !spokenMessages
         ? gt("This server cannot take spoken messages. Update it to talk.")
@@ -736,14 +726,10 @@ export function useVoiceConversation(input: {
       onState: (next) => {
         if (current()) setState(next);
       },
-      onSynced: (next) => {
-        if (current()) setSynced(next);
-      },
       onEnd: () => {
         if (!current()) return;
         sessionRef.current = null;
         setState(null);
-        setSynced(true);
         setCaptionsNotice(null);
         setListen(null);
       },
@@ -788,7 +774,8 @@ export function useVoiceConversation(input: {
     dismissCloudNotice: () => setCloudNoticeFor(null),
     end: () => sessionRef.current?.end("user"),
     resume: () => {
-      if (resumeBlocked === null) sessionRef.current?.resume();
+      if (resumeBlocked !== null || sessionRef.current?.resume() !== false) return;
+      toastManager.add({ type: "info", title: gt("Waiting for the thread to sync") });
     },
     stop: () => sessionRef.current?.controller?.stop(),
     headphones: (on) => sessionRef.current?.controller?.headphones(on),
