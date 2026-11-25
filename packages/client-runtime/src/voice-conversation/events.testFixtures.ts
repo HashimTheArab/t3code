@@ -107,12 +107,9 @@ export function fixtureThread() {
       activeAttemptId: null,
       status,
       requestedAt: known?.requestedAt ?? now,
-      // A queued message removed before it ran never starts.
+      // As on the server, a run is started once its provider turn runs.
       startedAt:
-        known?.startedAt ??
-        (["preparing", "starting", "running", "waiting", "completed"].includes(status)
-          ? now
-          : null),
+        known?.startedAt ?? (["running", "waiting", "completed"].includes(status) ? now : null),
       completedAt: ["preparing", "queued", "starting", "running", "waiting"].includes(status)
         ? null
         : now,
