@@ -26,7 +26,6 @@ export {
   type SpokenSendItem,
   type SpokenLatest,
   type SpokenSendLedger,
-  type SpokenSettlement,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
 } from "./ledger.ts";
@@ -55,6 +54,5 @@ export {
   runAnswerItems,
   type ThreadEventReducer,
   type ThreadMoment,
-  type VoiceRequests,
   type VoiceThreadEvent,
 } from "./events.ts";

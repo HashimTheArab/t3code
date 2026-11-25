@@ -7,7 +7,7 @@ import type { MFunctionType } from "gt-i18n/types";
 import { threadKey } from "../state/entities.ts";
 import type { ThreadStructure, ThreadStructureTurnItem } from "../state/models.ts";
 import { getProjectionArrayReplacementIndex } from "../state/orchestrationV2Projection.ts";
-import type { ChildThreadApproval, PendingThreadRequests } from "../state/threadRequests.ts";
+import { derivePendingThreadRequests, type ChildThreadApproval } from "../state/threadRequests.ts";
 
 export type VoiceThreadEvent =
   | {
@@ -31,21 +31,15 @@ export interface ThreadMoment {
   readonly sequence: number;
 }
 
-/** The requests that gate capture, as their selectors return them. */
-export interface VoiceRequests {
-  readonly own: PendingThreadRequests | null;
-  readonly children: ReadonlyArray<ChildThreadApproval>;
-}
-
 export interface ThreadEventReducer {
   /**
    * What voice says between two consecutive live moments: screen cues, then requests, then runs.
-   * A null `previous` is a silent baseline; a null `next` (not live) reconciles requests only.
+   * A null `previous` is a silent baseline; a null `next` (not live) reconciles child approvals only.
    */
   update(
     previous: ThreadMoment | null,
     next: ThreadMoment | null,
-    requests: VoiceRequests,
+    children: ReadonlyArray<ChildThreadApproval>,
   ): ReadonlyArray<VoiceThreadEvent>;
   /** Read when the announcement plays: an approval's card can land after its request. */
   requestSummary(key: string): string | null | undefined;
@@ -127,6 +121,11 @@ const isScreened = (item: Item | undefined) =>
   item.status === "completed" &&
   sentMessageFromToolItem(item) !== undefined;
 
+const isRequestItem = (item: Item) =>
+  item.type === "approval_request" ||
+  item.type === "user_input_request" ||
+  item.type === "secret_request";
+
 // Items an update replaced or appended, each with what `previous` held at its index.
 function changedItems(previous: ReadonlyArray<Item>, next: ReadonlyArray<Item>) {
   if (previous === next) return [];
@@ -147,41 +146,31 @@ function changedItems(previous: ReadonlyArray<Item>, next: ReadonlyArray<Item>) 
  * spoken only when it ends between two live moments, so catch-up and history stay silent.
  */
 export function createThreadEventReducer(): ThreadEventReducer {
-  let secrets = new Map<string, string | null>();
-  let sources: VoiceRequests | null = null;
-  let secretsChanged = false;
+  let own = new Map<string, string | null>();
   let announced = new Map<string, string | null>();
 
-  function setSecret(item: Item) {
-    if (item.type !== "secret_request") return;
-    const key = `secret:${item.id}`;
-    if (item.secretStatus === "pending") {
-      if (secrets.has(key)) return;
-      secrets.set(key, summarize(item.label));
-    } else if (!secrets.delete(key)) return;
-    secretsChanged = true;
-  }
-
-  function diffRequests(requests: VoiceRequests): VoiceThreadEvent[] {
-    if (
-      !secretsChanged &&
-      sources?.own === requests.own &&
-      sources.children === requests.children
-    ) {
-      return [];
-    }
-    sources = requests;
-    secretsChanged = false;
-    const next = new Map<string, string | null>([
-      ...(requests.own?.approvals ?? []).map(
+  function setOwnRequests(view: OrchestrationV2ThreadProjection) {
+    const pending = derivePendingThreadRequests(view);
+    own = new Map<string, string | null>([
+      ...pending.approvals.map(
         (approval) =>
           [`request:${approval.requestId}`, summarize(approval.reason ?? approval.detail)] as const,
       ),
-      ...(requests.own?.userInputs ?? []).map(
+      ...pending.userInputs.map(
         (input) => [`request:${input.requestId}`, summarize(input.questions[0]?.question)] as const,
       ),
-      ...secrets,
-      ...requests.children.map(
+      ...view.turnItems.flatMap((item) =>
+        item.type === "secret_request" && item.secretStatus === "pending"
+          ? [[`secret:${item.id}`, summarize(item.label)] as const]
+          : [],
+      ),
+    ]);
+  }
+
+  function diffRequests(children: ReadonlyArray<ChildThreadApproval>): VoiceThreadEvent[] {
+    const next = new Map<string, string | null>([
+      ...own,
+      ...children.map(
         ({ thread, title, approval }) =>
           [`child:${threadKey(thread)}:${approval.requestId}`, summarize(title)] as const,
       ),
@@ -206,17 +195,15 @@ export function createThreadEventReducer(): ThreadEventReducer {
   }
 
   return {
-    update(previous, next, requests) {
-      if (next === null) return diffRequests(requests);
+    update(previous, next, children) {
+      if (next === null) return diffRequests(children);
       if (previous === null) {
-        secrets = new Map();
-        for (const item of next.projection.turnItems) setSecret(item);
-        secretsChanged = true;
-        return diffRequests(requests);
+        setOwnRequests(next.projection);
+        return diffRequests(children);
       }
       const before = previous.projection;
       const after = next.projection;
-      if (before === after) return diffRequests(requests);
+      if (before === after) return diffRequests(children);
       // A history page or metadata patch applied no events, so nothing in it is new.
       const live = next.sequence !== previous.sequence;
       const runs = new Map(before.runs.map((run) => [run.id, run]));
@@ -232,19 +219,21 @@ export function createThreadEventReducer(): ThreadEventReducer {
       };
 
       const screens: VoiceThreadEvent[] = [];
-      // Only a run in play adds or changes these items, so an idle thread scans nothing.
+      let requestsChanged = before.runtimeRequests !== after.runtimeRequests;
+      // Only a run in play or an open request changes these items, so an idle thread scans nothing.
       if (
         before.runs !== after.runs ||
-        secrets.size > 0 ||
+        announced.size > 0 ||
         before.runs.some((run) => !ENDED.has(run.status))
       ) {
         for (const [old, item] of changedItems(before.turnItems, after.turnItems)) {
-          setSecret(item);
+          if (isRequestItem(item)) requestsChanged = true;
           if (live && isScreened(item) && !isScreened(old) && inPlay(item.runId)) {
             screens.push({ kind: "screen", itemId: item.id });
           }
         }
       }
+      if (requestsChanged) setOwnRequests(after);
 
       const ended: VoiceThreadEvent[] = [];
       if (live && before.runs !== after.runs) {
@@ -260,7 +249,7 @@ export function createThreadEventReducer(): ThreadEventReducer {
           }
         }
       }
-      return [...screens, ...diffRequests(requests), ...ended];
+      return [...screens, ...diffRequests(children), ...ended];
     },
     requestSummary: (key) => announced.get(key),
     pendingRequest: () => announced.size > 0,

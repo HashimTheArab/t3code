@@ -21,7 +21,6 @@ import {
   startConversation,
   type ThreadMoment,
   type UtteranceListener,
-  type VoiceRequests,
   type VoiceThreadEvent,
 } from "@t3tools/client-runtime/voice-conversation";
 import { VoiceTranscriptionError } from "@t3tools/client-runtime/voice-input";
@@ -256,7 +255,6 @@ function openSession(input: SessionInput) {
   const reducer = createThreadEventReducer();
   const state = environmentThreadDetails.stateAtom(ref);
   const quiet = environmentThreadDetails.quietThreadAtom(ref);
-  const pending = environmentThreadDetails.pendingRequestsAtom(ref);
   const connection = connectionAtom(ref.environmentId);
   const children = childThreadApprovalsAtom(ref);
   const abort = new AbortController();
@@ -271,7 +269,7 @@ function openSession(input: SessionInput) {
   let seen: {
     readonly moment: ThreadMoment | null;
     readonly structure: unknown;
-    readonly requests: VoiceRequests;
+    readonly children: unknown;
   } | null = null;
 
   const projection = () => registry.get(quiet)?.projection ?? null;
@@ -293,7 +291,7 @@ function openSession(input: SessionInput) {
   const onThread = () => {
     const current = registry.get(state);
     const structure = registry.get(quiet);
-    const requests = { own: registry.get(pending), children: registry.get(children) };
+    const approvals = registry.get(children);
     const moment =
       current.status === "live" && Option.isSome(current.data)
         ? { projection: current.data.value, sequence: current.sequence }
@@ -303,12 +301,11 @@ function openSession(input: SessionInput) {
       seen !== null &&
       (seen.moment === null) === (moment === null) &&
       seen.structure === structure &&
-      seen.requests.own === requests.own &&
-      seen.requests.children === requests.children;
+      seen.children === approvals;
     const previous = seen?.moment ?? null;
-    seen = { moment, structure, requests };
+    seen = { moment, structure, children: approvals };
     if (!unchanged) {
-      deliver(reducer.update(previous, moment, requests));
+      deliver(reducer.update(previous, moment, approvals));
       controller?.updateThread(view());
     }
     if (controller !== null && !connectionLost && transport() !== bound) {
@@ -387,7 +384,6 @@ function openSession(input: SessionInput) {
       controller?.speech.voiceOff(wasCaptionsOnly);
     }),
     registry.mount(quiet),
-    registry.mount(pending),
     registry.subscribe(state, onThread),
     registry.subscribe(connection, onThread),
     registry.subscribe(children, onThread),
@@ -648,13 +644,11 @@ export function useVoiceConversation(input: {
           ? gt("Return to the thread to talk")
           : !window.isSecureContext
             ? gt("Voice conversations need HTTPS or localhost.")
-            : navigator.locks === undefined
-              ? gt("This browser cannot keep voice to one tab, so conversations are unavailable.")
-              : !capable
-                ? gt("This browser cannot capture audio.")
-                : destination.grantId === null
-                  ? gt("Choose where speech is transcribed in Settings → Voice.")
-                  : resumeBlocked)));
+            : !capable
+              ? gt("This browser cannot capture audio.")
+              : destination.grantId === null
+                ? gt("Choose where speech is transcribed in Settings → Voice.")
+                : resumeBlocked)));
   const active = state !== null && state.status.kind !== "ended";
   const cloudProvider = destination.cloudProvider;
   // Disclosed once per audio grant and listening mode, before its first capture.

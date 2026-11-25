@@ -7,7 +7,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { type ChildThreadApproval, derivePendingThreadRequests } from "../state/threadRequests.ts";
+import type { ChildThreadApproval } from "../state/threadRequests.ts";
 import {
   createThreadEventReducer,
   requestAnnouncement,
@@ -25,16 +25,12 @@ const moment = (projection: OrchestrationV2ThreadProjection, at = ++sequence): T
   projection,
   sequence: at,
 });
-const requestsOf = (
-  next: ThreadMoment | null,
-  children: ReadonlyArray<ChildThreadApproval> = [],
-) => ({ own: next === null ? null : derivePendingThreadRequests(next.projection), children });
 
 /** A reducer whose first live moment, after `events`, is its baseline. */
 function baseline(events: ReadonlyArray<OrchestrationV2DomainEvent> = []) {
   const reducer = createThreadEventReducer();
   const first = moment(applyFixtureEvents(events).projection);
-  const announced = reducer.update(null, first, requestsOf(first));
+  const announced = reducer.update(null, first, []);
   let current = first;
   return {
     reducer,
@@ -45,7 +41,7 @@ function baseline(events: ReadonlyArray<OrchestrationV2DomainEvent> = []) {
     /** Publishes `events` as one live update; returns what voice says. */
     step(events: ReadonlyArray<OrchestrationV2DomainEvent>, at?: number) {
       const next = moment(applyFixtureEvents(events, current.projection).projection, at);
-      const said = reducer.update(current, next, requestsOf(next));
+      const said = reducer.update(current, next, []);
       current = next;
       return said;
     },
@@ -108,10 +104,10 @@ describe("thread events for voice", () => {
       live.current.projection,
     ).projection;
     const paged = moment(page, live.current.sequence);
-    expect(live.reducer.update(live.current, paged, requestsOf(paged))).toEqual([]);
+    expect(live.reducer.update(live.current, paged, [])).toEqual([]);
     // The same item arriving by a live event is cued.
     const pushed = moment(page);
-    expect(live.reducer.update(live.current, pushed, requestsOf(pushed))).toEqual([
+    expect(live.reducer.update(live.current, pushed, [])).toEqual([
       { kind: "screen", itemId: "older" },
     ]);
   });
@@ -229,8 +225,8 @@ describe("thread events for voice", () => {
     expect(live.reducer.requestSummary("secret:secret")).toBe("GitHub token");
     expect(live.reducer.pendingRequest()).toBe(true);
     // Leaving live and coming back with the same requests says nothing new.
-    expect(live.reducer.update(live.current, null, requestsOf(live.current))).toEqual([]);
-    expect(live.reducer.update(null, live.current, requestsOf(live.current))).toEqual([]);
+    expect(live.reducer.update(live.current, null, [])).toEqual([]);
+    expect(live.reducer.update(null, live.current, [])).toEqual([]);
 
     expect(
       live.step([
@@ -244,6 +240,19 @@ describe("thread events for voice", () => {
       { kind: "request-cleared", key: "secret:secret" },
     ]);
     expect(live.reducer.requestSummary("request:approval")).toBeUndefined();
+    expect(live.reducer.pendingRequest()).toBe(false);
+  });
+
+  it("clears a secret resolved behind an unchanged item in a batch that also appends", () => {
+    const t = fixtureThread();
+    const live = baseline([
+      ...t.run("run-1", "running"),
+      ...t.secret("run-1", "secret", "pending"),
+      ...t.tool("run-1", "later", "rg", undefined, "running"),
+    ]);
+    expect(
+      live.step([...t.secret("run-1", "secret", "saved"), ...t.tool("run-1", "other", "rg", {})]),
+    ).toEqual([{ kind: "request-cleared", key: "secret:secret" }]);
     expect(live.reducer.pendingRequest()).toBe(false);
   });
 
@@ -286,15 +295,15 @@ describe("thread events for voice", () => {
       },
     };
     const children = [approval];
-    expect(reducer.update(null, null, { own: null, children })).toEqual([
+    expect(reducer.update(null, null, children)).toEqual([
       { kind: "request", key: "child:env\u0000child:child-request" },
     ]);
     expect(reducer.requestSummary("child:env\u0000child:child-request")).toBe("Fix the flaky test");
     // A parent moment without requests keeps the gate while the child's approval is open.
     const parent = moment(applyFixtureEvents([]).projection);
-    expect(reducer.update(null, parent, requestsOf(parent, children))).toEqual([]);
+    expect(reducer.update(null, parent, children)).toEqual([]);
     expect(reducer.pendingRequest()).toBe(true);
-    expect(reducer.update(parent, parent, requestsOf(parent))).toEqual([
+    expect(reducer.update(parent, parent, [])).toEqual([
       { kind: "request-cleared", key: "child:env\u0000child:child-request" },
     ]);
   });
@@ -314,12 +323,12 @@ describe("thread events for voice", () => {
     });
     const previous = moment({ ...start, turnItems: [watched, ...start.turnItems.slice(1)] });
     const reducer: ThreadEventReducer = createThreadEventReducer();
-    reducer.update(null, previous, requestsOf(previous));
+    reducer.update(null, previous, []);
     const next = moment(
       applyFixtureEvents(t.tool("run-1", "later", "rg", {}), previous.projection).projection,
     );
     reads = 0;
-    reducer.update(previous, next, { own: null, children: [] });
+    reducer.update(previous, next, []);
     expect(reads).toBe(0);
   });
 

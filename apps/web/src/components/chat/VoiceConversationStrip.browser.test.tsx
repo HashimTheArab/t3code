@@ -108,7 +108,6 @@ const REASONS = [
   "Send a first message to talk",
   "Return to the thread to talk",
   "Voice conversations need HTTPS or localhost.",
-  "This browser cannot keep voice to one tab, so conversations are unavailable.",
   "This browser cannot capture audio.",
   "Choose where speech is transcribed in Settings → Voice.",
   "Waiting for the thread to sync",

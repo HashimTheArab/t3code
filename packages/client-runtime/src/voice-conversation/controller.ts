@@ -412,8 +412,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     sync();
   }
 
-  const failed = (entry: Current) => close(entry, false, entry.heard);
-
   function finish(entry: Current, cut: UtteranceCut) {
     if (entry.stage !== "hearing" || entry.utterance === null) return;
     entry.stage = "transcribing";
@@ -433,7 +431,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         if (entry.mode === "held" && !entry.released) return emit();
         handOff(entry, transcript);
       },
-      () => failed(entry),
+      () => close(entry, false, entry.heard),
     );
   }
 
