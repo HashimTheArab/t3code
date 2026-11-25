@@ -1,4 +1,5 @@
 import type { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 
 import type {
   ConversationThreadView,
@@ -12,6 +13,7 @@ import type { VoiceThreadEvent } from "./events.ts";
 import type { Onset } from "./onset.ts";
 import { isCancelPhrase, isTranscriptionHallucination } from "./phrases.ts";
 import { createSpeechQueue, type SpeechDeps, type SpeechState } from "./speech.ts";
+import { VoiceTranscriptionError } from "../voice-input/transcription.ts";
 import {
   acquireVoiceSession,
   releaseVoiceSession,
@@ -29,6 +31,10 @@ const PRESENCE_MS = 30 * 60_000;
 const FRAMES_LOST_MS = 2_000;
 const FIRST_FRAME_MS = 10_000; // from a granted source: audio graph startup
 const ECHO_TAIL_MS = 300; // half-duplex: output latency and room echo after our audio stops
+
+const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
+const isTranscriptionBusy = (error: unknown) =>
+  isVoiceTranscriptionError(error) && error.code === "busy";
 
 /** The microphone side of a conversation; it runs the onset gate over its own frames. */
 export interface ConversationCapture {
@@ -92,7 +98,10 @@ export interface Utterance {
   stream(): Promise<"ok" | "busy">;
   /** Stops capture at the cut at once, even before the destination accepted; idempotent. */
   seal(cut: UtteranceCut): void;
-  /** Transcribes through the sealed cut; settles once the destination is released. */
+  /**
+   * Transcribes through the sealed cut; settles once the destination is released.
+   * Rejects with a `busy` `VoiceTranscriptionError` when the transcriber's slot stayed taken.
+   */
   end(): Promise<UtteranceTranscript>;
   /** The user muted: true when it withdrew, before its audio reached the transcriber. */
   mute(): boolean;
@@ -134,7 +143,7 @@ export interface ConversationState {
   /** The last utterance's text, set once its single transcription returned, sent or dropped. */
   readonly transcript: { readonly text: string; readonly seq: number } | null;
   readonly notice: {
-    readonly kind: "didnt-catch-that" | UtteranceDropReason;
+    readonly kind: "didnt-catch-that" | "transcription-busy" | UtteranceDropReason;
     readonly seq: number;
   } | null;
 }
@@ -403,12 +412,12 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     if (session) capture.cut();
   }
 
-  function close(entry: Current, cancel: boolean, didntCatch = false) {
+  function close(entry: Current, cancel: boolean, notice: boolean | "transcription-busy" = false) {
     if (current !== entry) return;
     current = null;
     if (cancel) entry.utterance?.cancel();
     release(); // before the ledger's change can re-arm
-    if (didntCatch) show("didnt-catch-that");
+    if (notice) show(notice === true ? "didnt-catch-that" : notice);
     sync();
   }
 
@@ -431,7 +440,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         if (entry.mode === "held" && !entry.released) return emit();
         handOff(entry, transcript);
       },
-      () => close(entry, false, entry.heard),
+      (error) =>
+        close(entry, false, isTranscriptionBusy(error) ? "transcription-busy" : entry.heard),
     );
   }
 

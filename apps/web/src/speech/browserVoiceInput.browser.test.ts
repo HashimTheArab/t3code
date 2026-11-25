@@ -1353,11 +1353,11 @@ describe("conversation capture", () => {
   });
 
   it.each([
-    ["is transcribed", false],
-    ["fails once when the slot is busy", true],
+    ["is transcribed", 0],
+    ["is retried on capture time when an older environment refuses its busy slot", 1],
   ])(
     "a recording refused by a socket uploads once that socket closed, and %s",
-    async (_label, busy) => {
+    async (_label, busyAnswers) => {
       const fallback = scriptedFallback({
         speechAt: 1_100 * MS,
         endAt: 2_000 * MS,
@@ -1371,6 +1371,7 @@ describe("conversation capture", () => {
         route: (request) => {
           if (!request.url.endsWith("/api/voice/transcribe")) return undefined;
           uploads.push({ request, released });
+          const busy = uploads.length <= busyAnswers;
           return Promise.resolve(busy ? speechBusy() : Response.json({ text: "after the slot" }));
         },
       });
@@ -1388,17 +1389,52 @@ describe("conversation capture", () => {
 
       released = true;
       socket.acknowledgeClose();
-      await vi.waitFor(() => expect(h.state().status).not.toEqual({ kind: "transcribing" }));
-      h.play(500, "silence");
-      expect(uploads.map((upload) => upload.released)).toEqual([true]);
-      const pcm = await transcribedPcm(uploads[0]!.request);
+      await vi.waitFor(() => expect(uploads).toHaveLength(1));
+      h.play(100, "silence");
+      expect(uploads).toHaveLength(1);
+      h.play(200, "silence");
+      await vi.waitFor(() =>
+        expect(h.submits.map((submit) => submit.text)).toEqual(["after the slot"]),
+      );
+      expect(uploads.map((upload) => upload.released)).toEqual(
+        Array.from({ length: busyAnswers + 1 }, () => true),
+      );
+      const pcm = await transcribedPcm(uploads.at(-1)!.request);
       expect(positions(h.heard, 0, pcm)).toEqual({ start: 500 * MS, end: 1_800 * MS });
-      if (busy) {
-        expect(h.submits).toEqual([]);
-        expect(h.state().notice).toMatchObject({ kind: "didnt-catch-that" });
-      } else expect(h.submits.map((submit) => submit.text)).toEqual(["after the slot"]);
     },
   );
+
+  it("a batch upload whose slot stays busy gives up and says transcription was busy", async () => {
+    const fallback = scriptedFallback({
+      speechAt: 1_100 * MS,
+      endAt: 2_000 * MS,
+      endSample: 1_800 * MS,
+    });
+    let uploads = 0;
+    await using h = await conversation({
+      fallback: fallback.create,
+      route: (request) => {
+        if (!request.url.endsWith("/api/voice/transcribe")) return undefined;
+        uploads++;
+        return Promise.resolve(speechBusy());
+      },
+    });
+    h.play(1_000, "silence");
+    h.play(800, "speech");
+    const socket = await h.socket(0);
+    h.play(300, "silence");
+    socket.open();
+    socket.receive({ type: "ready", endpointing: false });
+    await vi.waitFor(() => expect(uploads).toBe(1));
+    for (let retry = 1; retry <= 8; retry++) {
+      h.play(300, "silence"); // past the retry delay, on capture time
+      await vi.waitFor(() => expect(uploads).toBe(retry + 1));
+    }
+    await vi.waitFor(() => expect(h.state().notice).toMatchObject({ kind: "transcription-busy" }));
+    h.play(1_000, "silence");
+    expect(uploads).toBe(9);
+    expect(h.submits).toEqual([]);
+  });
 
   it("an older open that fails after a reopen leaves the newer capture's utterance and devicechange alone", async () => {
     const modules: Array<PromiseWithResolvers<void>> = [];

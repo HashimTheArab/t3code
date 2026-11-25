@@ -129,6 +129,10 @@ function noticeLabel(
     case "empty":
     case "didnt-catch-that":
       return resolve(msg("Not sent: could not make that out"));
+    case "transcription-busy":
+      return resolve(
+        msg("Live transcription is busy with another recording. Try again in a moment."),
+      );
   }
 }
 
@@ -378,7 +382,10 @@ function ActiveStrip(props: {
   if (nextNoticeAt !== noticeAt) setNoticeAt(nextNoticeAt);
   const notice = nextNoticeAt.transcript === transcriptSeq ? state.notice : null;
   const dropped =
-    notice !== null && notice.kind !== "too-short" && notice.kind !== "didnt-catch-that"
+    notice !== null &&
+    notice.kind !== "too-short" &&
+    notice.kind !== "didnt-catch-that" &&
+    notice.kind !== "transcription-busy"
       ? (state.transcript?.text ?? "")
       : "";
 

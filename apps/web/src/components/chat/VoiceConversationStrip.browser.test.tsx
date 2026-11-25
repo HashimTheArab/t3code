@@ -373,6 +373,24 @@ it("shows each voice message's status, with a way out for one that was not sent"
     );
     await expect.element(screen.getByText("Not sent: could not make that out")).toBeVisible();
   }
+  // A slot that stayed busy says so, and offers no earlier transcript to move.
+  await screen.rerender(
+    strip({
+      ...voice,
+      state: conversationState({
+        transcript: { text: "run the tests", seq: 3 },
+        notice: { kind: "transcription-busy", seq: 6 },
+      }),
+    }),
+  );
+  await expect
+    .element(
+      screen.getByText("Live transcription is busy with another recording. Try again in a moment."),
+    )
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Move to composer" }))
+    .not.toBeInTheDocument();
 });
 
 it("speaks state only while capture is closed, and never captions", async () => {
