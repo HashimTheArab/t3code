@@ -40,9 +40,15 @@ import {
   type SpeechModel,
 } from "./model.ts";
 import { createEndpointer, type EndpointerEvent } from "./endpointer.ts";
-import { listNativeSpeechGpuDevices, loadNativeSpeechModel, loadNativeVad } from "./native.ts";
+import {
+  listNativeSpeechGpuDevices,
+  loadNativeSpeechModel,
+  loadNativeTurn,
+  loadNativeVad,
+} from "./native.ts";
 import { nativeSpeechLanguage } from "./nativeLanguage.ts";
 import { SILERO_VAD } from "./silero.ts";
+import { SMART_TURN, SMART_TURN_SAMPLES, SMART_TURN_UNFINISHED } from "./smartTurn.ts";
 import { isSpeechPlatformSupported } from "./platform.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 
@@ -130,6 +136,7 @@ const isSpeechError = Schema.is(
 
 type LoadedModel = Awaited<ReturnType<typeof loadNativeSpeechModel>>;
 type LoadedVad = Awaited<ReturnType<typeof loadNativeVad>>;
+type LoadedTurn = Awaited<ReturnType<typeof loadNativeTurn>>;
 type SpeechModels = { readonly models: ReadonlyArray<EnvironmentSpeechModel> };
 
 export type SpeechStream = {
@@ -209,6 +216,9 @@ const UNLOAD_MILLISECONDS: Record<Exclude<SpeechModelUnloadTimeout, "never">, nu
 const VAD_LOAD_DEADLINE = "5 seconds";
 const VAD_RESET_DEADLINE = "1 second";
 const VAD_FEED_DEADLINE = "2 seconds";
+// A verdict after the 22nd silent frame can no longer extend the pause.
+const TURN_PREDICT_DEADLINE = "1 second";
+const TURN_RETRY_MILLISECONDS = 10 * 60_000;
 
 const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
@@ -229,6 +239,10 @@ const make = Effect.gen(function* () {
   let autoCpuModel: string | undefined;
   let loading: Promise<LoadedModel> | undefined;
   let vad: LoadedVad | undefined;
+  // Optional: without a published worker, endpointing streams keep the silence rule.
+  let turn: LoadedTurn | undefined;
+  let preparingTurn = false;
+  let turnRetryAt = 0;
   const discoverGpuDevices = yield* Effect.tryPromise({
     try: () => listNativeSpeechGpuDevices(),
     catch: (cause) => new SpeechOperationError({ operation: "discover GPU devices", cause }),
@@ -256,7 +270,7 @@ const make = Effect.gen(function* () {
   const clearUnloadTimer = () => Queue.offerUnsafe(unloadRequests, null);
   const scheduleUnload = (minimumDelayMs = 0) => {
     clearUnloadTimer();
-    if (!(model || vad) || closing || unloadTimeout === "never") return;
+    if (!(model || vad || turn) || closing || unloadTimeout === "never") return;
     Queue.offerUnsafe(unloadRequests, {
       deadline: now() + Math.max(minimumDelayMs, UNLOAD_MILLISECONDS[unloadTimeout]),
     });
@@ -283,6 +297,15 @@ const make = Effect.gen(function* () {
     if (vad === target) vad = undefined;
     void target.dispose().catch(() => undefined);
   };
+  const disposeTurn = async () => {
+    const target = turn;
+    turn = undefined;
+    await target?.dispose();
+  };
+  const dropTurn = (target: LoadedTurn) => {
+    if (turn === target) turn = undefined;
+    void target.dispose().catch(() => undefined);
+  };
   // Stops the isolated process without waiting for native work to settle.
   const dropModel = (target: LoadedModel) => {
     forgetModel(target);
@@ -301,7 +324,7 @@ const make = Effect.gen(function* () {
       closing = true;
       clearUnloadTimer();
       lifetime.abort();
-      await Promise.all([disposeModel(), disposeVad()]);
+      await Promise.all([disposeModel(), disposeVad(), disposeTurn()]);
     }),
   );
 
@@ -318,7 +341,7 @@ const make = Effect.gen(function* () {
                 return;
               }
               yield* Effect.promise(() =>
-                Promise.all([disposeModel(), disposeVad()]).catch(() => undefined),
+                Promise.all([disposeModel(), disposeVad(), disposeTurn()]).catch(() => undefined),
               ).pipe(Effect.uninterruptible);
             }),
           ),
@@ -954,18 +977,20 @@ const make = Effect.gen(function* () {
     };
   });
 
-  // Every VAD request settles in time or kills its worker; None means the worker is gone.
-  const vadCall = <A>(
-    target: LoadedVad,
-    run: (vad: LoadedVad) => Promise<A>,
+  // Every worker request settles in time or kills its worker; None means the worker is gone.
+  const workerCall = <T, A>(
+    drop: (target: T) => void,
+    target: T,
+    run: (target: T) => Promise<A>,
     deadline: Duration.Input,
-  ) =>
+  ): Effect.Effect<Option.Option<A>> =>
     Effect.tryPromise({
       try: (signal) => {
-        signal.addEventListener("abort", () => dropVad(target), { once: true });
+        // Registered before the request, so teardown can never leave it holding the worker.
+        signal.addEventListener("abort", () => drop(target), { once: true });
         return run(target);
       },
-      catch: () => dropVad(target),
+      catch: () => drop(target),
     }).pipe(
       Effect.timeoutOption(deadline),
       Effect.catch(() => Effect.succeedNone),
@@ -990,7 +1015,10 @@ const make = Effect.gen(function* () {
     const path = yield* acquireSilenceModel("recording");
     if (path === undefined) return undefined;
     const cached = vad;
-    if (cached && Option.isSome(yield* vadCall(cached, (v) => v.reset(), VAD_RESET_DEADLINE)))
+    if (
+      cached &&
+      Option.isSome(yield* workerCall(dropVad, cached, (v) => v.reset(), VAD_RESET_DEADLINE))
+    )
       return cached;
     const fresh = yield* loadVad(path);
     if (Option.isNone(fresh)) {
@@ -1000,6 +1028,72 @@ const make = Effect.gen(function* () {
     vad = fresh.value;
     return fresh.value;
   });
+
+  const backOffTurn = Effect.sync(() => {
+    turnRetryAt = now() + TURN_RETRY_MILLISECONDS;
+  });
+
+  // Never touches `downloading`, so a background fetch never makes speech busy.
+  const prepareTurn = Effect.suspend(() => {
+    if (turn || preparingTurn || closing || now() < turnRetryAt) return Effect.void;
+    preparingTurn = true;
+    return store.download(SMART_TURN).pipe(
+      Effect.timeout("2 minutes"),
+      Effect.flatMap((path) =>
+        attempt("end-of-turn model load", (signal) =>
+          loadNativeTurn(path, AbortSignal.any([signal, lifetime.signal])),
+        ).pipe(Effect.timeout(VAD_LOAD_DEADLINE)),
+      ),
+      Effect.matchEffect({
+        onSuccess: (loaded) =>
+          Effect.sync(() => {
+            if (closing) return void loaded.dispose().catch(() => undefined);
+            turn = loaded;
+            // Silero's unload timer releases this too, unless it already fired while this loaded.
+            if (!(model || vad)) scheduleUnload();
+          }),
+        onFailure: (cause) =>
+          backOffTurn.pipe(
+            Effect.andThen(
+              Effect.logWarning("Smart Turn unavailable; hands-free keeps the silence rule.", {
+                cause,
+              }),
+            ),
+          ),
+      }),
+      Effect.ensuring(
+        Effect.sync(() => {
+          preparingTurn = false;
+        }),
+      ),
+      Effect.forkIn(scope),
+      Effect.asVoid,
+    );
+  });
+
+  // Extends the pause only for a timely unfinished verdict; anything else keeps the silence rule.
+  const judgePause = (worker: LoadedTurn, pcm: Float32Array, extend: () => void) =>
+    workerCall(
+      dropTurn,
+      worker,
+      (w) => w.tryPredict(pcm) ?? Promise.resolve(undefined),
+      TURN_PREDICT_DEADLINE,
+    ).pipe(
+      Effect.flatMap(
+        Option.match({
+          onNone: () =>
+            backOffTurn.pipe(
+              Effect.andThen(
+                Effect.logDebug("Smart Turn failed; the pause keeps the silence rule."),
+              ),
+            ),
+          onSome: (probability) =>
+            Effect.sync(() => {
+              if (probability !== undefined && probability <= SMART_TURN_UNFINISHED) extend();
+            }),
+        }),
+      ),
+    );
 
   const openEndpointingStream = Effect.fnUntraced(function* (
     options: SpeechTranscriptionOptions,
@@ -1015,6 +1109,8 @@ const make = Effect.gen(function* () {
       utterance = (pcm) => transcribePcm(pcm, options, settings, session !== undefined);
     }
     let session = yield* acquireVadSession();
+    if (session) yield* prepareTurn;
+    const streamScope = yield* Effect.scope;
     let scoring: LoadedVad | undefined;
     // Work still running when the stream closes must not outlive it into the next stream.
     yield* Effect.addFinalizer(() =>
@@ -1026,6 +1122,17 @@ const make = Effect.gen(function* () {
     const received: Float32Array[] = [];
     let byteLength = 0;
     let cutoff: number | undefined;
+    const copyReceived = (start: number, end: number) => {
+      const pcm = new Float32Array(end - start);
+      let offset = 0;
+      for (const chunk of received) {
+        if (offset >= end) break;
+        const from = Math.max(0, start - offset);
+        if (from < chunk.length) pcm.set(chunk.subarray(from, end - offset), offset + from - start);
+        offset += chunk.length;
+      }
+      return pcm;
+    };
     const stream: EndpointingStream = {
       endpointing: session !== undefined,
       feed: Effect.fnUntraced(function* (bytes) {
@@ -1044,9 +1151,12 @@ const make = Effect.gen(function* () {
         const target = session;
         if (!target || endpointer.done) return [];
         scoring = target;
-        const probabilities = yield* vadCall(target, (v) => v.feed(pcm), VAD_FEED_DEADLINE).pipe(
-          Effect.ensuring(Effect.sync(() => (scoring = undefined))),
-        );
+        const probabilities = yield* workerCall(
+          dropVad,
+          target,
+          (v) => v.feed(pcm),
+          VAD_FEED_DEADLINE,
+        ).pipe(Effect.ensuring(Effect.sync(() => (scoring = undefined))));
         if (Option.isNone(probabilities)) {
           session = undefined;
           yield* Effect.logWarning(
@@ -1059,18 +1169,20 @@ const make = Effect.gen(function* () {
           if (event.type === "endpoint") cutoff = event.endSample;
           if (event.type === "no-speech") cutoff = 0;
         }
+        const worker = turn;
+        const pause = worker ? endpointer.askTurn() : undefined;
+        if (worker && pause !== undefined)
+          yield* judgePause(
+            worker,
+            copyReceived(Math.max(0, byteLength / 4 - SMART_TURN_SAMPLES), byteLength / 4),
+            () => endpointer.extend(pause),
+          ).pipe(Effect.forkIn(streamScope));
         return events;
       }),
       finish: (endSample) =>
         Effect.suspend(() => {
           const total = byteLength / 4;
-          const pcm = new Float32Array(Math.min(cutoff ?? total, endSample ?? total, total));
-          let offset = 0;
-          for (const chunk of received) {
-            if (offset >= pcm.length) break;
-            pcm.set(chunk.subarray(0, pcm.length - offset), offset);
-            offset += chunk.length;
-          }
+          const pcm = copyReceived(0, Math.min(cutoff ?? total, endSample ?? total, total));
           return pcm.length === 0 ? Effect.succeed("") : utterance(pcm);
         }),
     };

@@ -13,15 +13,28 @@ const NEGATIVE = 0.35;
 const CONFIRM_POSITIVE_FRAMES = 8;
 const CONFIRM_WINDOW_FRAMES = 16;
 const HANGOVER_FRAMES = 22;
+// Smart Turn trained on 200 ms of trailing silence; an unfinished thought may hold the pause to ~2 s.
+const TURN_ASK_FRAMES = 6;
+const UNFINISHED_HANGOVER_FRAMES = 62;
 const END_PAD_SAMPLES = 3200;
 const NO_SPEECH_FRAMES = 47;
 
-/** Turns in-order Silero frame probabilities into utterance events; emits nothing after endpoint or no-speech. */
+/**
+ * Turns in-order Silero frame probabilities into utterance events; emits nothing after endpoint or no-speech.
+ * A pause's hangover is extended only between pushes, so a verdict never ends a turn earlier.
+ */
 export function createEndpointer() {
   let frame = 0;
   let done = false;
   let candidate: number[] | undefined; // positive frame indices; the first is the onset
-  let speech: { positives: number; silentFrom: number | undefined } | undefined;
+  let speech:
+    | {
+        positives: number;
+        silentFrom: number | undefined;
+        askedPause?: number;
+        extendedPause?: number;
+      }
+    | undefined;
 
   const score = (probability: number): EndpointerEvent | undefined => {
     const index = frame++;
@@ -32,7 +45,9 @@ export function createEndpointer() {
         return;
       }
       speech.silentFrom ??= index;
-      if (index - speech.silentFrom + 1 < HANGOVER_FRAMES) return;
+      const hangover =
+        speech.extendedPause === speech.silentFrom ? UNFINISHED_HANGOVER_FRAMES : HANGOVER_FRAMES;
+      if (index - speech.silentFrom + 1 < hangover) return;
       done = true;
       return {
         type: "endpoint",
@@ -77,6 +92,18 @@ export function createEndpointer() {
         if (event) events.push(event);
       }
       return events;
+    },
+    /** The current pause's id the first time it is long enough to judge, else undefined. */
+    askTurn(): number | undefined {
+      if (done || speech?.silentFrom === undefined || speech.askedPause === speech.silentFrom)
+        return;
+      if (frame - speech.silentFrom < TURN_ASK_FRAMES) return;
+      speech.askedPause = speech.silentFrom;
+      return speech.silentFrom;
+    },
+    /** Holds that pause for an unfinished thought; ignored once speech resumed or the turn ended. */
+    extend(pause: number) {
+      if (!done && speech?.silentFrom === pause) speech.extendedPause = pause;
     },
   };
 }

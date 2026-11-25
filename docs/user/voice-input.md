@@ -124,7 +124,8 @@ its first message. Press the button again or **End** on the strip to stop; leavi
 thread ends it too, and the agent keeps working in text.
 
 - **Listening** in **Settings → Voice → Conversations** picks the mode for the next
-  conversation. **Hands-free** sends what you said when you stop talking. **Push-to-talk**
+  conversation. **Hands-free** sends what you said when you stop talking. When an environment
+  transcribes, a pause mid-sentence gets up to about two seconds for you to go on. **Push-to-talk**
   records only while you hold the dictation shortcut or the strip's talk button, and sends
   when you let go.
 - A message that is only "cancel" or "never mind" is dropped, and the strip shows why.

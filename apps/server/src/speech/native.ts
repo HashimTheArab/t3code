@@ -4,10 +4,12 @@ import * as NodeSea from "node:sea";
 import type { SpeechStreamText } from "@t3tools/contracts";
 import { createSpeechAudio } from "./audio.ts";
 import { VAD_FRAME_SAMPLES } from "./endpointer.ts";
+import { SMART_TURN_SESSION, whisperFeatures } from "./smartTurn.ts";
 
 // Inline the small child entry so the packaged CLI does not need a separate worker artifact.
 const entry = `
 const createSpeechAudio = ${createSpeechAudio.toString()};
+const whisperFeatures = ${whisperFeatures.toString()};
 let speech;
 let model;
 let vadModel;
@@ -22,6 +24,7 @@ let scored;
 let revision;
 let texts;
 let heardAudio;
+let turn;
 const warnVad = () => console.warn("Silero silence filtering unavailable; preserving raw recording and using bounded ASR chunks.");
 const resetAsr = () => {
   if (stream) stream.reset();
@@ -183,6 +186,20 @@ process.on("message", async (message) => {
       const result = await vad.streamFeed(message.pcm);
       process.send({ type: "t3-speech-reply", ok: true, firstFrame: result.firstFrame,
         probs: Array.from(result.probs) });
+    } else if (message.kind === "turn-load") {
+      // Resolved from the server package, never from the launch directory.
+      const ort = createRequire(baseUrl)("onnxruntime-web");
+      ort.env.wasm.numThreads = 1;
+      const { readFile } = await import("node:fs/promises");
+      const session = await ort.InferenceSession.create(await readFile(message.path),
+        ${JSON.stringify(SMART_TURN_SESSION)});
+      turn = { ort, session };
+      process.send({ type: "t3-speech-reply", ok: true });
+    } else if (message.kind === "turn") {
+      const input = new turn.ort.Tensor("float32", whisperFeatures(message.pcm), [1, 80, 800]);
+      const output = await turn.session.run({ input_features: input });
+      process.send({ type: "t3-speech-reply", ok: true,
+        probability: output[turn.session.outputNames[0]].data[0] });
     } else if (message.kind === "transcribe") {
       await begin(message, false);
       await feed(message.pcm, true);
@@ -214,6 +231,7 @@ type Reply = {
   readonly preview?: SpeechStreamText | null;
   readonly firstFrame?: unknown;
   readonly probs?: unknown;
+  readonly probability?: unknown;
 };
 
 // transcribe-cpp has an import-only export. Load its disk entry with require so
@@ -429,6 +447,31 @@ export async function loadNativeVad(path: string, signal: AbortSignal, moduleUrl
         throw new Error("Invalid speech VAD response.");
       frames += probs.length;
       return probs as number[];
+    },
+    dispose,
+  };
+}
+
+/**
+ * Loads Smart Turn alone in a CPU-only process. `tryPredict` resolves the completion probability,
+ * or returns undefined while a prediction is still pending.
+ */
+export async function loadNativeTurn(path: string, signal: AbortSignal) {
+  const { send, dispose, pending } = spawnSpeechWorker(signal, true);
+  try {
+    await send({ kind: "turn-load", path });
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+  return {
+    tryPredict: (pcm: Float32Array) => {
+      if (pending()) return undefined;
+      return send({ kind: "turn", pcm }).then(({ probability }) => {
+        if (typeof probability !== "number" || !(probability >= 0 && probability <= 1))
+          throw new Error("Invalid Smart Turn response.");
+        return probability;
+      });
     },
     dispose,
   };

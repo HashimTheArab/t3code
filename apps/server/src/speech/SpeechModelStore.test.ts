@@ -163,10 +163,14 @@ it.effect("cleans only download partials on cancellation or restart", () =>
     const orphan = `${h.stale}.f660de6c-e172-4146-8ffe-d3c32eb48cd4.part`;
     yield* h.fs.writeFile(orphan, bytes.subarray(0, SPLIT));
     yield* h.fs.writeFileString(`${h.stale}.notes.part`, "not a download");
+    const turn = h.stale.replace(/\.gguf$/, ".onnx");
+    yield* h.fs.writeFile(turn, bytes);
+    yield* h.fs.writeFile(`${turn}.0b6a3f0e-77c2-4d7e-9a51-3c1f0d2e4b6a.part`, bytes);
     yield* h.openStore;
     expect((yield* h.fs.readDirectory(h.directory)).sort()).toEqual([
       "model.gguf",
       "model.gguf.notes.part",
+      "model.onnx",
     ]);
   }).pipe(Effect.provide(dependencies)),
 );

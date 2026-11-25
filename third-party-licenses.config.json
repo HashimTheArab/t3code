@@ -1,6 +1,21 @@
 {
   "customNotices": [
     {
+      "bundles": ["server"],
+      "license": "BSD-2-Clause",
+      "name": "Smart Turn v3.2 end-of-turn model by Daily",
+      "sourceUrl": "https://huggingface.co/pipecat-ai/smart-turn-v3/tree/f766f81d3cfdf7737ac64aad813d91bbfd56bf93",
+      "generatedNotices": [
+        {
+          "licenseId": "BSD-2-Clause",
+          "preamble": [
+            "Hands-free voice conversations download smart-turn-v3.2-cpu.onnx from Hugging Face on first use; it is not bundled.\nUpstream project: https://github.com/pipecat-ai/smart-turn"
+          ],
+          "copyrights": ["Copyright (c) 2024–2025, Daily"]
+        }
+      ]
+    },
+    {
       "bundles": ["desktop", "mobile"],
       "license": "MIT",
       "name": "Apple Speech engine (adapted from @react-native-ai/apple)",
@@ -256,6 +271,30 @@
     }
   ],
   "packageOverrides": [
+    {
+      "name": "onnxruntime-web",
+      "version": "1.31.1",
+      "license": "MIT",
+      "sourceUrl": "https://github.com/microsoft/onnxruntime",
+      "noticeFile": "scripts/licenses/onnxruntime-web.LICENSE"
+    },
+    {
+      "name": "onnxruntime-common",
+      "version": "1.31.1",
+      "license": "MIT",
+      "sourceUrl": "https://github.com/microsoft/onnxruntime",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Microsoft Corporation"]
+      }
+    },
+    {
+      "name": "guid-typescript",
+      "version": "1.0.9",
+      "license": "ISC",
+      "sourceUrl": "https://github.com/NicolasDeveloper/guid-typescript",
+      "noticeFile": "scripts/licenses/guid-typescript.LICENSE"
+    },
     {
       "name": "entities",
       "version": "8.1.0",

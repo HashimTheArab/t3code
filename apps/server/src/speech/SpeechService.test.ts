@@ -18,6 +18,7 @@ import { listNativeSpeechGpuDevices } from "./native.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 import * as SpeechService from "./SpeechService.ts";
 import { SILERO_VAD } from "./silero.ts";
+import { SMART_TURN } from "./smartTurn.ts";
 
 const native = vi.hoisted(() => ({
   backend: "Vulkan0",
@@ -59,6 +60,15 @@ const loadVad = vi.hoisted(() =>
     throw new Error("unset");
   }),
 );
+type FakeTurn = {
+  tryPredict: (pcm: Float32Array) => Promise<number> | undefined;
+  dispose: () => Promise<void>;
+};
+const loadTurn = vi.hoisted(() =>
+  vi.fn(async (_path: string, _signal: AbortSignal): Promise<FakeTurn> => {
+    throw new Error("unset");
+  }),
+);
 const readyModels = vi.hoisted(() => new Set(["test-model", "fallback-model"]));
 const modelDefinitions = vi.hoisted(() => [
   {
@@ -95,6 +105,7 @@ const modelDefinitions = vi.hoisted(() => [
 vi.mock("./native.ts", () => ({
   loadNativeSpeechModel: loadNative,
   loadNativeVad: loadVad,
+  loadNativeTurn: loadTurn,
   listNativeSpeechGpuDevices: vi.fn(async () => [{ id: '["vulkan","gpu-1"]', name: "Test GPU" }]),
 }));
 vi.mock("./model.ts", () => ({
@@ -132,6 +143,7 @@ const pcm = () => new Uint8Array(new Float32Array([0.25]).buffer);
 beforeEach(() => {
   vi.clearAllMocks();
   loadNative.mockReset();
+  loadTurn.mockReset().mockRejectedValue(new Error("unset"));
   native.finish.mockReset();
   native.backend = "Vulkan0";
   native.supportsVocabulary = false;
@@ -1078,7 +1090,7 @@ it.effect("reuses a healthy Silero worker and replaces one whose reset or load h
   }).pipe(Effect.provide(layer)),
 );
 
-it.effect("disposes a VAD-only cache on idle unload, and on shutdown when unload is off", () =>
+it.effect("disposes Silero and Smart Turn on idle unload, and on shutdown when unload is off", () =>
   Effect.gen(function* () {
     const start = Effect.gen(function* () {
       const speech = yield* SpeechService.SpeechService;
@@ -1099,15 +1111,66 @@ it.effect("disposes a VAD-only cache on idle unload, and on shutdown when unload
       expect(idle.dispose).toHaveBeenCalledOnce();
     }).pipe(Effect.provide(layer));
 
+    // Unloading at once, Smart Turn can finish loading after Silero is already gone.
+    const unloaded = Promise.withResolvers<void>();
+    loadVad.mockResolvedValueOnce({ ...fakeVad(), dispose: async () => unloaded.resolve() });
+    const released = Promise.withResolvers<void>();
+    const turn = { tryPredict: vi.fn(), dispose: async () => released.resolve() };
+    const loaded = Promise.withResolvers<FakeTurn>();
+    loadTurn.mockReturnValueOnce(loaded.promise);
+    yield* Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      yield* speech.updateModelUnloadTimeout("immediately");
+      yield* start;
+      yield* Effect.promise(() => unloaded.promise);
+      loaded.resolve(turn);
+      yield* Effect.promise(() => released.promise);
+    }).pipe(Effect.provide(layer));
+
     const kept = fakeVad();
     loadVad.mockResolvedValueOnce(kept);
+    const keptTurn = { tryPredict: vi.fn(), dispose: vi.fn(async () => {}) };
+    const keptLoad = Promise.resolve(keptTurn);
+    loadTurn.mockReturnValueOnce(keptLoad);
     yield* Effect.gen(function* () {
       const speech = yield* SpeechService.SpeechService;
       yield* speech.updateModelUnloadTimeout("never");
       yield* start;
+      yield* Effect.promise(() => keptLoad);
       yield* TestClock.adjust("1 hour");
       expect(kept.dispose).not.toHaveBeenCalled();
+      expect(keptTurn.dispose).not.toHaveBeenCalled();
     }).pipe(Effect.provide(layer));
     expect(kept.dispose).toHaveBeenCalledOnce();
+    expect(keptTurn.dispose).toHaveBeenCalledOnce();
   }),
+);
+
+it.effect("bounds a stalled Smart Turn download and waits 10 minutes before trying again", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    download.mockImplementation((model) =>
+      model.id === SMART_TURN.id
+        ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+        : Effect.succeed("test.gguf"),
+    );
+    loadVad.mockImplementation(async () => fakeVad());
+    const turnDownloads = () =>
+      download.mock.calls.filter(([model]) => model.id === SMART_TURN.id).length;
+    const speech = yield* SpeechService.SpeechService;
+    const open = speech
+      .startEndpointingStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS)
+      .pipe(Effect.scoped);
+    yield* open;
+    yield* Deferred.await(started);
+    yield* open;
+    expect(turnDownloads()).toBe(1);
+    yield* TestClock.adjust("2 minutes");
+    yield* open;
+    expect(turnDownloads()).toBe(1);
+    yield* TestClock.adjust("10 minutes");
+    yield* open;
+    expect(turnDownloads()).toBe(2);
+    expect(loadTurn).not.toHaveBeenCalled();
+  }).pipe(Effect.provide(layer)),
 );
