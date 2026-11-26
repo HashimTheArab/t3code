@@ -22,9 +22,10 @@ export class FrontModelError extends Schema.TaggedError<FrontModelError>()("Fron
 
 /** A provider instance's own model as a voice front model, on the user's sign-in. */
 export interface ProviderFrontModel {
-  /** Where this instance would send the user's words now, or why it cannot, quota included. */
+  readonly model: string; // the slug usage windows are matched against
+  /** Where this instance would send the user's words now, or why it cannot. */
   authorize(): Effect.Effect<
-    FrontModelRoute | { readonly unavailable: "not-configured" | "policy-blocked" | "usage-limit" }
+    FrontModelRoute | { readonly unavailable: "not-configured" | "policy-blocked" }
   >;
 }
 

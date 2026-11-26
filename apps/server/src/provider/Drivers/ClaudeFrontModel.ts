@@ -5,8 +5,6 @@ import {
   ProviderDriverKind,
   type ProviderInstanceId,
   ProviderSessionId,
-  type ServerProviderUsageLimits,
-  type ServerProviderUsageWindow,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -18,7 +16,6 @@ import {
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -42,7 +39,6 @@ import {
   claudeRateLimitEventToUpdate,
   type ClaudeScopedLimitNames,
   isClaudeBlockedAssistantRateLimit,
-  windowLimitsModel,
 } from "../claudeUsageLimits.ts";
 import type { ClaudeModelCatalog } from "../ClaudeModelCatalog.ts";
 import type { ClaudeCapabilitiesProbe } from "../ClaudeProvider.ts";
@@ -50,8 +46,9 @@ import { resolveClaudeSdkExecutablePath } from "./ClaudeExecutable.ts";
 import { hasClaudeManagedMcpConfig, makeClaudeEnvironment } from "./ClaudeHome.ts";
 import { readClaudeUserSettings } from "./ClaudeSkills.ts";
 
-/** The first CLI recorded answering `/clear` with no API request; above `client_composed`'s 2.1.248. */
-const CLAUDE_FRONT_MODEL_MIN_VERSION = "2.1.304";
+// `/clear` with no API request since 2.1.304; `get_hooks_listing` in the protocol of SDK 0.3.321,
+// which ships CLI 2.1.321.
+const CLAUDE_FRONT_MODEL_MIN_VERSION = "2.1.321";
 const CLEAR_TIMEOUT = Duration.seconds(2);
 const ANTHROPIC_ORIGIN = "https://api.anthropic.com";
 const FRONT_MODEL_SLUG =
@@ -93,6 +90,7 @@ const PROCESS_VARIABLES = [
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
   "CLAUDE_CONFIG_DIR",
+  "CLAUDE_SECURESTORAGE_CONFIG_DIR",
   "CLAUDE_CODE_ENTRYPOINT",
 ] as const;
 const FIXED_VARIABLES = {
@@ -104,17 +102,18 @@ const FIXED_VARIABLES = {
 
 /**
  * The front model's whole spawn environment: process values only, plus a sign-in token from the
- * user's settings `env`, which `settingSources: []` would otherwise drop.
+ * user's settings `env`, which `settingSources: []` would otherwise drop. Undefined for a relative
+ * CLAUDE_CONFIG_DIR, which the neutral cwd would resolve elsewhere than the probe's did.
  */
 export const claudeFrontModelEnv = Effect.fn("claudeFrontModelEnv")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   processEnv: NodeJS.ProcessEnv,
-  probeDir: string, // a relative CLAUDE_CONFIG_DIR resolves here, as it did for the probe
 ) {
   const path = yield* Path.Path;
-  const env = { ...(yield* makeClaudeEnvironment(config, processEnv)) };
-  const configDir = env.CLAUDE_CONFIG_DIR?.trim();
-  if (configDir) env.CLAUDE_CONFIG_DIR = path.resolve(probeDir, configDir);
+  const env = yield* makeClaudeEnvironment(config, processEnv);
+  // Passed as the probe got it: Claude keys its macOS Keychain entry on this exact string.
+  const configDir = env.CLAUDE_CONFIG_DIR;
+  if (configDir?.trim() && !path.isAbsolute(configDir)) return undefined;
   const spawn: Record<string, string> = { ...FIXED_VARIABLES };
   for (const name of PROCESS_VARIABLES) {
     const value = env[name];
@@ -184,23 +183,6 @@ const AUTH_ERRORS: ReadonlySet<string> = new Set([
   "verification_required",
   "cloud_credential_error",
 ]);
-
-/**
- * Whether a spent window stops Haiku: a model-scoped allowance stops only its model, and past a
- * plan window the account keeps serving on extra usage until its spend cap.
- */
-const usageLimited = (limits: ServerProviderUsageLimits | undefined, now: number) => {
-  const spent = (window: ServerProviderUsageWindow) =>
-    window.usedPercent >= 100 &&
-    !(window.resetsAt !== undefined && Date.parse(window.resetsAt) <= now);
-  const windows = limits?.windows ?? [];
-  const spend = windows.find(({ id }) => id === "monthly_spend");
-  if (spend !== undefined && !spent(spend) && limits?.zeroSpendCap !== true) return false;
-  return windows.some(
-    (window) =>
-      window.id !== "monthly_spend" && spent(window) && windowLimitsModel(window, FRONT_MODEL_SLUG),
-  );
-};
 
 /** Why a turn's `result` did not end it clean, given what the turn saw on the way. */
 const resultFailure = (
@@ -428,16 +410,14 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
   });
 
   const frontModel: ProviderFrontModel = {
+    model: FRONT_MODEL_SLUG,
     authorize: Effect.fn("ClaudeFrontModel.authorize")(
       function* () {
         // Claude loads managed-mcp.json in place of all other MCP config and refuses strict mode.
         if (yield* hasClaudeManagedMcpConfig()) return { unavailable: "policy-blocked" } as const;
         if (!(yield* runnable)) return { unavailable: "not-configured" } as const;
-        const { usageLimits } = yield* input.snapshot.getSnapshot;
-        if (usageLimited(usageLimits, yield* Clock.currentTimeMillis)) {
-          return { unavailable: "usage-limit" } as const;
-        }
-        const env = yield* claudeFrontModelEnv(input.config, input.processEnv, input.stateDir);
+        const env = yield* claudeFrontModelEnv(input.config, input.processEnv);
+        if (env === undefined) return { unavailable: "not-configured" } as const;
         return {
           destination: ANTHROPIC_ORIGIN,
           label: `${input.displayName ?? "Claude"} (${new URL(ANTHROPIC_ORIGIN).host})`,

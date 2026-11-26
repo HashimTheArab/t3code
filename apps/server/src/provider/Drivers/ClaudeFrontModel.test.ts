@@ -19,8 +19,12 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
-import type { ClaudeAgentSdkQueryRunner } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import {
+  CLAUDE_HOOKS_LISTING_TIMEOUT,
+  type ClaudeAgentSdkQueryRunner,
+} from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { mergeClaudeProcessEnvironment } from "./ClaudeHome.ts";
 import { claudeFrontModelEnv } from "./ClaudeFrontModel.ts";
 import {
@@ -359,6 +363,28 @@ describe("Claude front model session", () => {
     ),
   );
 
+  it.effect("a CLI that never answers the hooks check fails the open and is stopped", () =>
+    withCli(({ cli, stateDir, homePath }) =>
+      Effect.gen(function* () {
+        const { instance } = yield* makeTestClaudeInstance({ stateDir, homePath });
+        const route = yield* routeOf(instance.frontModel);
+        cli.hooksListing = null;
+        const scope = yield* Scope.make();
+        const opening = yield* openSession(route).pipe(
+          Scope.provide(scope),
+          Effect.exit,
+          Effect.forkScoped,
+        );
+        const child = yield* cli.nextUnanswered;
+        yield* TestClock.adjust(CLAUDE_HOOKS_LISTING_TIMEOUT);
+        assert.strictEqual(failureOf(yield* Fiber.join(opening)), "failed");
+        yield* Scope.close(scope, Exit.void);
+        assert.isTrue(child.exited);
+        assert.strictEqual(yield* cli.pendingTurns, 0);
+      }),
+    ),
+  );
+
   it.effect("a CLI that fails to start ends its session without waiting for an exit", () =>
     withCli(({ cli, stateDir, homePath }) =>
       Effect.gen(function* () {
@@ -400,7 +426,7 @@ describe("Claude front model session", () => {
 
 describe("Claude front model eligibility", () => {
   it.effect(
-    "a managed MCP file, an old CLI, an unreported Haiku, a non-subscription sign-in or Haiku's quota spent spawn nothing",
+    "a managed MCP file, an old CLI, an unreported Haiku or a non-subscription sign-in spawn nothing",
     () =>
       withCli(({ cli, stateDir, homePath }) =>
         Effect.gen(function* () {
@@ -429,36 +455,6 @@ describe("Claude front model eligibility", () => {
               "not-configured",
             );
           }
-          const window = (id: string, usedPercent = 100) => ({
-            id,
-            kind: "weekly" as const,
-            label: id,
-            usedPercent,
-            resetsAt: "2099-01-01T00:00:00.000Z",
-          });
-          const quota = (
-            windows: ReadonlyArray<ReturnType<typeof window>>,
-            extra: { readonly zeroSpendCap?: boolean } = {},
-          ) =>
-            snapshot({
-              usageLimits: {
-                checkedAt: "2026-11-26T00:00:00.000Z",
-                windows: [...windows],
-                ...extra,
-              },
-            }).pipe(Effect.flatMap((ref) => refusal({ snapshot: ref })));
-          assert.strictEqual(yield* quota([window("five_hour")]), "usage-limit");
-          assert.strictEqual(yield* quota([window("seven_day_haiku")]), "usage-limit");
-          // Another model's weekly allowance does not stop Haiku.
-          assert.strictEqual(yield* quota([window("seven_day_sonnet")]), "ok");
-          // Past a plan window, extra usage keeps serving until its spend cap.
-          const spending = [window("five_hour"), window("monthly_spend", 40)];
-          assert.strictEqual(yield* quota(spending), "ok");
-          assert.strictEqual(yield* quota(spending, { zeroSpendCap: true }), "usage-limit");
-          assert.strictEqual(
-            yield* quota([window("five_hour"), window("monthly_spend")]),
-            "usage-limit",
-          );
           const managed = yield* refusal({}).pipe(
             Effect.provideServiceEffect(
               FileSystem.FileSystem,
@@ -485,7 +481,11 @@ describe("Claude front model spawn environment", () => {
     instance: Record<string, string> = {},
   ) =>
     mergeClaudeProcessEnvironment({ homePath }, instanceEnv(instance), host).pipe(
-      Effect.flatMap((env) => claudeFrontModelEnv({ homePath }, env, homePath)),
+      Effect.flatMap((env) => claudeFrontModelEnv({ homePath }, env)),
+      Effect.filterOrElse(
+        (env) => env !== undefined,
+        () => Effect.die("refused"),
+      ),
     );
   const withHome = <A, E>(
     test: (
@@ -543,21 +543,23 @@ describe("Claude front model spawn environment", () => {
   );
 
   it.effect(
-    "a relative config folder resolves from the probe's folder, for the token and the CLI",
+    "the config folder reaches the CLI exactly as the probe got it, and a relative one is refused",
     () =>
-      withHome((probeDir) =>
+      withHome((homePath) =>
         Effect.gen(function* () {
-          const path = yield* Path.Path;
-          const home = path.join(probeDir, "claude-home");
-          yield* (yield* FileSystem.FileSystem).makeDirectory(home);
-          yield* writeSettings(home, { env: { CLAUDE_CODE_OAUTH_TOKEN: "relative-oauth" } });
-          const env = yield* mergeClaudeProcessEnvironment(
-            { homePath: "" },
-            instanceEnv({ CLAUDE_CONFIG_DIR: "claude-home" }),
-            { PATH: "/usr/bin" },
-          ).pipe(Effect.flatMap((env) => claudeFrontModelEnv({ homePath: "" }, env, probeDir)));
-          assert.strictEqual(env.CLAUDE_CONFIG_DIR, home);
-          assert.strictEqual(env.CLAUDE_CODE_OAUTH_TOKEN, "relative-oauth");
+          yield* writeSettings(homePath, { env: { CLAUDE_CODE_OAUTH_TOKEN: "settings-oauth" } });
+          const inherited = (configDir: string) =>
+            mergeClaudeProcessEnvironment({ homePath: "" }, undefined, {
+              PATH: "/usr/bin",
+              CLAUDE_CONFIG_DIR: configDir,
+              CLAUDE_SECURESTORAGE_CONFIG_DIR: "/keychain/identity",
+            }).pipe(Effect.flatMap((env) => claudeFrontModelEnv({ homePath: "" }, env)));
+          // Claude hashes this exact string, trailing slash included, to pick its Keychain entry.
+          const env = yield* inherited(`${homePath}/`);
+          assert.strictEqual(env?.CLAUDE_CONFIG_DIR, `${homePath}/`);
+          assert.strictEqual(env?.CLAUDE_SECURESTORAGE_CONFIG_DIR, "/keychain/identity");
+          assert.strictEqual(env?.CLAUDE_CODE_OAUTH_TOKEN, "settings-oauth");
+          assert.isUndefined(yield* inherited("claude-home"));
         }),
       ),
   );

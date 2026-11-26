@@ -906,6 +906,16 @@ describe("warm Claude front model", () => {
             ],
           },
         } as Partial<ServerProvider>;
+        // Claude's own reading would let extra usage serve past the plan window; the shared rule does not.
+        const spendingOverage = {
+          usageLimits: {
+            ...exhausted.usageLimits,
+            windows: [
+              ...(exhausted.usageLimits?.windows ?? []),
+              { id: "monthly_spend", kind: "monthly", label: "Monthly spend", usedPercent: 40 },
+            ],
+          },
+        } as Partial<ServerProvider>;
         const MANAGED_CLAUDE_OFF = MANAGED;
         const refusals = [
           [
@@ -922,6 +932,7 @@ describe("warm Claude front model", () => {
           [{ snapshot: { auth: { status: "unauthenticated" } } }, "auth-failed"],
           [{ snapshot: { auth: { status: "unknown" } } }, "not-configured"],
           [{ snapshot: exhausted }, "usage-limit"],
+          [{ snapshot: spendingOverage }, "usage-limit"],
           [{ settings: { voiceFrontModelConsent: { [ANTHROPIC]: false } } }, "consent-required"],
           [
             {
@@ -974,7 +985,7 @@ describe("warm Claude front model", () => {
   );
 
   it.effect(
-    "a window spending extra usage, or another model's allowance, does not stop the next turn",
+    "a window spent mid-conversation while extra usage serves does not stop the next turn",
     () =>
       subscription(
         (h) =>
@@ -1009,13 +1020,6 @@ describe("warm Claude front model", () => {
             usageLimits: {
               checkedAt: "2026-11-26T00:00:00.000Z",
               windows: [
-                {
-                  id: "seven_day_sonnet",
-                  kind: "weekly",
-                  label: "Weekly · Sonnet",
-                  usedPercent: 100,
-                  resetsAt: "2099-01-01T00:00:00.000Z",
-                },
                 // What the probe reports for an account with extra usage on.
                 { id: "monthly_spend", kind: "monthly", label: "Monthly spend", usedPercent: 40 },
               ],
@@ -1139,6 +1143,15 @@ describe("warm Claude front model", () => {
         Effect.gen(function* () {
           const session = yield* openSubscription(h);
           holding = Deferred.makeUnsafe<void>();
+          // Consent as each frame is queued, after letting a waiting revocation run if it can.
+          const consentAtHandOff: Array<boolean | undefined> = [];
+          h.cli.onHandOff = Effect.yieldNow.pipe(
+            Effect.andThen(h.settings.getSettings),
+            Effect.map((settings) => {
+              consentAtHandOff.push(settings.voiceFrontModelConsent[ANTHROPIC]);
+            }),
+            Effect.orDie,
+          );
           yield* session.send(say("u1", "push it"));
           yield* Deferred.await(entered);
           const revoking = yield* h.settings
@@ -1149,6 +1162,7 @@ describe("warm Claude front model", () => {
           yield* Deferred.succeed(holding, undefined);
           const turn = yield* h.cli.nextTurn;
           assert.strictEqual(turn.content.includes("push it"), true);
+          assert.deepStrictEqual(consentAtHandOff, [true]);
           yield* Fiber.join(revoking);
           answer(turn, "Pushing.");
           yield* session.next;
@@ -1167,4 +1181,50 @@ describe("warm Claude front model", () => {
       },
     );
   });
+
+  it.effect("a revocation during a pre-warm's check closes the CLI it kept warm", () =>
+    subscription(
+      (h) =>
+        Effect.gen(function* () {
+          const session = yield* openSubscription(h);
+          const child = yield* h.cli.nextSpawn;
+          yield* session.onset;
+          assert.deepStrictEqual(yield* session.next, {
+            type: "closed",
+            reason: "consent-required",
+          });
+          assert.isTrue(child.exited);
+          assert.strictEqual(h.cli.children.length, 1);
+          assert.strictEqual(yield* h.cli.pendingTurns, 0);
+        }),
+      {
+        // Read 2 is the pre-warm's own check.
+        onThreadRead: (read, settings) =>
+          read === 2
+            ? settings
+                .updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } })
+                .pipe(Effect.orDie, Effect.asVoid)
+            : Effect.void,
+      },
+    ),
+  );
+
+  it.effect("a pre-warm after a revocation starts no CLI and sends nothing", () =>
+    subscription((h) =>
+      Effect.gen(function* () {
+        const session = yield* openSubscription(h);
+        yield* session.send(say("u1", "status"));
+        const turn = yield* h.cli.nextTurn;
+        turn.child.write(claudeFrames.text("Sure, done. More"));
+        yield* session.next;
+        // The cut closes the CLI, so a pre-warm would have to start one.
+        yield* session.send({ type: "interrupt", replyId: "u1", heardChars: 5 });
+        yield* h.settings.updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } });
+        yield* session.onset;
+        assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "consent-required" });
+        assert.strictEqual(h.cli.children.length, 1);
+        assert.strictEqual(yield* h.cli.pendingTurns, 0);
+      }),
+    ),
+  );
 });

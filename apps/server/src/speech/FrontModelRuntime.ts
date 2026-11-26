@@ -10,6 +10,7 @@ import {
   VOICE_REWRITE_MAX_CHARS,
 } from "@t3tools/contracts";
 import { FrontModelError, type FrontModelRoute } from "@t3tools/provider-core/server/frontModel";
+import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -42,11 +43,14 @@ export interface FrontModelGrant {
  */
 export interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGrant> {
   readonly kind: FrontModelRuntimeSelection["kind"];
-  /** This runtime's eligibility: where `settings` would dispatch, or why not. */
+  /**
+   * This runtime's eligibility: where `settings` would dispatch, or why not. A spent usage window
+   * refuses only a `start`; mid-conversation the model's own rejection ends it.
+   */
   authorize(
     settings: Settings,
     selection: FrontModelRuntimeSelection,
-    context: { readonly threadId: ThreadId },
+    context: { readonly threadId: ThreadId; readonly start: boolean },
   ): Effect.Effect<Grant | { readonly unavailable: FrontModelUnavailable }>;
   /**
    * Closing the scope ends the runtime and anything it holds open. `recheck(grant, send)` runs
@@ -124,7 +128,7 @@ const providerInstanceRuntime = (
   authorize: Effect.fn("ProviderInstanceFrontModel.authorize")(function* (
     settings,
     selection,
-    { threadId },
+    { threadId, start },
   ) {
     const instance =
       selection.kind === "providerInstance"
@@ -153,7 +157,9 @@ const providerInstanceRuntime = (
     if (snapshot.auth.status !== "authenticated") {
       return { unavailable: "not-configured" } as const;
     }
-    // Quota rules differ per provider (model scopes, overage), so the instance applies its own.
+    if (start && exhaustedUsageWindow(snapshot, yield* Clock.currentTimeMillis, frontModel.model)) {
+      return { unavailable: "usage-limit" } as const;
+    }
     return yield* frontModel.authorize();
   }),
   open: (grant, system, recheck, threadId) =>
@@ -161,8 +167,8 @@ const providerInstanceRuntime = (
       Effect.map((session) => ({
         turn: (turnGrant, message) =>
           session.turn({ message, guard: (send) => recheck(turnGrant, send) }).pipe(withDeadline),
-        // A live process is the warm state; opening it was the warm-up.
-        prewarm: () => Effect.void,
+        // A live process is the warm state; the check closes one a revocation during its start left.
+        prewarm: (warmGrant) => recheck(warmGrant),
         reusable: session.reusable,
       })),
     ),
@@ -211,9 +217,9 @@ export const makeCascadeEngine = (
     if (selection === undefined || runtime === undefined) {
       return yield* error("open", { unavailable: "not-configured" });
     }
-    const check = (snapshot: Settings) =>
+    const check = (snapshot: Settings, start = false) =>
       runtime
-        .authorize(snapshot, selection, { threadId })
+        .authorize(snapshot, selection, { threadId, start })
         .pipe(
           Effect.map((grant): FrontModelGrant | FrontModelUnavailable =>
             "unavailable" in grant
@@ -226,7 +232,7 @@ export const makeCascadeEngine = (
     const fresh = (operation: "open" | "turn") =>
       settings.getSettings.pipe(
         Effect.mapError(() => error(operation, { failure: "failed" })),
-        Effect.flatMap(check),
+        Effect.flatMap((snapshot) => check(snapshot, operation === "open")),
       );
 
     const opened = yield* fresh("open");

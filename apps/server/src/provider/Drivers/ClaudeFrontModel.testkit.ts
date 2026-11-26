@@ -65,6 +65,7 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
   const spawns = yield* Queue.unbounded<FakeClaudeChild>();
   const turns = yield* Queue.unbounded<FakeClaudeUserFrame>();
   const clears: Array<FakeClaudeChild> = [];
+  const unanswered = yield* Queue.unbounded<FakeClaudeChild>();
   let holding = false;
   const held: Array<() => void> = [];
   const spawn = (options: SpawnOptions): SpawnedProcess => {
@@ -130,6 +131,10 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
         pending = pending.slice(end + 1);
         if (frame.type === "control_request") {
           child.controls.push(frame.request);
+          if (frame.request.subtype === "get_hooks_listing" && cli.hooksListing === null) {
+            Queue.offerUnsafe(unanswered, child);
+            continue;
+          }
           child.write({
             type: "control_response",
             response: {
@@ -155,8 +160,12 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
     spawn,
     children,
     clears,
-    /** The answer to `get_hooks_listing`. */
-    hooksListing: NO_MANAGED_HOOKS as object,
+    /** The answer to `get_hooks_listing`; null leaves it unanswered. */
+    hooksListing: NO_MANAGED_HOOKS as object | null,
+    /** The next CLI left holding an unanswered `get_hooks_listing`. */
+    nextUnanswered: Queue.take(unanswered),
+    /** Runs as the runner takes each user frame for the CLI, before it is queued. */
+    onHandOff: undefined as Effect.Effect<void> | undefined,
     /** Runs as each CLI starts, before the SDK talks to it. */
     onSpawn: undefined as ((child: FakeClaudeChild) => void) | undefined,
     /** From now, starts fail the way a missing executable does. */
@@ -253,10 +262,18 @@ export const layerRunnerOverFakeCli = (cli: FakeClaudeCli, native?: EventNdjsonL
     Effect.map(ClaudeAdapterV2.ClaudeAgentSdkQueryRunner, (runner) => ({
       ...runner,
       open: (input) =>
-        runner.open({
-          ...input,
-          options: { ...input.options, spawnClaudeCodeProcess: cli.spawn },
-        }),
+        runner
+          .open({
+            ...input,
+            options: { ...input.options, spawnClaudeCodeProcess: cli.spawn },
+          })
+          .pipe(
+            Effect.map((session) => ({
+              ...session,
+              offer: (message, onQueued) =>
+                Effect.andThen(cli.onHandOff ?? Effect.void, session.offer(message, onQueued)),
+            })),
+          ),
     })),
   ).pipe(
     Layer.provide(ClaudeAdapterV2.layerQueryRunner),
