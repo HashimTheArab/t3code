@@ -148,6 +148,7 @@ export interface PhononDeps {
   timer(ms: number, run: () => void): () => void;
   now(): number;
   readonly cacheName: string;
+  readonly channel: string; // tells this origin's other pages that the copy changed
 }
 
 interface LoadedEntry {
@@ -167,6 +168,10 @@ export function createPhononVoice(deps: PhononDeps) {
     for (const listener of listeners) listener();
   };
   const openCache = () => caches.open(deps.cacheName);
+  // Pages on this origin share the copy, so one that changes it makes the others read it again.
+  const channel = new BroadcastChannel(deps.channel);
+  channel.onmessage = () => void refresh();
+  const changed = () => channel.postMessage(null);
   const storedFiles = async () => {
     const cache = await openCache();
     const hits = await Promise.all(files.map((file) => cache.match(cacheKey(file.sha256))));
@@ -354,6 +359,7 @@ export function createPhononVoice(deps: PhononDeps) {
       } finally {
         setDevice({ job: null });
         void refresh();
+        changed();
       }
     },
 
@@ -364,6 +370,7 @@ export function createPhononVoice(deps: PhononDeps) {
         await caches.delete(deps.cacheName);
       } finally {
         void refresh();
+        changed();
       }
     },
   };
@@ -417,6 +424,7 @@ export const phonon: PhononVoice = createPhononVoice({
   },
   now: () => performance.now(),
   cacheName: "t3code-voice-files-v1",
+  channel: "t3code-voice-phonon-v1",
 });
 
 // Read once at load so a conversation can tell, inside its start gesture, whether a copy is here.

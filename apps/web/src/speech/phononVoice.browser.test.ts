@@ -96,9 +96,9 @@ class FakeWorker implements PhononWorkerPort {
   }
 }
 
-function setup() {
+/** `name`: another page's cache and channel, to share its device copy as a second tab does. */
+function setup(name = `phonon-test-${randomUUID()}`) {
   const cleanup = new DisposableStack();
-  const name = `phonon-test-${randomUUID()}`;
   const workers: FakeWorker[] = [];
   let created = Promise.withResolvers<FakeWorker>();
   const timers: Array<{ ms: number; run: () => void; live: boolean }> = [];
@@ -123,6 +123,7 @@ function setup() {
     },
     now: () => clock,
     cacheName: name,
+    channel: name,
   });
   cleanup.defer(() => void caches.delete(name));
   cleanup.defer(clearPhononSlowVerdict);
@@ -357,6 +358,29 @@ describe("speaking", () => {
     expect(await reasonOf(waiting)).toMatch(/damaged/);
     expect(h.workers).toEqual([]);
     await vi.waitFor(() => expect(h.voice.device().copy).toBe("partial"));
+  });
+});
+
+describe("the copy changing in another tab", () => {
+  it("a copy or Remove finished in another tab updates this one", async () => {
+    using h = setup();
+    using other = setup(h.cacheName);
+    using _network = serveFiles();
+    expect(await h.voice.refresh()).toBe("none");
+    const reads = (copy: string) =>
+      new Promise<void>((resolve) => {
+        const off = h.voice.subscribe(() => {
+          if (h.voice.device().copy !== copy) return;
+          off();
+          resolve();
+        });
+      });
+    const complete = reads("complete");
+    await download(other.voice);
+    await complete;
+    const none = reads("none");
+    await other.voice.remove();
+    await none;
   });
 });
 
