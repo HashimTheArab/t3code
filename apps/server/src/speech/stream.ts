@@ -1,4 +1,5 @@
 import {
+  type AuthSessionId,
   AuthOrchestrationOperateScope,
   type CloudSpeechError,
   type ServerSettingsError,
@@ -22,6 +23,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as SpeechService from "./SpeechService.ts";
+import * as VoiceSession from "./VoiceSession.ts";
 
 // A recording client streams audio continuously; behind a proxy a vanished
 // client never closes the server side, so silence is the only sign it is gone.
@@ -29,11 +31,23 @@ const SPEECH_SOCKET_IDLE_TIMEOUT = "15 seconds";
 
 const decodeCommand = Schema.decodeUnknownEffect(Schema.fromJsonString(SpeechStreamCommand));
 
-/** One socket owns one stream. Audio is processed and acknowledged in arrival order. */
+type StartCommand = Extract<typeof SpeechStreamCommand.Type, { readonly type: "start" }>;
+
+/**
+ * One socket owns one stream. Audio is processed and acknowledged in arrival order. With `voice`,
+ * a stream may bind to the principal's voice session, which then gets its transcript.
+ */
 export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   socket: Socket.Socket,
   speech: Pick<SpeechService.SpeechService["Service"], "startStream" | "startEndpointingStream">,
   cloud: Pick<CloudSpeech.CloudSpeech["Service"], "transcribe">,
+  voice?: {
+    readonly sessions: Pick<
+      VoiceSession.VoiceSessionService["Service"],
+      "bind" | "admit" | "onset"
+    >;
+    readonly principal: AuthSessionId;
+  },
 ) {
   // Forked first so it closes last: on teardown native cleanup runs only after the
   // frame processor has stopped and the transport has closed.
@@ -48,6 +62,9 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   let endpointed = false;
   // A cloud utterance uploads only on the client's consent-checked `finish`, never at the endpoint.
   let cloudStream = false;
+  let binding: NonNullable<StartCommand["session"]> | undefined;
+  let held: number | undefined; // the last provisional endpoint's endSample
+  let cut: number | undefined; // the final endpoint's capture sample, when it was that provisional one
   // Transcribes the utterance after an endpoint while the processor keeps acknowledging audio.
   let terminal: Fiber.Fiber<unknown, unknown> | undefined;
   let ended = false;
@@ -57,6 +74,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
     if (ended) return;
     ended = true;
     if (terminal) yield* Fiber.interrupt(terminal);
+    if (conversation) yield* conversation.abort;
     yield* release;
     yield* send(event);
     yield* writer.write(
@@ -65,7 +83,19 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   });
   const fail = (message: string, code?: "busy") =>
     end({ type: "error", message, ...(code ? { code } : {}) }, 1008);
-  const finished = (text: string) => end({ type: "finished", text });
+  // Every transcript a bound stream reports goes through the session's screened admission first.
+  const finished = Effect.fn("speech.finished")(function* (text: string) {
+    if (ended || !binding || !voice) return yield* end({ type: "finished", text });
+    const turn = yield* Effect.uninterruptible(
+      voice.sessions.admit(voice.principal, binding.sessionId, {
+        utteranceId: binding.utteranceId,
+        transcript: text,
+        language: binding.language,
+        cut,
+      }),
+    );
+    yield* end({ type: "finished", text, turn });
+  });
   const answer = (
     effect: Effect.Effect<
       void,
@@ -119,8 +149,16 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
         const command = yield* decodeCommand(data);
         if (command.type === "start") {
           if (stream || conversation) return yield* fail("Speech stream already started.");
+          if (command.session && !command.endpointing)
+            return yield* fail("Invalid speech stream command.");
           if (command.endpointing) {
-            const { options, cloud: vendor } = command;
+            const { options, cloud: vendor, session } = command;
+            const bound =
+              session &&
+              voice &&
+              (yield* voice.sessions.bind(voice.principal, session.sessionId, session.utteranceId))
+                ? session
+                : undefined;
             const started = yield* speech
               .startEndpointingStream(
                 options,
@@ -132,13 +170,15 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
                       options,
                       vendor.model,
                     )),
+                bound !== undefined,
               )
               .pipe(Scope.provide(streamScope));
             // Without Silero the client records the utterance itself, so the slot is freed first.
             if (!started) return yield* end({ type: "ready" });
             conversation = started;
             cloudStream = vendor !== undefined;
-            yield* send({ type: "ready", endpointing: true });
+            binding = bound;
+            yield* send({ type: "ready", endpointing: true, ...(bound ? { bound: true } : {}) });
             return;
           }
           stream = yield* speech.startStream(command.options).pipe(Scope.provide(streamScope));
@@ -155,11 +195,25 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
           return yield* fail("Speech audio chunk is too large.");
         if (conversation) {
           const events = yield* conversation.feed(data);
-          for (const event of events) yield* send(event);
+          let final = false;
+          for (const event of events) {
+            yield* send(event);
+            if (event.type === "endpoint") {
+              final = !event.provisional;
+              if (event.provisional) held = event.endSample;
+              else if (binding && held === event.endSample) cut = binding.captureSample + held;
+            }
+            if (event.type === "speech-start" && binding && voice)
+              yield* voice.sessions.onset(
+                voice.principal,
+                binding.sessionId,
+                binding.captureSample + event.startSample,
+              );
+          }
           // Post-endpoint audio is acknowledged and discarded until the transcript closes the socket.
           if (ended) return;
           yield* send({ type: "update", revision: ++acknowledged, text: null });
-          if (!cloudStream && events.some((event) => event.type === "endpoint")) {
+          if (!cloudStream && final) {
             endpointed = true;
             unanswered++;
             terminal = yield* transcribeUtterance(conversation).pipe(Effect.forkIn(terminalScope));
@@ -222,9 +276,10 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
 export const speechStreamRouteLayer = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
-    const sessions = yield* SessionStore.SessionStore;
+    const authSessions = yield* SessionStore.SessionStore;
     const speech = yield* SpeechService.SpeechService;
     const cloud = yield* CloudSpeech.CloudSpeech;
+    const sessions = yield* VoiceSession.VoiceSessionService;
     return HttpRouter.add(
       "GET",
       SPEECH_STREAM_PATH,
@@ -239,8 +294,10 @@ export const speechStreamRouteLayer = Layer.unwrap(
         const socket = yield* request.upgrade;
         const { sessionId, proofKeyThumbprint } = session.success;
         yield* Effect.raceFirst(
-          runSpeechSocket(socket, speech, cloud).pipe(Effect.scoped),
-          sessions.awaitInvalidation(sessionId, proofKeyThumbprint).pipe(
+          runSpeechSocket(socket, speech, cloud, { sessions, principal: sessionId }).pipe(
+            Effect.scoped,
+          ),
+          authSessions.awaitInvalidation(sessionId, proofKeyThumbprint).pipe(
             Effect.catchTags({
               SessionCredentialVerificationError: (cause) =>
                 Effect.logError("speech socket session check failed", { cause }),

@@ -15,10 +15,12 @@ export type FakeVoiceEngineCall =
   | { readonly type: "interrupt"; readonly replyId: string; readonly heardChars: number }
   // A gated call that was interrupted before its gate opened.
   | { readonly type: "cancelled"; readonly call: "context" | "interrupt" }
+  | { readonly type: "prewarm" }
   | { readonly type: "close" };
 
 export interface FakeVoiceEngineOptions {
   readonly id?: string;
+  readonly input?: "transcript" | "realtime-audio";
   /** Each gate stalls that call until the test completes it. */
   readonly openGate?: Deferred.Deferred<void>;
   readonly closeGate?: Deferred.Deferred<void>;
@@ -50,7 +52,7 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
 
   const engine: VoiceEngine.VoiceEngine = {
     id,
-    capabilities: { input: "transcript", output: "text", bargeIn: "client" },
+    capabilities: { input: options.input ?? "transcript", output: "text", bargeIn: "client" },
     open: Effect.fn("FakeVoiceEngine.open")(function* ({ threadId, history }) {
       yield* Queue.offer(calls, { type: "open", threadId, history });
       if (options.openGate) yield* Deferred.await(options.openGate);
@@ -86,6 +88,7 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
           Queue.offer(calls, { type: "interrupt", ...input }).pipe(
             Effect.andThen(gated("interrupt", options.interruptGate)),
           ),
+        prewarm: Queue.offer(calls, { type: "prewarm" }).pipe(Effect.asVoid),
         events: Stream.fromQueue(events),
       };
     }),

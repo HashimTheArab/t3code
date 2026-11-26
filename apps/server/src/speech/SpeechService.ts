@@ -25,6 +25,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import * as Metrics from "../observability/Metrics.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeSpeechTextCorrector,
@@ -39,7 +40,7 @@ import {
   SPEECH_MODELS,
   type SpeechModel,
 } from "./model.ts";
-import { createEndpointer, type EndpointerEvent } from "./endpointer.ts";
+import { createEndpointer, type EndpointerEvent, VAD_FRAME_SAMPLES } from "./endpointer.ts";
 import {
   listNativeSpeechGpuDevices,
   loadNativeSpeechModel,
@@ -48,7 +49,12 @@ import {
 } from "./native.ts";
 import { nativeSpeechLanguage } from "./nativeLanguage.ts";
 import { SILERO_VAD } from "./silero.ts";
-import { SMART_TURN, SMART_TURN_SAMPLES, SMART_TURN_UNFINISHED } from "./smartTurn.ts";
+import {
+  SMART_TURN,
+  SMART_TURN_FINISHED,
+  SMART_TURN_SAMPLES,
+  SMART_TURN_UNFINISHED,
+} from "./smartTurn.ts";
 import { isSpeechPlatformSupported } from "./platform.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 
@@ -159,6 +165,8 @@ export type EndpointingStream = {
   readonly finish: (
     endSample?: number,
   ) => Effect.Effect<string, SpeechError | CloudSpeechError | ServerSettingsError>;
+  /** Stops a held prefetch, which the stream's scope would only stop after other cleanup. */
+  readonly abort: Effect.Effect<void>;
 };
 
 export class SpeechService extends Context.Service<
@@ -184,11 +192,13 @@ export class SpeechService extends Context.Service<
     ) => Effect.Effect<SpeechStream, SpeechError, Scope.Scope>;
     /**
      * With `transcribe`, no local speech model is needed or loaded; only Silero runs.
+     * `provisional` lets a finished Smart Turn verdict end a pause early, but provisionally.
      * Undefined when Silero cannot run here.
      */
     readonly startEndpointingStream: (
       options: SpeechTranscriptionOptions,
       transcribe?: UtteranceTranscriber,
+      provisional?: boolean,
     ) => Effect.Effect<EndpointingStream | undefined, SpeechError, Scope.Scope>;
     readonly updateAcceleration: (
       acceleration: SpeechAcceleration,
@@ -1060,8 +1070,12 @@ const make = Effect.gen(function* () {
     );
   });
 
-  // Extends the pause only for a timely unfinished verdict; anything else keeps the silence rule.
-  const judgePause = (worker: LoadedTurn, pcm: Float32Array, extend: () => void) =>
+  // Applies only a timely verdict; anything else keeps the silence rule.
+  const judgePause = (
+    worker: LoadedTurn,
+    pcm: Float32Array,
+    apply: (probability: number) => void,
+  ) =>
     workerCall(
       dropTurn,
       worker,
@@ -1078,7 +1092,7 @@ const make = Effect.gen(function* () {
             ),
           onSome: (probability) =>
             Effect.sync(() => {
-              if (probability !== undefined && probability <= SMART_TURN_UNFINISHED) extend();
+              if (probability !== undefined) apply(probability);
             }),
         }),
       ),
@@ -1087,6 +1101,7 @@ const make = Effect.gen(function* () {
   const openEndpointingStream = Effect.fnUntraced(function* (
     options: SpeechTranscriptionOptions,
     transcribe: UtteranceTranscriber | undefined,
+    provisional: boolean,
   ) {
     if (unsupportedReason) return undefined;
     yield* holdSlot("streaming transcription");
@@ -1100,10 +1115,19 @@ const make = Effect.gen(function* () {
     if (!session) return undefined;
     yield* prepareTurn;
     const streamScope = yield* Effect.scope;
-    const endpointer = createEndpointer();
+    const endpointer = createEndpointer({ provisional });
     const received: Float32Array[] = [];
     let byteLength = 0;
+    let scored = 0; // samples Silero has scored; Smart Turn judges only these
     let cutoff: number | undefined;
+    // A local transcription of a held provisional endpoint, reused only for the same range. A
+    // discarded one is awaited, not interrupted: interrupting kills the speech process.
+    let prefetch:
+      | {
+          readonly end: number;
+          readonly fiber: Fiber.Fiber<string, Effect.Error<ReturnType<UtteranceTranscriber>>>;
+        }
+      | undefined;
     const copyReceived = (start: number, end: number) => {
       const pcm = new Float32Array(end - start);
       let offset = 0;
@@ -1114,6 +1138,20 @@ const make = Effect.gen(function* () {
         offset += chunk.length;
       }
       return pcm;
+    };
+    const transcribeRange = (end: number) =>
+      Effect.suspend(() => {
+        const pcm = copyReceived(0, end);
+        return pcm.length === 0 ? Effect.succeed("") : utterance(pcm);
+      });
+    // Transcriptions run one at a time, so a discarded prefetch finishes before the next one.
+    const after = (previous: typeof prefetch, end: number) =>
+      (previous ? Effect.asVoid(Fiber.await(previous.fiber)) : Effect.void).pipe(
+        Effect.andThen(transcribeRange(end)),
+      );
+    const finishedPause = (pause: number) => (probability: number) => {
+      if (probability <= SMART_TURN_UNFINISHED) endpointer.extend(pause);
+      if (probability >= SMART_TURN_FINISHED) endpointer.endEarly(pause);
     };
     const stream: EndpointingStream = {
       feed: Effect.fnUntraced(function* (bytes) {
@@ -1142,27 +1180,50 @@ const make = Effect.gen(function* () {
             operation: "voice activity detection",
             cause: "Silero failed or missed its deadline",
           });
-        const events = endpointer.push(probabilities.value);
+        const events: EndpointerEvent[] = [];
+        if (provisional) {
+          // Judged inline at the asking frame, so chunk boundaries never move a verdict.
+          for (const probability of probabilities.value) {
+            const held = endpointer.held;
+            events.push(...endpointer.push([probability]));
+            scored += VAD_FRAME_SAMPLES;
+            if (held !== undefined && endpointer.held === undefined && !endpointer.done)
+              yield* Metrics.increment(Metrics.voiceFalseCutoffs, { merged: "true" });
+            const worker = turn;
+            const pause = worker ? endpointer.askTurn() : undefined;
+            if (worker && pause !== undefined)
+              yield* judgePause(
+                worker,
+                copyReceived(Math.max(0, scored - SMART_TURN_SAMPLES), scored),
+                finishedPause(pause),
+              );
+          }
+        } else events.push(...endpointer.push(probabilities.value));
         for (const event of events) {
-          if (event.type === "endpoint") cutoff = event.endSample;
+          if (event.type === "endpoint" && !event.provisional) cutoff = event.endSample;
           if (event.type === "no-speech") cutoff = 0;
         }
+        const held = endpointer.held;
+        if (held !== undefined && !transcribe && prefetch?.end !== held) {
+          prefetch = { end: held, fiber: yield* Effect.forkIn(after(prefetch, held), streamScope) };
+        }
         const worker = turn;
-        const pause = worker ? endpointer.askTurn() : undefined;
+        const pause = !provisional && worker ? endpointer.askTurn() : undefined;
         if (worker && pause !== undefined)
           yield* judgePause(
             worker,
             copyReceived(Math.max(0, byteLength / 4 - SMART_TURN_SAMPLES), byteLength / 4),
-            () => endpointer.extend(pause),
+            finishedPause(pause),
           ).pipe(Effect.forkIn(streamScope));
         return events;
       }),
       finish: (endSample) =>
         Effect.suspend(() => {
           const total = byteLength / 4;
-          const pcm = copyReceived(0, Math.min(cutoff ?? total, endSample ?? total, total));
-          return pcm.length === 0 ? Effect.succeed("") : utterance(pcm);
+          const end = Math.min(cutoff ?? total, endSample ?? total, total);
+          return prefetch?.end === end ? Fiber.join(prefetch.fiber) : after(prefetch, end);
         }),
+      abort: Effect.suspend(() => (prefetch ? Fiber.interrupt(prefetch.fiber) : Effect.void)),
     };
     return stream;
   });
@@ -1187,7 +1248,8 @@ const make = Effect.gen(function* () {
       inSession(openStream(options)),
     ),
     startEndpointingStream: Effect.fn("SpeechService.startEndpointingStream")(
-      (options, transcribe) => inSession(openEndpointingStream(options, transcribe)),
+      (options, transcribe, provisional = false) =>
+        inSession(openEndpointingStream(options, transcribe, provisional)),
     ),
     downloadModel: Effect.fn("SpeechService.downloadModel")(function* (modelId) {
       yield* requireSupported;

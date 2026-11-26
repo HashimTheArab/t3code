@@ -6,10 +6,13 @@ import { beforeEach, expect, type Mock, vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Metric from "effect/Metric";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Socket from "effect/socket/Socket";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -17,6 +20,8 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import {
   type AuthSessionId,
   CloudSpeechError,
+  ThreadId,
+  type VoiceSessionEvent,
   type CloudSpeechModelId,
   type CloudSpeechProvider,
   SpeechStreamEvent,
@@ -36,6 +41,9 @@ import * as SpeechModelStore from "./SpeechModelStore.ts";
 import * as SpeechService from "./SpeechService.ts";
 import { SMART_TURN } from "./smartTurn.ts";
 import { runSpeechSocket, speechStreamRouteLayer } from "./stream.ts";
+import { layerEngines, makeFakeVoiceEngine } from "./VoiceEngine.testkit.ts";
+import * as VoiceSession from "./VoiceSession.ts";
+import * as Metrics from "../observability/Metrics.ts";
 import type * as NetAddress from "effect/net/NetAddress";
 
 type SpeechStream = SpeechService.SpeechStream;
@@ -227,7 +235,9 @@ const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamE
 type CloudChoice = { provider: CloudSpeechProvider; model?: CloudSpeechModelId };
 const router: CloudChoice = { provider: "openrouter", model: "acme/transcribe-1" };
 
-function client(url: string, endpointing = false, cloud?: CloudChoice) {
+type Binding = { sessionId: string; utteranceId: string; captureSample?: number };
+
+function client(url: string, endpointing = false, cloud?: CloudChoice, binding?: Binding) {
   const socket = new WebSocket(url);
   socket.addEventListener("open", () =>
     socket.send(
@@ -236,6 +246,15 @@ function client(url: string, endpointing = false, cloud?: CloudChoice) {
         options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
         ...(endpointing ? { endpointing: true } : {}),
         ...(cloud ? { cloud } : {}),
+        ...(binding
+          ? {
+              session: {
+                captureSample: 0,
+                ...binding,
+                language: { transcript: "en", ui: "en" },
+              },
+            }
+          : {}),
       }),
     ),
   );
@@ -512,8 +531,7 @@ const speechLayer = Layer.effect(
     return SpeechService.SpeechService.of({
       ...speech,
       startStream: (options) => milestones(speech.startStream(options)),
-      startEndpointingStream: (options, transcribe) =>
-        milestones(speech.startEndpointingStream(options, transcribe)),
+      startEndpointingStream: (...args) => milestones(speech.startEndpointingStream(...args)),
     });
   }),
 ).pipe(
@@ -615,18 +633,48 @@ const withRoute = Effect.fn("test.speech.withRoute")(
         url: string,
         endpointing?: boolean,
         cloud?: CloudChoice,
+        binding?: Binding,
       ) => ReturnType<typeof client>;
       /** Held work the harness lets go on teardown, so a failing test cannot hang it. */
       readonly gate: () => PromiseWithResolvers<void>;
+      /** The real voice sessions over a fake transcript engine and a fake realtime one. */
+      readonly voice: {
+        readonly fake: Effect.Success<ReturnType<typeof makeFakeVoiceEngine>>;
+        readonly open: (
+          principal: AuthSessionId,
+          engine?: string,
+        ) => Effect.Effect<{
+          readonly sessionId: string;
+          readonly events: Queue.Queue<VoiceSessionEvent>;
+          readonly service: VoiceSession.VoiceSessionService["Service"];
+        }>;
+      };
     }) => Effect.Effect<void>,
   ) {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
+    const scope = yield* Effect.scope;
+    const fake = yield* makeFakeVoiceEngine();
+    const realtime = yield* makeFakeVoiceEngine({ id: "realtime", input: "realtime-audio" });
+    const voice = yield* VoiceSession.VoiceSessionService.pipe(
+      Effect.provide(
+        VoiceSession.layer.pipe(
+          Layer.provide(layerEngines(fake.engine, realtime.engine)),
+          Layer.provide(NodePlatformCrypto.layer),
+        ),
+      ),
+    );
+    let threads = 0;
     yield* Layer.build(
-      HttpRouter.serve(Layer.mergeAll(speechStreamRouteLayer, markQueuedAudio), {
-        disableLogger: true,
-        disableListenLog: true,
-      }),
+      HttpRouter.serve(
+        Layer.mergeAll(
+          speechStreamRouteLayer.pipe(
+            Layer.provide(Layer.succeed(VoiceSession.VoiceSessionService, voice)),
+          ),
+          markQueuedAudio,
+        ),
+        { disableLogger: true, disableListenLog: true },
+      ),
     );
     const address = (yield* HttpServer.HttpServer).address as NetAddress.InetAddress;
     const host = address._tag === "InetAddressV6" ? "[::1]" : "127.0.0.1";
@@ -653,8 +701,8 @@ const withRoute = Effect.fn("test.speech.withRoute")(
         Effect.orDie,
       ),
       revoke: (sessionId) => sessions.revoke(sessionId).pipe(Effect.asVoid, Effect.orDie),
-      connect: (url, endpointing, cloud) => {
-        const connection = client(url, endpointing, cloud);
+      connect: (url, endpointing, cloud, binding) => {
+        const connection = client(url, endpointing, cloud, binding);
         sockets.push(connection.socket);
         return connection;
       },
@@ -662,6 +710,30 @@ const withRoute = Effect.fn("test.speech.withRoute")(
         const gate = Promise.withResolvers<void>();
         gates.push(gate);
         return gate;
+      },
+      voice: {
+        fake,
+        open: (principal, engine = "fake") =>
+          Effect.gen(function* () {
+            const events = yield* Queue.unbounded<VoiceSessionEvent>();
+            yield* voice
+              .open(principal, {
+                threadId: ThreadId.make(`thread-${++threads}`),
+                engine,
+                history: [],
+              })
+              .pipe(
+                Stream.runForEach((event) => Queue.offer(events, event)),
+                Effect.orDie,
+                Effect.forkIn(scope),
+              );
+            const ready = yield* Queue.take(events);
+            return {
+              sessionId: ready.type === "ready" ? ready.sessionId : "",
+              events,
+              service: voice,
+            };
+          }),
       },
     });
   },
@@ -1266,8 +1338,9 @@ const answer = (worker: number, ask: number, probability: number) =>
 
 it.live.each([
   { case: "an unfinished thought at 62 silent frames", probability: 0.2, chunk: 21 },
+  // An unbound stream's confident verdict never ends a turn early, even provisionally.
   { case: "a finished sentence at 22 silent frames", probability: 0.9, chunk: 8 },
-])("ends the pause after $case", ({ probability, chunk }) =>
+])("ends an unbound stream's pause after $case", ({ probability, chunk }) =>
   withRoute((route) =>
     Effect.gen(function* () {
       loadTurn.mockImplementation(async () => fakeTurn());
@@ -1428,6 +1501,320 @@ it.live("drops the worker of an ask in flight at teardown and prepares a fresh o
       b.socket.send(finish);
       expect((yield* events(b, 5)).at(-1)).toEqual({ type: "finished", text: "utterance" });
       expect(loadTurn).toHaveBeenCalledTimes(2);
+    }),
+  ),
+);
+
+// Bound streams: the session's engine gets the screened transcript from the server.
+const notUpdates = (events: ReadonlyArray<SpeechStreamEvent>) =>
+  events.filter((event) => event.type !== "update");
+/** Streams `chunks` one at a time until `finished`; returns every event but updates. */
+const streamUntilFinished = (
+  connection: ReturnType<typeof client>,
+  chunks: ReadonlyArray<Float32Array | string>,
+  answers: ReadonlyArray<number> = [],
+) =>
+  Effect.gen(function* () {
+    for (const chunk of chunks) connection.socket.send(chunk);
+    for (const [index, probability] of answers.entries()) yield* answer(0, index + 1, probability);
+    const seen: SpeechStreamEvent[] = [];
+    while (seen.at(-1)?.type !== "finished") seen.push(yield* wait(connection.next()));
+    return notUpdates(seen);
+  });
+const provisionalCut = { type: "endpoint", endSample, voicedMs: 640, provisional: true } as const;
+const finalCut = { type: "endpoint", endSample, voicedMs: 640 } as const;
+const falseCutoffs = (merged: "true" | "false") =>
+  Metric.value(Metric.withAttributes(Metrics.voiceFalseCutoffs, { merged })).pipe(
+    Effect.map((state) => state.count),
+  );
+const takeAll = <A>(queue: Queue.Queue<A>) => Queue.clear(queue);
+const takeN = <A>(queue: Queue.Queue<A>, count: number) =>
+  Effect.forEach(Array.from({ length: count }), () => Queue.take(queue));
+
+it.live("a bound stream hands its screened transcript to the engine with no client message", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const principal = yield* route.pair;
+      const voice = yield* route.voice.open(principal.sessionId);
+      const results = [];
+      for (const [index, text] of [
+        "cancel",
+        "/cancel",
+        "Thanks for watching.",
+        "  /run the tests",
+      ].entries()) {
+        native.transcribe.mockImplementationOnce(async () => ({ text }));
+        const a = route.connect(yield* principal.url, true, undefined, {
+          sessionId: voice.sessionId,
+          utteranceId: `u${index}`,
+        });
+        expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true, bound: true });
+        results.push((yield* streamUntilFinished(a, [speech, endpointChunk])).at(-1));
+        yield* wait(a.closed);
+      }
+      // The client still gets every transcript to show; only the last one reached the engine.
+      expect(results).toEqual([
+        { type: "finished", text: "cancel", turn: "filtered" },
+        { type: "finished", text: "/cancel", turn: "filtered" },
+        { type: "finished", text: "Thanks for watching.", turn: "filtered" },
+        { type: "finished", text: "/run the tests", turn: "started" },
+      ]);
+      yield* route.voice.fake.emit({
+        type: "reply.delta",
+        replyId: "r3",
+        utteranceId: "u3",
+        text: "Running them.",
+      });
+      expect([yield* Queue.take(voice.events), yield* Queue.take(voice.events)]).toEqual([
+        { type: "heard", utteranceId: "u3", transcript: "run the tests" },
+        { type: "reply.delta", replyId: "r3", utteranceId: "u3", text: "Running them." },
+      ]);
+      const calls = yield* takeN(route.voice.fake.calls, 6);
+      expect(calls.filter((call) => call.type === "turn")).toEqual([
+        { type: "turn", utteranceId: "u3", transcript: "run the tests" },
+      ]);
+    }),
+  ),
+);
+
+it.live.each([
+  { case: "another principal's session", owner: "other", engine: "fake", ended: false },
+  { case: "an unknown session", owner: "missing", engine: "fake", ended: false },
+  { case: "a realtime-audio session", owner: "self", engine: "realtime", ended: false },
+  { case: "an ended session", owner: "self", engine: "fake", ended: true },
+] as const)(
+  "a stream asking for $case stays unbound and hands nothing off",
+  ({ owner, engine, ended }) =>
+    withRoute((route) =>
+      Effect.gen(function* () {
+        const [principal, other] = [yield* route.pair, yield* route.pair];
+        const voice = yield* route.voice.open(
+          owner === "other" ? other.sessionId : principal.sessionId,
+          engine,
+        );
+        if (ended)
+          yield* voice.service
+            .send(principal.sessionId, voice.sessionId, { type: "end" })
+            .pipe(Effect.orDie);
+        const a = route.connect(yield* principal.url, true, undefined, {
+          sessionId: owner === "missing" ? "missing" : voice.sessionId,
+          utteranceId: "u1",
+        });
+        expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
+        expect((yield* streamUntilFinished(a, [speech, endpointChunk])).at(-1)).toEqual({
+          type: "finished",
+          text: "utterance",
+        });
+        const calls = yield* takeAll(route.voice.fake.calls);
+        expect(calls.map((call) => call.type)).not.toContain("turn");
+      }),
+    ),
+);
+
+/** A bound stream with Smart Turn loaded and its first `speech` scored. */
+const boundWithTurn = (
+  route: Parameters<Parameters<typeof withRoute>[0]>[0],
+  cloud?: CloudChoice,
+) =>
+  Effect.gen(function* () {
+    loadTurn.mockImplementation(async () => fakeTurn());
+    const principal = yield* route.pair;
+    const voice = yield* route.voice.open(principal.sessionId);
+    const a = route.connect(yield* principal.url, true, cloud, {
+      sessionId: voice.sessionId,
+      utteranceId: "u1",
+    });
+    expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true, bound: true });
+    yield* wait(journal.seen("turn-loaded:0"));
+    a.socket.send(speech);
+    yield* events(a, 2);
+    return { a, voice };
+  });
+// Prefetching the provisional cut answers this text, so a transcript that used it shows.
+const cutShort = (pcm: Float32Array) => ({
+  text: pcm.length === endSample ? "cut short" : "utterance",
+});
+
+it.live("a confident pause ends provisionally, then finally with the held transcription", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      native.transcribe.mockImplementation(async (pcm) => cutShort(pcm));
+      const { a, voice } = yield* boundWithTurn(route);
+      // Audio after the final endpoint starts no utterance of its own and is not merged.
+      const chunks = [...Array<Float32Array>(6).fill(pauseChunk), afterEndpoint];
+      const sent = yield* streamUntilFinished(a, chunks, [0.9]);
+      expect(sent).toEqual([
+        provisionalCut,
+        finalCut,
+        { type: "finished", text: "cut short", turn: "started" },
+      ]);
+      expect(transcribed()).toEqual([{ pcm: utterance, vadPath: "vad.onnx" }]);
+      expect(yield* Queue.take(voice.events)).toEqual({
+        type: "heard",
+        utteranceId: "u1",
+        transcript: "cut short",
+      });
+      expect((yield* takeN(route.voice.fake.calls, 3)).map((call) => call.type)).toEqual([
+        "open",
+        "prewarm",
+        "turn",
+      ]);
+    }),
+  ),
+);
+
+// Speech within the hold continues the utterance; whatever the chunking, no audio is lost.
+const resumed = samples(4 * 512, 0.9);
+const tail = samples(22 * 512, 0);
+it.live.each([
+  {
+    case: "within the hold",
+    chunks: [pauseChunk, pauseChunk, pauseChunk, pauseChunk, resumed, tail],
+    prefetched: true,
+  },
+  {
+    case: "in the provisional endpoint's own chunk",
+    chunks: [pauseChunk, pauseChunk, joined(pauseChunk, samples(2 * 512, 0), resumed), tail],
+    prefetched: false,
+  },
+  {
+    case: "in a frame Silero has not scored yet",
+    chunks: [
+      pauseChunk,
+      pauseChunk,
+      joined(pauseChunk, samples(100, 0.9)),
+      joined(samples(412, 0.9), resumed),
+      tail,
+    ],
+    prefetched: true,
+  },
+])("speech resumed $case merges into one utterance", ({ chunks, prefetched }) =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      native.transcribe.mockImplementation(async (pcm) => cutShort(pcm));
+      const { a, voice } = yield* boundWithTurn(route);
+      const sent = yield* streamUntilFinished(a, chunks, [0.9, 0.6]);
+      const audio = joined(speech, ...chunks);
+      const merged = sent[1];
+      expect(sent).toEqual([
+        provisionalCut,
+        { type: "endpoint", endSample: expect.any(Number), voicedMs: expect.any(Number) },
+        { type: "finished", text: "utterance", turn: "started" },
+      ]);
+      const end = merged?.type === "endpoint" ? merged.endSample : 0;
+      expect(end).toBeGreaterThan(endSample + resumed.length);
+      // A discarded prefetch is awaited, never joined; the final transcription holds every sample.
+      expect(transcribed().map(({ pcm }) => pcm.length)).toEqual(
+        prefetched ? [endSample, end] : [end],
+      );
+      expect(transcribed().at(-1)?.pcm).toEqual(audio.subarray(0, end));
+      expect(yield* Queue.take(voice.events)).toEqual({
+        type: "heard",
+        utteranceId: "u1",
+        transcript: "utterance",
+      });
+      expect((yield* takeN(route.voice.fake.calls, 3)).map((call) => call.type)).toEqual([
+        "open",
+        "prewarm",
+        "turn",
+      ]);
+      expect(yield* falseCutoffs("true")).toBe(1);
+    }),
+  ).pipe(Effect.provideService(Metric.MetricRegistry, new Map())),
+);
+
+it.live.each([
+  { case: "one chunk", chunks: [samples(30 * 512, 0)] },
+  { case: "ten chunks", chunks: Array<Float32Array>(10).fill(pauseChunk) },
+])("Smart Turn judges the same scored audio and ends the same way in $case", ({ chunks }) =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const { a } = yield* boundWithTurn(route);
+      expect(yield* streamUntilFinished(a, chunks, [0.9])).toEqual([
+        provisionalCut,
+        finalCut,
+        { type: "finished", text: "utterance", turn: "started" },
+      ]);
+      // Only the frames scored when the sixth silent one was: never the unjudged rest of a chunk.
+      expect(turnWorkers[0]?.asked).toEqual([joined(speech, samples(6 * 512, 0))]);
+      expect(transcribed()).toEqual([{ pcm: utterance, vadPath: "vad.onnx" }]);
+    }),
+  ),
+);
+
+const pastCut = 32 * 512;
+it.live.each([
+  { case: "a local finish during the hold", cloud: undefined, when: "hold" },
+  { case: "a cloud finish during the hold", cloud: router, when: "hold" },
+  { case: "a local finish at the cap before any endpoint", cloud: undefined, when: "cap" },
+  { case: "a cloud finish at the cap before any endpoint", cloud: router, when: "cap" },
+  { case: "a cloud finish after the final endpoint", cloud: router, when: "final" },
+] as const)("$case transcribes through its cut and starts one turn", ({ cloud, when }) =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      if (cloud) asrInstalled = false;
+      native.transcribe.mockImplementation(async (pcm) => cutShort(pcm));
+      const { a } = yield* boundWithTurn(route, cloud);
+      const chunks = { hold: 4, cap: 0, final: 6 }[when];
+      for (let chunk = 1; chunk <= chunks; chunk++) {
+        a.socket.send(pauseChunk);
+        if (chunk === 2) yield* answer(0, 1, 0.9);
+      }
+      const ended = when === "final" ? 2 : when === "hold" ? 1 : 0;
+      expect(notUpdates(yield* events(a, chunks + ended))).toEqual(
+        [provisionalCut, finalCut].slice(0, ended),
+      );
+      expect(uploads()).toEqual([]);
+      const cut = { hold: pastCut, cap: speech.length, final: endSample }[when];
+      a.socket.send(
+        JSON.stringify({ type: "finish", ...(when === "hold" ? { endSample: cut } : {}) }),
+      );
+      const text = cloud ? "cloud utterance" : "utterance";
+      expect(yield* wait(a.next())).toEqual({ type: "finished", text, turn: "started" });
+      const audio = joined(speech, ...Array<Float32Array>(chunks).fill(pauseChunk)).subarray(
+        0,
+        cut,
+      );
+      if (cloud) {
+        const [upload, ...more] = uploads();
+        expect(more).toEqual([]);
+        expect((yield* uploaded(upload!.init)).audio).toEqual(quantized(audio));
+      } else expect(transcribed().at(-1)?.pcm).toEqual(audio);
+      // The turn starts after `finished` is decided, on its own fiber.
+      const calls = yield* takeN(route.voice.fake.calls, 3);
+      expect(calls.filter((call) => call.type === "turn")).toEqual([
+        { type: "turn", utteranceId: "u1", transcript: text },
+      ]);
+    }),
+  ),
+);
+
+it.live("aborts a held prefetch the final endpoint joined before releasing the slot", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      native.transcribe.mockImplementation(() => {
+        journal.mark("transcribing");
+        return new Promise(() => {});
+      });
+      native.dispose.mockImplementationOnce(async () => journal.record("asr-dispose"));
+      const { a } = yield* boundWithTurn(route);
+      for (let chunk = 1; chunk <= 6; chunk++) {
+        a.socket.send(pauseChunk);
+        if (chunk === 2) yield* answer(0, 1, 0.9);
+      }
+      expect(notUpdates(yield* events(a, 8))).toEqual([provisionalCut, finalCut]);
+      yield* wait(journal.seen("transcribing"));
+      const held = route.gate();
+      releaseGate = held.promise;
+      // Interrupting the joiner alone would leave the prefetch running past the slot's release.
+      a.socket.send(new Uint8Array(SPEECH_STREAM_MAX_CHUNK_BYTES + 4));
+      yield* wait(journal.seen("asr-dispose"));
+      expect(journal.order).not.toContain("released");
+      held.resolve();
+      expect(yield* wait(a.next())).toMatchObject({ type: "error" });
+      yield* wait(a.closed);
+      expect(journal.order.at(-1)).toBe("released");
+      expect(native.transcribe).toHaveBeenCalledOnce();
     }),
   ),
 );
