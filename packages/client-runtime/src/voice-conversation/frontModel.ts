@@ -1,18 +1,15 @@
 import {
   appendFrontModelExchange,
   type CommandId,
-  type FrontModelFailure,
   type FrontModelHistory,
   type MessageId,
   SPOKEN_HEARD_MAX_CHARS,
   type ThreadId,
   VOICE_TRACE_MAX_MS,
   type VoiceSessionClientMessage,
-  VoiceSessionError,
   type VoiceSessionEvent,
 } from "@t3tools/contracts";
 import { nextSpeechClause } from "@t3tools/shared/readAloud";
-import * as Schema from "effect/Schema";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -38,10 +35,7 @@ export interface ConversationEngine {
 }
 
 export interface EngineLink {
-  /**
-   * Settles once the server let the thread go: after `closed`, a refused start (rejecting with the
-   * server's `VoiceSessionError`) or a lost stream.
-   */
+  /** Settles once the server let the thread go: after `closed`, a refused start or a lost stream. */
   readonly done: Promise<void>;
   /** Rejects with the server's refusal. */
   send(message: VoiceSessionClientMessage): Promise<void>;
@@ -58,16 +52,7 @@ export interface FrontModelState {
   readonly replying: boolean; // Stop audio applies, even before the first clause or between two
   /** A rewrite that sends only on its Send tap; `id` is the utterance's. */
   readonly preview: { readonly id: string; readonly text: string; readonly heard: string } | null;
-  /** Why the front model stopped, while `failed`: a close reason, refusal code or turn failure. */
-  readonly failure: FrontModelStop | null;
 }
-
-type ClosedReason = Extract<VoiceSessionEvent, { readonly type: "closed" }>["reason"];
-export type FrontModelStop =
-  | Exclude<ClosedReason, "ended" | "idle">
-  | VoiceSessionError["code"]
-  | FrontModelFailure
-  | "no-reply";
 
 interface Link {
   readonly session: EngineLink;
@@ -125,10 +110,6 @@ const sameInput = (a: ThreadStateInput | null, b: ThreadStateInput) =>
   a.requests.secret === b.requests.secret &&
   a.projectTerms === b.projectTerms;
 
-const isVoiceSessionError = Schema.is(VoiceSessionError);
-// The server's refusal of a start, as `EngineLink.done` rejects with it.
-const refusalCode = (refusal: unknown) => (isVoiceSessionError(refusal) ? refusal.code : undefined);
-
 function traceMs(at: number | undefined, from: number): number | undefined {
   if (at === undefined) return undefined;
   const ms = Math.round(at - from);
@@ -143,7 +124,6 @@ export function createFrontModel(host: FrontModelHost) {
   const { threadId, ledger, speech } = host;
   const translate = host.translate ?? mFallback;
   let mode: FrontModelState["mode"] = "on";
-  let failure: FrontModelStop | null = null;
   let link: Link | null = null;
   let turn: Turn | null = null;
   let reply: string | null = null;
@@ -191,14 +171,14 @@ export function createFrontModel(host: FrontModelHost) {
     };
     opened = created;
     link = created;
-    const gone = (refusal?: unknown) => {
+    const gone = () => {
       if (link !== created) return;
       link = null;
       // Only our own end or an idle close is expected; a refused start or lost stream fails.
-      if (created.status !== "releasing") fail(refusalCode(refusal) ?? "engine-closed");
+      if (created.status !== "releasing") fail();
       host.changed();
     };
-    session.done.then(() => gone(), gone);
+    session.done.then(gone, gone);
   }
 
   // Rebuilt whole from the thread; a passing clock alone is no change.
@@ -363,10 +343,9 @@ export function createFrontModel(host: FrontModelHost) {
     settle(entry);
   }
 
-  function fail(why: FrontModelStop) {
+  function fail() {
     if (mode !== "on") return;
     mode = "failed";
-    failure = why;
     speech.phrase(translate(msg("Voice replies stopped working. Check the screen.")));
     if (link !== null) release(link);
     if (turn !== null) cut(turn, { kind: "front-model" }, true);
@@ -431,12 +410,12 @@ export function createFrontModel(host: FrontModelHost) {
         break;
       }
       case "error":
-        if (entry !== null) fail(event.reason ?? "failed");
+        if (entry !== null) fail();
         break;
       case "closed":
         // Only an idle close reopens by itself; a lost engine, revoked consent or policy waits
         // for Retry.
-        if (event.reason !== "ended" && event.reason !== "idle") fail(event.reason);
+        if (event.reason !== "ended" && event.reason !== "idle") fail();
         else {
           release(source);
           if (turn?.link === source) cut(turn, { kind: "front-model" }, true);
@@ -466,7 +445,7 @@ export function createFrontModel(host: FrontModelHost) {
         if (turn !== entry || entry.cut || entry.link !== live) return;
         // Released behind an earlier turn's refused cut: the next session takes it.
         if (live.status === "releasing") entry.link = null;
-        else fail("engine-closed");
+        else fail();
         host.changed();
       },
     );
@@ -496,7 +475,6 @@ export function createFrontModel(host: FrontModelHost) {
           turn?.preview == null
             ? null
             : { id: turn.id, text: turn.preview, heard: turn.transcript },
-        failure: mode === "failed" ? failure : null,
       };
     },
     /** Whether hand-offs go to the front model rather than straight to the ledger. */
@@ -551,7 +529,7 @@ export function createFrontModel(host: FrontModelHost) {
       turn = entry;
       // From the hand-off, so a session that never becomes ready is bounded too.
       entry.stopFirstText = host.timer(FIRST_TEXT_MS, () => {
-        if (turn === entry && entry.firstDelta === undefined && !entry.ended) fail("no-reply");
+        if (turn === entry && entry.firstDelta === undefined && !entry.ended) fail();
         host.changed();
       });
     },

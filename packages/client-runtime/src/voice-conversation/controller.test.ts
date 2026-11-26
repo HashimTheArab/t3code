@@ -2704,22 +2704,21 @@ describe("front model", () => {
     await link.release();
 
     expect(h.state().frontModel?.mode).toBe(mode);
-    expect(h.state().frontModel?.failure).toBe(mode === "on" ? null : closed.reason);
     expect(e.links).toHaveLength(mode === "on" ? 2 : 1);
     expect(h.heard()).toEqual(mode === "on" ? [] : [FAILED]);
   });
 
-  it("revoked consent mid-reply pauses with its reason, and only Retry reopens with the history", async () => {
+  it("revoked consent mid-reply pauses, and only Retry reopens with the history", async () => {
     const { h, e, link } = await engaged();
     link.emit(delta("Sure, done. More"));
     await h.played();
     link.emit({ type: "closed", reason: "consent-required" });
     await link.release();
-    expect(h.state().frontModel).toMatchObject({ mode: "failed", failure: "consent-required" });
+    expect(h.state().frontModel?.mode).toBe("failed");
     expect(e.links).toHaveLength(1);
 
     h.controller.frontModel.use(true);
-    expect(h.state().frontModel?.failure).toBeNull();
+    expect(h.state().frontModel?.mode).toBe("on");
     expect((await e.link(1)).history).toEqual([
       { user: "run the tests", reply: "Sure, [interrupted]" },
     ]);
@@ -2730,7 +2729,7 @@ describe("front model", () => {
     const h = await harness({ engine: e });
     const first = await e.link(0);
     await first.refuseStart("consent-required");
-    expect(h.state().frontModel).toMatchObject({ mode: "failed", failure: "consent-required" });
+    expect(h.state().frontModel?.mode).toBe("failed");
 
     h.controller.frontModel.use(true);
     const second = await e.link(1);

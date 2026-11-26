@@ -1,4 +1,5 @@
 import {
+  cutAt,
   type OrchestrationV2PendingRuntimeRequestSummary,
   type OrchestrationV2ThreadProjection,
   STATE_BLOCK_MAX_CHARS,
@@ -109,12 +110,6 @@ const redact = (text: string) =>
     SECRET_PAIR,
     AUTH_SCHEME,
   ]).replaceAll(LONG_RUN, (run) => (looksEncoded(run) ? REDACTED : run));
-
-const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
-
-function cutAt(text: string, max: number): string {
-  return text.slice(0, isHighSurrogate(text.charCodeAt(max - 1)) ? max - 1 : max);
-}
 
 /** Agent or user text made safe to quote: no send marker, no secret shape, at most `max` units. */
 function untrusted(text: string, max: number, flat: boolean): { text: string; cut: boolean } {

@@ -447,7 +447,8 @@ export const FrontModelHistory = Schema.Array(FrontModelExchange).check(
 export type FrontModelHistory = typeof FrontModelHistory.Type;
 
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
-const cutAt = (text: string, max: number) =>
+/** `text` cut to at most `max` UTF-16 units, never splitting a surrogate pair. */
+export const cutAt = (text: string, max: number) =>
   text.slice(0, isHighSurrogate(text.charCodeAt(max - 1)) ? max - 1 : max);
 const INTERRUPTED = "[interrupted]";
 
@@ -495,6 +496,8 @@ export const VoiceEngineCapabilities = Schema.Struct({
   bargeIn: Schema.Literals(["client", "engine"]),
 });
 export type VoiceEngineCapabilities = typeof VoiceEngineCapabilities.Type;
+
+export const VOICE_REWRITE_MAX_CHARS = 4_000;
 
 /** The engine whose front model runs on a `FrontModelRuntimeSelection`. */
 export const VOICE_ENGINE_CASCADE = "cascade";
@@ -609,7 +612,7 @@ export const VoiceSessionEvent = Schema.Union([
     delegationId: VoiceId,
     utteranceId: VoiceId,
     mode: Schema.Literal("rewrite"),
-    text: TrimmedNonEmptyString.check(Schema.isMaxLength(4_000)),
+    text: TrimmedNonEmptyString.check(Schema.isMaxLength(VOICE_REWRITE_MAX_CHARS)),
   }),
   // Non-fatal: the session survives and the client shows the transcript as not sent.
   Schema.Struct({

@@ -1,9 +1,14 @@
-import type { TextGeneratorKind, TextGeneratorModel } from "@t3tools/contracts";
+import {
+  FrontModelFailure,
+  type TextGeneratorKind,
+  type TextGeneratorModel,
+} from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Sse from "effect/encoding/Sse";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
   FetchHttpClient,
@@ -31,14 +36,7 @@ export class TextGeneratorRequestError extends Schema.TaggedError<TextGeneratorR
  * key or the user's words. `incomplete` is a reply cut short (output limit, refusal, no end).
  */
 export class FrontModelError extends Schema.TaggedError<FrontModelError>()("FrontModelError", {
-  reason: Schema.Literals([
-    "timeout",
-    "rejected-key",
-    "rate-limited",
-    "unreachable",
-    "failed",
-    "incomplete",
-  ]),
+  reason: Schema.Literals([...FrontModelFailure.literals, "incomplete"]),
   status: Schema.optional(Schema.Number),
 }) {}
 
@@ -47,24 +45,17 @@ export interface FrontModelRequest {
   readonly system: string;
 }
 
-/** How far down the reasoning-parameter ladder a model's endpoint pushed us; shared per model. */
-export interface ThinkingShape {
-  current: number;
-}
-
 export interface TextGeneratorDriver {
   readonly kind: TextGeneratorKind;
   /** Text deltas of one reply; ending the stream early aborts the request. */
   readonly stream: (
     connection: TextGeneratorConnection,
     request: FrontModelRequest & { readonly message: string },
-    shape: ThinkingShape,
   ) => Stream.Stream<string, FrontModelError, HttpClient.HttpClient>;
   /** Warms the connection and the cached system prompt without sending any of the user's words. */
   readonly prewarm: (
     connection: TextGeneratorConnection,
     request: FrontModelRequest,
-    shape: ThinkingShape,
   ) => Effect.Effect<void, FrontModelError, HttpClient.HttpClient>;
   readonly generate: (
     connection: TextGeneratorConnection,
@@ -208,19 +199,13 @@ const statusReason = (status: number): FrontModelError["reason"] =>
       ? "rate-limited"
       : "failed";
 
-type Attempt =
-  | { readonly retry: true }
-  | { readonly events: Stream.Stream<Sse.Event, FrontModelError> };
-
-class NextShape extends Schema.TaggedError<NextShape>()("NextShape", {}) {}
-
 /**
  * Sends one request on a client bound to the caller's scope, so closing it aborts the fetch and
- * the body. `retry` answers a 400 that `rejectsParameter` reads as naming a reasoning parameter.
+ * the body. A 400 whose head `reject` turns into an error fails with that error.
  */
-const open = Effect.fnUntraced(function* (
+const open = Effect.fnUntraced(function* <E = never>(
   request: HttpClientRequest.HttpClientRequest,
-  rejectsParameter?: (body: unknown) => boolean,
+  reject?: (body: unknown) => E | undefined,
 ) {
   const http = HttpClient.withScope(yield* HttpClient.HttpClient);
   const response = yield* execute(http, request).pipe(
@@ -228,25 +213,23 @@ const open = Effect.fnUntraced(function* (
   );
   if (response.status >= 200 && response.status < 300) {
     let bytes = 0;
-    return {
-      events: response.stream.pipe(
-        Stream.mapError(() => frontModelError("unreachable")),
-        Stream.mapEffect((chunk) =>
-          (bytes += chunk.length) > FRONT_MODEL_TURN_BYTES
-            ? Effect.fail(frontModelError("incomplete"))
-            : Effect.succeed(chunk),
-        ),
-        Stream.decodeText,
-        Stream.pipeThroughChannel(Sse.decode()),
-        Stream.mapError((error) =>
-          error._tag === "FrontModelError" ? error : frontModelError("failed"),
-        ),
+    return response.stream.pipe(
+      Stream.mapError(() => frontModelError("unreachable")),
+      Stream.mapEffect((chunk) =>
+        (bytes += chunk.length) > FRONT_MODEL_TURN_BYTES
+          ? Effect.fail(frontModelError("incomplete"))
+          : Effect.succeed(chunk),
       ),
-    } satisfies Attempt;
+      Stream.decodeText,
+      Stream.pipeThroughChannel(Sse.decode()),
+      Stream.mapError((error) =>
+        error._tag === "FrontModelError" ? error : frontModelError("failed"),
+      ),
+    );
   }
-  if (response.status === 400 && rejectsParameter?.(yield* readHead(response))) {
-    return { retry: true } satisfies Attempt;
-  }
+  const rejected =
+    response.status === 400 && reject !== undefined ? reject(yield* readHead(response)) : undefined;
+  if (rejected !== undefined) return yield* Effect.fail(rejected);
   return yield* frontModelError(statusReason(response.status), response.status);
 });
 
@@ -261,56 +244,45 @@ interface ReplyReader {
   finish(): FrontModelError | undefined;
 }
 
-/**
- * One reply's deltas over the attempts a model needs: each attempt closes before the next opens,
- * and the deadline covers all of them.
- */
-const replyStream = (
-  send: (shape: number) => HttpClientRequest.HttpClientRequest,
-  shape: ThinkingShape,
-  lastShape: number,
-  rejectsParameter: ((body: unknown) => boolean) | undefined,
-  reader: () => ReplyReader,
-): Stream.Stream<string, FrontModelError, HttpClient.HttpClient> => {
-  const once = (at: number) =>
-    Stream.unwrap(
-      open(send(at), at < lastShape ? rejectsParameter : undefined).pipe(
-        Effect.map((opened): Stream.Stream<string, FrontModelError | NextShape> => {
-          if ("retry" in opened) return Stream.fail(new NextShape());
-          const parse = reader();
-          return opened.events.pipe(
-            Stream.mapEffect((event) => {
-              const read = parse.read(event);
-              return read.error ? Effect.fail(read.error) : Effect.succeed(read);
+/** One opened reply's text deltas, as `parse` reads its events. */
+const replyText = <E>(
+  opened: Effect.Effect<
+    Stream.Stream<Sse.Event, FrontModelError>,
+    E,
+    HttpClient.HttpClient | Scope.Scope
+  >,
+  parse: ReplyReader,
+): Stream.Stream<string, E | FrontModelError, HttpClient.HttpClient> =>
+  Stream.unwrap(
+    opened.pipe(
+      Effect.map((events) =>
+        events.pipe(
+          Stream.mapEffect((event) => {
+            const read = parse.read(event);
+            return read.error ? Effect.fail(read.error) : Effect.succeed(read);
+          }),
+          Stream.takeUntil((read) => read.done === true),
+          Stream.filterMap((read) => (read.text ? Result.succeed(read.text) : Result.failVoid)),
+          Stream.concat(
+            Stream.suspend(() => {
+              const failure = parse.finish();
+              return failure === undefined ? Stream.empty : Stream.fail(failure);
             }),
-            Stream.takeUntil((read) => read.done === true),
-            Stream.filterMap((read) => (read.text ? Result.succeed(read.text) : Result.failVoid)),
-            Stream.concat(
-              Stream.suspend(() => {
-                const failure = parse.finish();
-                return failure === undefined ? Stream.empty : Stream.fail(failure);
-              }),
-            ),
-          );
-        }),
+          ),
+        ),
       ),
-    );
-  const attempt = (at: number): Stream.Stream<string, FrontModelError, HttpClient.HttpClient> =>
-    once(at).pipe(
-      // The failed attempt's scope has closed, so its request is aborted before the next starts.
-      Stream.catchTag("NextShape", () => {
-        if (shape.current === at) shape.current = at + 1;
-        return attempt(shape.current);
-      }),
-    );
-  return attempt(shape.current).pipe(
+    ),
+  );
+
+/** The whole request's budget from dispatch, keepalives and retried attempts included. */
+const withDeadline = <A, R>(stream: Stream.Stream<A, FrontModelError, R>) =>
+  stream.pipe(
     Stream.interruptWhen(
       Effect.sleep(FRONT_MODEL_TURN_DEADLINE).pipe(
         Effect.andThen(Effect.fail(frontModelError("timeout"))),
       ),
     ),
   );
-};
 
 const sortModels = (models: Iterable<TextGeneratorModel>) =>
   [...models].sort((left, right) => left.id.localeCompare(right.id));
@@ -377,26 +349,24 @@ const openAIReader = (): ReplyReader => {
 const openAICompatible: TextGeneratorDriver = {
   kind: "openaiCompatible",
   // No reasoning or token parameters: unknown hosts reject them, and the byte budget bounds output.
-  stream: (connection, request) =>
-    replyStream(
-      () => {
-        const sent = HttpClientRequest.post(endpoint(connection, "/chat/completions")).pipe(
-          HttpClientRequest.bodyJsonUnsafe({
-            model: request.model,
-            stream: true,
-            messages: [
-              { role: "system", content: request.system },
-              { role: "user", content: request.message },
-            ],
-          }),
-        );
-        return connection.apiKey ? HttpClientRequest.bearerToken(sent, connection.apiKey) : sent;
-      },
-      { current: 0 },
-      0,
-      undefined,
-      openAIReader,
-    ),
+  stream: (connection, request) => {
+    const sent = HttpClientRequest.post(endpoint(connection, "/chat/completions")).pipe(
+      HttpClientRequest.bodyJsonUnsafe({
+        model: request.model,
+        stream: true,
+        messages: [
+          { role: "system", content: request.system },
+          { role: "user", content: request.message },
+        ],
+      }),
+    );
+    return withDeadline(
+      replyText(
+        open(connection.apiKey ? HttpClientRequest.bearerToken(sent, connection.apiKey) : sent),
+        openAIReader(),
+      ),
+    );
+  },
   prewarm: () => Effect.void,
   generate: (connection, model, prompt) => {
     const { label } = connection;
@@ -464,14 +434,38 @@ const AnthropicApiError = Schema.Struct({
   error: Schema.Struct({ type: Schema.String, message: Schema.String }),
 });
 const decodeAnthropicApiError = Schema.decodeUnknownOption(AnthropicApiError);
+class NextShape extends Schema.TaggedError<NextShape>()("NextShape", {}) {}
 // Only a match on the vendor's text, never shown: a 400 for another reason keeps the shape.
-const rejectsReasoningParameter = (body: unknown) => {
+const rejectsShape = (body: unknown) => {
   const error = decodeAnthropicApiError(body);
-  return (
-    error._tag === "Some" &&
+  return error._tag === "Some" &&
     error.value.error.type === "invalid_request_error" &&
     /thinking|effort|output_config/i.test(error.value.error.message)
-  );
+    ? new NextShape()
+    : undefined;
+};
+
+// Per base URL and model, for the server's lifetime: the first shape its endpoint has not rejected.
+const knownShapes = new Map<string, number>();
+
+/** `attempt` from the model's known shape down; each attempt closes before the next opens. */
+const withShapeLadder = <A>(
+  connection: TextGeneratorConnection,
+  request: FrontModelRequest,
+  attempt: (
+    at: number,
+    reject: typeof rejectsShape | undefined,
+  ) => Stream.Stream<A, FrontModelError | NextShape, HttpClient.HttpClient>,
+): Stream.Stream<A, FrontModelError, HttpClient.HttpClient> => {
+  const key = JSON.stringify([connection.baseUrl, request.model]);
+  const run = (at: number): Stream.Stream<A, FrontModelError, HttpClient.HttpClient> =>
+    attempt(at, at < ANTHROPIC_SHAPES.length - 1 ? rejectsShape : undefined).pipe(
+      Stream.catchTag("NextShape", () => {
+        if ((knownShapes.get(key) ?? 0) === at) knownShapes.set(key, at + 1);
+        return run(knownShapes.get(key) ?? 0);
+      }),
+    );
+  return withDeadline(Stream.suspend(() => run(knownShapes.get(key) ?? 0)));
 };
 
 const AnthropicStreamEvent = Schema.Struct({
@@ -545,40 +539,30 @@ const anthropicFrontModelRequest = (
 
 const anthropic: TextGeneratorDriver = {
   kind: "anthropic",
-  stream: (connection, request, shape) =>
-    replyStream(
-      (at) =>
-        anthropicFrontModelRequest(connection, request, at, {
-          max_tokens: FRONT_MODEL_MAX_TOKENS,
-          stream: true,
-          message: request.message,
-        }),
-      shape,
-      ANTHROPIC_SHAPES.length - 1,
-      rejectsReasoningParameter,
-      anthropicReader,
+  stream: (connection, request) =>
+    withShapeLadder(connection, request, (at, reject) =>
+      replyText(
+        open(
+          anthropicFrontModelRequest(connection, request, at, {
+            max_tokens: FRONT_MODEL_MAX_TOKENS,
+            stream: true,
+            message: request.message,
+          }),
+          reject,
+        ),
+        anthropicReader(),
+      ),
     ),
   // `max_tokens: 0` writes the prompt cache and answers nothing; it rejects `stream`.
-  prewarm: (connection, request, shape) => {
-    const warm = (at: number): Effect.Effect<void, FrontModelError, HttpClient.HttpClient> =>
-      open(
-        anthropicFrontModelRequest(connection, request, at, { max_tokens: 0, message: "warmup" }),
-        at < ANTHROPIC_SHAPES.length - 1 ? rejectsReasoningParameter : undefined,
-      ).pipe(
-        Effect.scoped,
-        Effect.flatMap((opened) => {
-          if (!("retry" in opened)) return Effect.void;
-          if (shape.current === at) shape.current = at + 1;
-          return warm(shape.current);
-        }),
-      );
-    return warm(shape.current).pipe(
-      Effect.timeoutOrElse({
-        duration: FRONT_MODEL_TURN_DEADLINE,
-        orElse: () => Effect.fail(frontModelError("timeout")),
-      }),
-    );
-  },
+  prewarm: (connection, request) =>
+    withShapeLadder(connection, request, (at, reject) =>
+      Stream.unwrap(
+        open(
+          anthropicFrontModelRequest(connection, request, at, { max_tokens: 0, message: "warmup" }),
+          reject,
+        ).pipe(Effect.as(Stream.empty)),
+      ),
+    ).pipe(Stream.runDrain),
   generate: (connection, model, prompt) => {
     const { label } = connection;
     const request = anthropicRequest(

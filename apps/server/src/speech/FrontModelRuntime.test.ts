@@ -1,5 +1,4 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   appendFrontModelExchange,
@@ -23,10 +22,6 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
-import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import * as ServerConfig from "../config.ts";
-import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { anthropicSse, makeFakeModelApi } from "../textGeneration/FakeModelApi.testkit.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
@@ -77,17 +72,6 @@ const layerVoice = <E>(
     Layer.provideMerge(settings),
     Layer.provide(NodeCrypto.layer),
   );
-
-/** File-backed settings, whose change stream the engine watches as in production. */
-const layerFileSettings = ServerSettings.layer.pipe(
-  Layer.provide(ServerSecretStore.layer),
-  Layer.provide(ManagedPolicy.layerTest()),
-  Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
-  Layer.provideMerge(
-    Layer.fresh(ServerConfig.layerTest(process.cwd(), { prefix: "t3code-cascade-test-" })),
-  ),
-  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-);
 
 type Api = Effect.Success<ReturnType<typeof makeFakeModelApi>>;
 interface Harness {
@@ -307,16 +291,14 @@ it.effect("a cascade opens only with a configured, allowed and approved generato
   }),
 );
 
-it.effect("a base URL moved after approval closes the session before anything is sent", () =>
+it.effect("a base URL moved to an unapproved host closes the session before anything is sent", () =>
   approved((h) =>
     Effect.gen(function* () {
       const session = yield* open(h);
-      // Approved elsewhere too: the session was approved for one destination only.
       yield* h.settings.updateSettings({
         textGenerators: {
           [ROUTER]: { ...generator, baseUrl: "https://other.test/v1", enabled: true },
         },
-        voiceFrontModelConsent: { "https://other.test": true },
       });
       yield* session.send(say("u1", "status"));
       assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "consent-required" });
@@ -325,43 +307,21 @@ it.effect("a base URL moved after approval closes the session before anything is
   ),
 );
 
-it.effect("consent revoked before the final chunk lands sends no delegate", () =>
-  // Test settings publish no changes, as a watcher still materializing the write would not yet.
+it.effect("revoking consent closes the session at its next dispatch, sending nothing", () =>
   approved((h) =>
     Effect.gen(function* () {
       const session = yield* open(h);
-      yield* session.send(say("u1", "deploy it"));
+      yield* session.send(say("u1", "status"));
       const call = yield* h.api.next;
       call.respond();
-      call.send(anthropicSse.text("Passing that on. "));
+      call.send(anthropicSse.text("Fine."), anthropicSse.stop());
+      yield* session.next;
       yield* session.next;
       yield* h.settings.updateSettings({ voiceFrontModelConsent: { [HOST]: false } });
-      call.send(anthropicSse.text("<send/>"), anthropicSse.stop());
+      yield* session.send(say("u2", "and now"));
       assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "consent-required" });
-      assert.isTrue(call.signal.aborted);
+      assert.strictEqual(yield* Queue.size(h.api.calls), 0);
     }),
-  ),
-);
-
-it.effect("revoking consent mid-reply closes the session and aborts the request", () =>
-  cascade(
-    (h) =>
-      Effect.gen(function* () {
-        yield* h.settings.updateSettings(configured);
-        const session = yield* open(h);
-        yield* session.send(say("u1", "status"));
-        const call = yield* h.api.next;
-        call.respond();
-        call.send(anthropicSse.text("Two tests "));
-        yield* session.next;
-        yield* h.settings.updateSettings({ voiceFrontModelConsent: { [HOST]: false } });
-        assert.deepStrictEqual(yield* session.next, {
-          type: "closed",
-          reason: "consent-required",
-        });
-        assert.isTrue(call.signal.aborted);
-      }),
-    layerVoice(layerFileSettings),
   ),
 );
 

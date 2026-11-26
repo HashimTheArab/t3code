@@ -252,7 +252,7 @@ it.effect("checks unsaved settings, keeping the saved key behind a redaction mar
 
 describe("front model streaming", () => {
   const SYSTEM = "You are the voice front.";
-  const ask = { model: "some/model", system: SYSTEM, message: "The user just said: hi" };
+  const ask = { system: SYSTEM, message: "The user just said: hi" };
   const MANAGED: ManagedPolicySummary = {
     organization: "Example Corp",
     lockedSettings: [],
@@ -279,6 +279,7 @@ describe("front model streaming", () => {
     options: {
       readonly policy?: ManagedPolicySummary;
       readonly resolver?: Partial<SecretResolver.SecretResolver["Service"]>;
+      readonly model?: string;
     } = {},
   ) =>
     Effect.gen(function* () {
@@ -287,7 +288,11 @@ describe("front model streaming", () => {
       return {
         generators,
         settings,
-        result: yield* generators.frontModel(yield* settings.getSettings, ID),
+        result: yield* generators.frontModel(
+          yield* settings.getSettings,
+          ID,
+          options.model ?? "some/model",
+        ),
       };
     }).pipe(
       Effect.provide(
@@ -307,8 +312,8 @@ describe("front model streaming", () => {
         ),
       ),
     );
-  const endpoint = (generator: Partial<TextGeneratorConfig>) =>
-    frontModel(generator).pipe(
+  const endpoint = (generator: Partial<TextGeneratorConfig>, model?: string) =>
+    frontModel(generator, model === undefined ? {} : { model }).pipe(
       Effect.flatMap(({ result }) =>
         "unavailable" in result ? Effect.die(result.unavailable) : Effect.succeed(result),
       ),
@@ -515,7 +520,8 @@ describe("front model streaming", () => {
   it.effect("a model that rejects a reasoning parameter moves down the ladder, once", () =>
     withApi((fake) =>
       Effect.gen(function* () {
-        const front = yield* endpoint({ kind: "anthropic", apiKey: "k" });
+        // Its own model: what the ladder learns lasts for the server's lifetime.
+        const front = yield* endpoint({ kind: "anthropic", apiKey: "k" }, "ladder/model");
         const rejection = (message: string) =>
           JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } });
         const result = yield* failure(front.stream(ask)).pipe(Effect.forkScoped);
@@ -543,9 +549,7 @@ describe("front model streaming", () => {
         expect(yield* Fiber.join(other)).toBe("failed");
 
         // The pre-warm writes the same cached prefix, with none of the user's words.
-        const warming = yield* front
-          .prewarm({ model: ask.model, system: SYSTEM })
-          .pipe(Effect.forkScoped);
+        const warming = yield* front.prewarm({ system: SYSTEM }).pipe(Effect.forkScoped);
         const warm = yield* fake.next;
         expect(warm.json).toMatchObject({
           max_tokens: 0,

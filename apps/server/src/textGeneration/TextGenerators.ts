@@ -28,22 +28,17 @@ import {
   TEXT_GENERATOR_DRIVERS,
   type TextGeneratorConnection,
   TextGeneratorRequestError,
-  type ThinkingShape,
 } from "./textGeneratorDrivers.ts";
 
-/** A text generator a voice front model may stream from, holding the key it was granted with. */
+/** A text generator model a voice front model may stream from, holding the key it was granted with. */
 export interface FrontModelEndpoint {
   readonly destination: string; // the origin the user's words go to
   readonly label: string;
   readonly stream: (request: {
-    readonly model: string;
     readonly system: string;
     readonly message: string;
   }) => Stream.Stream<string, FrontModelError>;
-  readonly prewarm: (request: {
-    readonly model: string;
-    readonly system: string;
-  }) => Effect.Effect<void, FrontModelError>;
+  readonly prewarm: (request: { readonly system: string }) => Effect.Effect<void, FrontModelError>;
 }
 
 /** Text generators configured in settings: model APIs that generate text but cannot run agents. */
@@ -57,10 +52,11 @@ export class TextGenerators extends Context.Service<
     readonly listModels: (
       input: ListTextGeneratorModelsInput,
     ) => Effect.Effect<ListTextGeneratorModelsResult, TextGeneratorError>;
-    /** What `settings` would let a voice front model stream from for `id`, or why not. */
+    /** What `settings` would let a voice front model stream from for `id`'s `model`, or why not. */
     readonly frontModel: (
       settings: Settings,
       id: ProviderInstanceId,
+      model: string,
     ) => Effect.Effect<
       FrontModelEndpoint | { readonly unavailable: "not-configured" | "policy-blocked" }
     >;
@@ -220,19 +216,10 @@ export const make = Effect.gen(function* () {
     Effect.mapError((error) => new TextGeneratorError({ detail: error.detail })),
   );
 
-  const shapes = new Map<string, ThinkingShape>();
-  const shapeFor = (id: ProviderInstanceId, model: string) => {
-    const key = JSON.stringify([id, model]);
-    const known = shapes.get(key);
-    if (known !== undefined) return known;
-    const shape = { current: 0 };
-    shapes.set(key, shape);
-    return shape;
-  };
-
   const frontModel = Effect.fn("TextGenerators.frontModel")(function* (
     settings: Settings,
     id: ProviderInstanceId,
+    model: string,
   ) {
     // Before the lookup: effective settings already dropped every generator under an allow-list.
     if (allowListed) return { unavailable: "policy-blocked" } as const;
@@ -256,11 +243,11 @@ export const make = Effect.gen(function* () {
       label,
       stream: (request) =>
         driver
-          .stream(connection, request, shapeFor(id, request.model))
+          .stream(connection, { ...request, model })
           .pipe(Stream.provideService(HttpClient.HttpClient, http)),
       prewarm: (request) =>
         driver
-          .prewarm(connection, request, shapeFor(id, request.model))
+          .prewarm(connection, { ...request, model })
           .pipe(Effect.provideService(HttpClient.HttpClient, http)),
     } satisfies FrontModelEndpoint;
   });

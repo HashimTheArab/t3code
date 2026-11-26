@@ -4,8 +4,8 @@ import {
   type FrontModelRuntimeSelection,
   type FrontModelUnavailable,
   type ServerSettings as Settings,
-  type ThreadId,
   VOICE_ENGINE_CASCADE,
+  VOICE_REWRITE_MAX_CHARS,
 } from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -35,11 +35,10 @@ export interface FrontModelGrant {
  */
 export interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGrant> {
   readonly kind: FrontModelRuntimeSelection["kind"];
-  /** This runtime's eligibility: where `settings` would dispatch for the thread, or why not. */
+  /** This runtime's eligibility: where `settings` would dispatch, or why not. */
   authorize(
     settings: Settings,
     selection: FrontModelRuntimeSelection,
-    thread: { readonly threadId: ThreadId },
   ): Effect.Effect<Grant | { readonly unavailable: FrontModelUnavailable }>;
   /** Closing the scope ends the runtime and anything it holds open. */
   open(
@@ -58,31 +57,14 @@ export interface FrontModelRuntimeSession<Grant extends FrontModelGrant = FrontM
 export const FRONT_MODEL_TURNS_PER_RUNTIME = 20;
 // Under the 5-minute prompt cache, so a pre-warm after a recent turn would only cost a write.
 const PREWARM_SKIP = Duration.minutes(4);
-const REWRITE_MAX_CHARS = 4_000;
-
-interface TextGeneratorGrant extends FrontModelGrant {
-  readonly endpoint: TextGenerators.FrontModelEndpoint;
-  readonly model: string;
-}
 
 /** Text generators from settings, over their API keys. */
 const textGeneratorRuntime = (
   generators: TextGenerators.TextGenerators["Service"],
-): FrontModelRuntime<TextGeneratorGrant> => ({
+): FrontModelRuntime<TextGenerators.FrontModelEndpoint> => ({
   kind: "textGenerator",
   authorize: (settings, selection) =>
-    generators.frontModel(settings, selection.instanceId).pipe(
-      Effect.map((endpoint) =>
-        "unavailable" in endpoint
-          ? endpoint
-          : {
-              destination: endpoint.destination,
-              label: endpoint.label,
-              endpoint,
-              model: selection.model,
-            },
-      ),
-    ),
+    generators.frontModel(settings, selection.instanceId, selection.model),
   open: (_grant, system) =>
     Effect.sync(() => {
       let dispatched = Number.NEGATIVE_INFINITY;
@@ -95,14 +77,10 @@ const textGeneratorRuntime = (
       );
       return {
         turn: (grant, message) =>
-          Stream.unwrap(
-            stamp.pipe(Effect.as(grant.endpoint.stream({ model: grant.model, system, message }))),
-          ),
+          Stream.unwrap(stamp.pipe(Effect.as(grant.stream({ system, message })))),
         prewarm: (grant) =>
           stamp.pipe(
-            Effect.flatMap((recent) =>
-              recent ? Effect.void : grant.endpoint.prewarm({ model: grant.model, system }),
-            ),
+            Effect.flatMap((recent) => (recent ? Effect.void : grant.prewarm({ system }))),
           ),
       };
     }),
@@ -121,7 +99,7 @@ type Exchange = {
 
 /**
  * The `cascade` engine: the front model's prompt and parser over one runtime. Every dispatch
- * re-checks a fresh settings snapshot, and a session stays on the destination it opened with.
+ * re-checks a fresh settings snapshot, so nothing goes to a host after its consent is revoked.
  */
 export const makeCascadeEngine = (
   runtimes: ReadonlyArray<FrontModelRuntime>,
@@ -129,7 +107,7 @@ export const makeCascadeEngine = (
 ): VoiceEngine.VoiceEngine => ({
   id: VOICE_ENGINE_CASCADE,
   capabilities: { input: "transcript", output: "text", bargeIn: "client" },
-  open: Effect.fn("CascadeEngine.open")(function* ({ threadId, history, runtime: selection }) {
+  open: Effect.fn("CascadeEngine.open")(function* ({ history, runtime: selection }) {
     const error = (
       operation: VoiceEngine.VoiceEngineError["operation"],
       detail: Partial<Pick<VoiceEngine.VoiceEngineError, "unavailable" | "failure">>,
@@ -145,18 +123,14 @@ export const makeCascadeEngine = (
     if (selection === undefined || runtime === undefined) {
       return yield* error("open", { unavailable: "not-configured" });
     }
-    // Subscribed before the first snapshot, so a change between the two is never missed.
-    const changes = yield* settings.subscribeChanges;
-    let pinned: string | undefined;
     const check = (snapshot: Settings) =>
       runtime
-        .authorize(snapshot, selection, { threadId })
+        .authorize(snapshot, selection)
         .pipe(
           Effect.map((grant): FrontModelGrant | FrontModelUnavailable =>
             "unavailable" in grant
               ? grant.unavailable
-              : snapshot.voiceFrontModelConsent[grant.destination] !== true ||
-                  (pinned !== undefined && grant.destination !== pinned)
+              : snapshot.voiceFrontModelConsent[grant.destination] !== true
                 ? "consent-required"
                 : grant,
           ),
@@ -169,7 +143,6 @@ export const makeCascadeEngine = (
 
     const opened = yield* fresh("open");
     if (typeof opened === "string") return yield* error("open", { unavailable: opened });
-    pinned = opened.destination;
     const engineScope = yield* Effect.scope;
     const events = yield* Queue.unbounded<
       VoiceEngine.VoiceEngineEvent,
@@ -217,15 +190,6 @@ export const makeCascadeEngine = (
     let last: Exchange | null = null;
     let stateBlock = "";
 
-    yield* changes.pipe(
-      Stream.runForEach((next) =>
-        check(next).pipe(
-          Effect.flatMap((grant) => (typeof grant === "string" ? lose(grant) : Effect.void)),
-        ),
-      ),
-      Effect.forkIn(engineScope),
-    );
-
     const reply = Effect.fnUntraced(function* (utteranceId: string, transcript: string) {
       // The cut, if any, landed before this turn, so `last` already holds what was heard.
       if (last !== null) committed = appendFrontModelExchange(committed, last);
@@ -261,32 +225,18 @@ export const makeCascadeEngine = (
           }),
         );
       const settled = parser.end(finish);
-      // The wire cannot carry a longer rewrite.
       const send =
-        settled.send?.mode === "rewrite" && settled.send.text.length > REWRITE_MAX_CHARS
+        settled.send?.mode === "rewrite" && settled.send.text.length > VOICE_REWRITE_MAX_CHARS
           ? null
           : settled.send;
       const problem = send === null && settled.send !== null ? "malformed" : settled.problem;
       if (send !== null) {
-        // Under the settings write lock: a revocation that committed first wins, one after it
-        // finds the delegate already sent.
-        const sent = yield* settings
-          .withSettingsSnapshot((snapshot) =>
-            check(snapshot).pipe(
-              Effect.flatMap((current) =>
-                typeof current === "string"
-                  ? lose(current).pipe(Effect.as(false))
-                  : Queue.offer(events, {
-                      type: "delegate",
-                      delegationId: utteranceId,
-                      utteranceId,
-                      ...send,
-                    }).pipe(Effect.as(true)),
-              ),
-            ),
-          )
-          .pipe(Effect.mapError(() => error("turn", { failure: "failed" })));
-        if (!sent) return null;
+        yield* Queue.offer(events, {
+          type: "delegate",
+          delegationId: utteranceId,
+          utteranceId,
+          ...send,
+        });
       }
       return {
         type: "reply.end",
