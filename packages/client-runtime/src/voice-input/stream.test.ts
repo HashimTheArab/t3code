@@ -125,7 +125,6 @@ function converse(
       onSpeechStart: record("speech-start"),
       onEndpoint: overrides.onEndpoint ?? record("endpoint"),
       onNoSpeech: record("no-speech"),
-      onEndpointingLost: record("endpointing-lost"),
       ...(overrides.cloud ? { cloud: overrides.cloud } : {}),
     },
     createSocket: () => socket as unknown as WebSocket,
@@ -200,7 +199,6 @@ it("delivers endpointing events and drops unsent audio before the endpoint callb
     stream.feed(new Float32Array(SPEECH_STREAM_MAX_CHUNK_BYTES / 4));
   expect(socket.sent).toHaveLength(2);
   socket.receive({ type: "speech-start", startSample: 512 });
-  socket.receive({ type: "endpointing-lost" });
   // An older server may still send previews; conversation mode never shows them.
   socket.receive({ type: "update", revision: 1, text: { committed: "", tentative: "hi" } });
   expect(socket.sent).toHaveLength(3);
@@ -216,7 +214,6 @@ it("delivers endpointing events and drops unsent audio before the endpoint callb
   expect(calls).toEqual([
     ["ready", 0],
     ["speech-start", 512, 2],
-    ["endpointing-lost", 2],
     ["endpoint", { endSample: 9600, voicedMs: 288 }, 3],
   ]);
 });
@@ -244,7 +241,6 @@ it("sends no finish when cancelled after no speech", async () => {
 it("a finish through a client-chosen end names that sample, and closed settles with the socket", async () => {
   const { socket, stream } = converse(new Float32Array([0.1, 0.2]));
   socket.receive({ type: "ready", endpointing: true });
-  socket.receive({ type: "endpointing-lost" });
   socket.receive({ type: "update", revision: 1, text: null });
   const final = stream.finishThrough(1);
   expect(socket.sent.at(-1)).toBe('{"type":"finish","endSample":1}');

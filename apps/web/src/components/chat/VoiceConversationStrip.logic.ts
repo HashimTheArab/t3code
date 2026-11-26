@@ -2,6 +2,7 @@ import type {
   ConversationPauseReason,
   ConversationStandbyReason,
   ConversationState,
+  SpokenLatest,
   SpokenRecoveryReason,
   SpokenSendItem,
 } from "@t3tools/client-runtime/voice-conversation";
@@ -66,50 +67,18 @@ export function spokenItemDelivery(item: SpokenSendItem): SpokenDelivery {
   return { kind: item.status === "uncertain" ? "uncertain" : "sending" };
 }
 
-/** The newest voice message, and the confirmed-send count when the ledger last held it. */
-export interface LastSpoken {
-  readonly item: SpokenSendItem;
-  readonly sentBefore: number;
-  readonly ledger: ReadonlySet<string>; // the ledger's ids then; an id never comes back
-  readonly sent: boolean | null; // decided in the update it left the ledger; null while held
-}
-
-/**
- * Follows the newest message. It counts as sent only when the confirmed count rose in the
- * update that took it out of the ledger, so a later send never relabels it.
- */
-export function followLastSpoken(
-  previous: LastSpoken | null,
-  sends: ReadonlyArray<SpokenSendItem>,
-  sentCount: number,
-): LastSpoken | null {
-  const fresh = sends.filter((item) => !previous?.ledger.has(item.id));
-  const item = fresh.at(-1) ?? sends.find((held) => held.id === previous?.item.id);
-  if (item === undefined) {
-    if (previous === null || previous.sent !== null) return previous;
-    return { ...previous, sent: sentCount > previous.sentBefore };
-  }
-  if (item === previous?.item && sentCount === previous.sentBefore) return previous;
-  return {
-    item,
-    sentBefore: sentCount,
-    ledger: new Set(sends.map((entry) => entry.id)),
-    sent: null,
-  };
-}
-
 /** Null once it left the ledger without a confirmed send: Stop, Dismiss or Move to composer. */
 export function lastSpokenDelivery(
-  last: LastSpoken | null,
+  latest: SpokenLatest | null,
   sends: ReadonlyArray<SpokenSendItem>,
   runs: ReadonlyArray<Pick<OrchestrationV2Run, "userMessageId" | "status">>,
 ): SpokenDelivery | null {
-  if (last === null) return null;
-  const held = sends.find((item) => item.id === last.item.id);
+  if (latest === null) return null;
+  const held = sends.find((item) => item.id === latest.id);
   if (held) return spokenItemDelivery(held);
-  if (last.sent !== true) return null;
+  if (!latest.sent) return null;
   const queued = runs.some(
-    (run) => run.userMessageId === last.item.messageId && run.status === "queued",
+    (run) => run.userMessageId === latest.messageId && run.status === "queued",
   );
   return { kind: queued ? "queued" : "sent" };
 }

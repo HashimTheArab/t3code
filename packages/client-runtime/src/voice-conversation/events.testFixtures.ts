@@ -20,7 +20,6 @@ import * as DateTime from "effect/DateTime";
 
 import { applyOrchestrationV2ProjectionEvent } from "../state/orchestrationV2Projection.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
-import type { AppliedThreadEvent } from "../state/threadState.ts";
 
 type TurnItemOf<Type extends OrchestrationV2TurnItem["type"]> = Extract<
   OrchestrationV2TurnItem,
@@ -108,7 +107,9 @@ export function fixtureThread() {
       activeAttemptId: null,
       status,
       requestedAt: known?.requestedAt ?? now,
-      startedAt: known?.startedAt ?? now,
+      // As on the server, a run is started once its provider turn runs.
+      startedAt:
+        known?.startedAt ?? (["running", "waiting", "completed"].includes(status) ? now : null),
       completedAt: ["preparing", "queued", "starting", "running", "waiting"].includes(status)
         ? null
         : now,
@@ -203,13 +204,19 @@ export function fixtureThread() {
         event("turn-item.updated", reply),
       ];
     },
-    tool(runId: string, key: string, toolName: string, output: unknown) {
+    tool(
+      runId: string,
+      key: string,
+      toolName: string,
+      output: unknown,
+      status: "running" | "completed" = "completed",
+    ) {
       const item = base(key, runId);
       return [
         event("turn-item.updated", {
           ...item,
-          status: "completed",
-          completedAt: item.updatedAt,
+          status,
+          completedAt: status === "completed" ? item.updatedAt : null,
           type: "dynamic_tool",
           toolName,
           input: {},
@@ -334,31 +341,15 @@ export function fixtureThread() {
   };
 }
 
-/** Applies events with the client's own reducer, as `observeThreadEvents` reports them. */
+/** Applies events with the client's own reducer, as thread state does. */
 export function applyFixtureEvents(
   events: ReadonlyArray<OrchestrationV2DomainEvent>,
   from: OrchestrationV2ThreadProjection = v2Projection,
-  options: { readonly firstSequence?: number; readonly live?: boolean } = {},
-): {
-  readonly projection: OrchestrationV2ThreadProjection;
-  readonly applied: AppliedThreadEvent[];
-} {
+): { readonly projection: OrchestrationV2ThreadProjection } {
   let projection = from;
-  let sequence = options.firstSequence ?? 1;
-  const applied: AppliedThreadEvent[] = [];
-  for (const event of events) {
-    const next = applyOrchestrationV2ProjectionEvent(projection, event);
-    const at = sequence++;
-    if (next === null || next === projection) continue;
-    applied.push({
-      previous: projection,
-      projection: next,
-      sequence: at,
-      live: options.live ?? true,
-    });
-    projection = next;
-  }
-  return { projection, applied };
+  for (const event of events)
+    projection = applyOrchestrationV2ProjectionEvent(projection, event) ?? projection;
+  return { projection };
 }
 
 export interface VoiceAnswerFixture {

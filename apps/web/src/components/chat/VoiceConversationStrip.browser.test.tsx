@@ -33,7 +33,7 @@ function fakeVoice(patch: Partial<VoiceConversation> = {}) {
     availability: null,
     state: conversationState(),
     sends: [],
-    sentCount: 0,
+    latest: null,
     sending: false,
     resumeBlocked: null,
     captionsNotice: null,
@@ -55,13 +55,6 @@ function fakeVoice(patch: Partial<VoiceConversation> = {}) {
         levels.delete(listener);
       };
     },
-    timing: () => ({
-      marks: [
-        { kind: "gate-onset", at: 1_000 },
-        { kind: "endpoint", at: 1_850, detail: "server" },
-      ],
-      noSpeech: 2,
-    }),
     dismiss: vi.fn(),
     take: vi.fn(() => null),
     ...patch,
@@ -74,6 +67,12 @@ const sendItem = (
   status: SpokenSendItem["status"],
   reason: SpokenSendItem["reason"] = null,
 ): SpokenSendItem => ({ id, text: `said ${id}`, status, reason, messageId: MessageId.make(id) });
+const latestOf = (item: SpokenSendItem, sent = false) => ({
+  id: item.id,
+  text: item.text,
+  messageId: item.messageId,
+  sent,
+});
 
 function strip(
   voice: VoiceConversation,
@@ -109,7 +108,6 @@ const REASONS = [
   "Send a first message to talk",
   "Return to the thread to talk",
   "Voice conversations need HTTPS or localhost.",
-  "This browser cannot keep voice to one tab, so conversations are unavailable.",
   "This browser cannot capture audio.",
   "Choose where speech is transcribed in Settings → Voice.",
   "Waiting for the thread to sync",
@@ -225,11 +223,6 @@ it("names each state, and each action reaches the conversation", async () => {
   // On headphones, talking interrupts, so the half-duplex hint goes.
   await screen.rerender(strip({ ...voice, state: { ...playing, headphones: true } }));
   await expect.element(screen.getByText("To interrupt, press Stop audio.")).not.toBeInTheDocument();
-
-  await userEvent.click(screen.getByRole("button", { name: "Voice timing" }));
-  await expect.element(page.getByText("endpoint (server)")).toBeVisible();
-  await expect.element(page.getByText("+850 ms")).toBeVisible();
-  await expect.element(page.getByText("2 onsets heard no speech")).toBeVisible();
 });
 
 it("push-to-talk holds from its button, and a cloud notice opens nothing until Start", async () => {
@@ -295,35 +288,40 @@ it("shows each voice message's status, with a way out for one that was not sent"
   await using screen = await render(strip(voice), { router: false });
 
   const sending = sendItem("one", "sending");
-  await screen.rerender(strip({ ...voice, sends: [sending] }));
+  await screen.rerender(strip({ ...voice, sends: [sending], latest: latestOf(sending) }));
   await expect.element(screen.getByText("Sending", { exact: true })).toBeVisible();
-  await screen.rerender(strip({ ...voice, sends: [], sentCount: 1 }));
+  const sent = latestOf(sending, true);
+  await screen.rerender(strip({ ...voice, sends: [], latest: sent }));
   await expect.element(screen.getByText("Sent", { exact: true })).toBeVisible();
   await expect.element(screen.getByText("said one")).toBeVisible();
   await screen.rerender(
     strip(
-      { ...voice, sends: [], sentCount: 1 },
+      { ...voice, sends: [], latest: sent },
       { runs: [{ userMessageId: sending.messageId, status: "queued" }] },
     ),
   );
   await expect.element(screen.getByText("Queued", { exact: true })).toBeVisible();
 
   const refused = sendItem("two", "unsent", { kind: "refused", refusal: "request-pending" });
+  const lost = sendItem("four", "unsent", { kind: "connection-lost" });
   const uncertain = sendItem("three", "uncertain");
-  await screen.rerender(strip({ ...voice, sends: [refused, uncertain], sentCount: 1 }, { onMove }));
+  await screen.rerender(
+    strip({ ...voice, sends: [refused, lost, uncertain], latest: sent }, { onMove }),
+  );
   await expect
-    .element(screen.getByText("Refused: a request is waiting for your answer"))
+    .element(screen.getByText("Not sent: answer the request on screen first"))
     .toBeVisible();
+  await expect.element(screen.getByText("Not sent", { exact: true })).toBeVisible();
   await expect.element(screen.getByText("May not have been sent")).toBeVisible();
   // Only a message known unsent can move to the composer; an uncertain one may be on the thread.
   const moves = screen.getByRole("button", { name: "Move to composer" });
-  await expect.element(moves).toBeVisible();
-  expect(moves.elements()).toHaveLength(1);
-  await userEvent.click(moves);
+  await expect.element(moves.first()).toBeVisible();
+  expect(moves.elements()).toHaveLength(2);
+  await userEvent.click(moves.first());
   expect(onMove).toHaveBeenCalledWith(refused);
   const dismisses = screen.getByRole("button", { name: "Dismiss" });
-  expect(dismisses.elements()).toHaveLength(2);
-  await userEvent.click(dismisses.nth(1));
+  expect(dismisses.elements()).toHaveLength(3);
+  await userEvent.click(dismisses.nth(2));
   expect(voice.dismiss).toHaveBeenCalledWith("three");
   // A question or queued edit owns the editor, so the transcript waits for the thread draft.
   await screen.rerender(
@@ -363,6 +361,35 @@ it("shows each voice message's status, with a way out for one that was not sent"
   );
   await expect
     .element(screen.getByText("Not sent: you said a cancel phrase"))
+    .not.toBeInTheDocument();
+  // Too short, no words and a failed transcription read the same.
+  for (const [kind, seq] of [
+    ["too-short", 3],
+    ["empty", 4],
+    ["didnt-catch-that", 5],
+  ] as const) {
+    await screen.rerender(
+      strip({ ...voice, state: conversationState({ transcript: null, notice: { kind, seq } }) }),
+    );
+    await expect.element(screen.getByText("Not sent: could not make that out")).toBeVisible();
+  }
+  // A slot that stayed busy says so, and offers no earlier transcript to move.
+  await screen.rerender(
+    strip({
+      ...voice,
+      state: conversationState({
+        transcript: { text: "run the tests", seq: 3 },
+        notice: { kind: "transcription-busy", seq: 6 },
+      }),
+    }),
+  );
+  await expect
+    .element(
+      screen.getByText("Live transcription is busy with another recording. Try again in a moment."),
+    )
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Move to composer" }))
     .not.toBeInTheDocument();
 });
 
@@ -483,13 +510,14 @@ it("a voice message dropped before it was sent never turns Sent when an earlier 
   const { voice } = fakeVoice();
   const inFlight = sendItem("a", "sending");
   const behind = sendItem("b", "waiting");
-  await using screen = await render(strip({ ...voice, sends: [inFlight, behind] }), {
-    router: false,
-  });
+  await using screen = await render(
+    strip({ ...voice, sends: [inFlight, behind], latest: latestOf(behind) }),
+    { router: false },
+  );
   await expect.element(screen.getByText("said b")).toBeVisible();
-  // Stop discards b; a was already admitted and confirms afterwards.
+  // Stop discards b and clears the line; a was already admitted and confirms afterwards.
   await screen.rerender(strip({ ...voice, sends: [inFlight] }));
-  await screen.rerender(strip({ ...voice, sends: [], sentCount: 1 }));
+  await screen.rerender(strip({ ...voice, sends: [] }));
   await expect.element(screen.getByText("said b")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Sent", { exact: true })).not.toBeInTheDocument();
 });

@@ -51,17 +51,14 @@ import {
 import * as RpcSession from "../rpc/session.ts";
 import { v2Now, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
 import { onThreadRequestsResolved, type ThreadRequestsResolved } from "./threadRequests.ts";
-import type { AppliedThreadEvent } from "./threadState.ts";
 import { EMPTY_THREAD_HISTORY_META } from "./threadHistoryMerge.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   makeEnvironmentThreadState,
-  observeThreadEvents,
   type EnvironmentThreadState,
   type ThreadSnapshotLoadResult,
 } from "./threads.ts";
-import { applyFixtureEvents, fixtureThread } from "../voice-conversation/events.testFixtures.ts";
 import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
 
 const TARGET = new PrimaryConnectionTarget({
@@ -128,6 +125,8 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   /** The test sends the completion marker itself instead of the fake server sending it first. */
   readonly completionMarker?: boolean;
   readonly resumeCache?: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]>;
+  readonly replacement?: boolean;
+  readonly connection?: SupervisorConnectionState;
   readonly loadCached?: ReturnType<Persistence.EnvironmentCacheStore["Service"]["loadThread"]>;
   readonly saveThread?: Persistence.EnvironmentCacheStore["Service"]["saveThread"];
   readonly historyPaging?: "enabled" | "no-http" | "no-controller";
@@ -155,7 +154,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   const savedThreads = yield* Ref.make<ReadonlyArray<OrchestrationV2ThreadDetailSnapshot>>([]);
   const removedThreads = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
   const supervisorState = yield* SubscriptionRef.make<SupervisorConnectionState>(
-    AVAILABLE_CONNECTION_STATE,
+    options?.connection ?? AVAILABLE_CONNECTION_STATE,
   );
   const streamFrom = (queue: Queue.Queue<TestThreadInput>) =>
     Stream.fromQueue(queue).pipe(
@@ -262,7 +261,11 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
     clearVcsRefs: () => Effect.void,
     clear: () => Effect.void,
   });
-  let makeThreadState = makeEnvironmentThreadState(THREAD_ID, options?.resumeCache).pipe(
+  let makeThreadState = makeEnvironmentThreadState(
+    THREAD_ID,
+    options?.resumeCache,
+    options?.replacement,
+  ).pipe(
     Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
     Effect.provideService(Persistence.EnvironmentCacheStore, cache),
     Effect.provideService(ThreadSnapshotLoader.ThreadSnapshotLoader, snapshotLoader),
@@ -426,55 +429,38 @@ const deleted = (sequence = 3): OrchestrationV2ThreadStreamItem => {
 };
 
 describe("EnvironmentThreads", () => {
-  it.effect("reports each applied event to observers before its batch publishes once", () =>
+  it.effect.each([
+    ["a replacement supervisor shows sync progress", true],
+    ["a warm remount stays live", false],
+  ] as const)("%s over retained live data until its marker", ([_label, replacement]) =>
     Effect.gen(function* () {
-      const t = fixtureThread();
-      const [created, prompt, completed] = [
-        ...t.run("run-1", "running"),
-        ...t.run("run-1", "completed"),
-      ];
-      const started = applyFixtureEvents([created!, prompt!], BASE_PROJECTION).projection;
-      const seen: AppliedThreadEvent[] = [];
-      const stop = observeThreadEvents(
-        { environmentId: TARGET.environmentId, threadId: THREAD_ID },
-        (applied) => seen.push(applied),
+      const connection = {
+        ...AVAILABLE_CONNECTION_STATE,
+        desired: true,
+        phase: "connected" as const,
+      };
+      const resumeCache: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]> = {
+        snapshot: undefined,
+        owner: undefined,
+      };
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const first = yield* makeHarness({ resumeCache, cached: BASE_PROJECTION, connection });
+          yield* awaitThreadState(first.observed, (value) => value.status === "live");
+        }),
       );
-      yield* Effect.addFinalizer(() => Effect.sync(stop));
-      const event = (sequence: number, value: typeof created) =>
-        ({ kind: "event", sequence, event: value! }) as const;
-      const harness = yield* makeHarness({
-        cached: BASE_PROJECTION,
-        streamFor: (subscription) =>
-          subscription === 1
-            ? Stream.make(
-                event(CACHED_SNAPSHOT_SEQUENCE + 1, created),
-                synchronized(),
-                event(CACHED_SNAPSHOT_SEQUENCE + 2, prompt),
-                event(CACHED_SNAPSHOT_SEQUENCE + 3, completed),
-              )
-            : Stream.make(synchronized(), snapshot(started, 20)),
+      const resumed = yield* makeHarness({
+        resumeCache,
+        replacement,
+        connection,
+        completionMarker: true,
       });
-      const published: EnvironmentThreadState[] = [];
-      const done = yield* awaitThreadState(harness.observed, (value) => {
-        published.push(value);
-        return value.sequence === CACHED_SNAPSHOT_SEQUENCE + 3;
-      });
-      expect(published.map((value) => value.sequence)).not.toContain(CACHED_SNAPSHOT_SEQUENCE + 2);
-
-      expect(
-        seen.map(({ projection, sequence, live }) => [projection.runs[0]?.status, sequence, live]),
-      ).toEqual([
-        ["running", CACHED_SNAPSHOT_SEQUENCE + 1, false],
-        ["running", CACHED_SNAPSHOT_SEQUENCE + 2, true],
-        ["completed", CACHED_SNAPSHOT_SEQUENCE + 3, true],
-      ]);
-      expect(seen[0]!.previous).toBe(BASE_PROJECTION);
-      expect(seen[2]!.projection).toBe(Option.getOrNull(done.data));
-
-      // A snapshot replaces the data without being an event.
-      yield* harness.replaceSession;
-      yield* awaitThreadState(harness.observed, (value) => value.sequence === 20);
-      expect(seen).toHaveLength(3);
+      const before = yield* Queue.take(resumed.observed);
+      expect(before.status).toBe(replacement ? "synchronizing" : "live");
+      expect(Option.isSome(before.data)).toBe(true);
+      if (!replacement) return;
+      yield* Queue.offer(resumed.inputs, synchronized());
+      yield* awaitThreadState(resumed.observed, (value) => value.status === "live");
     }),
   );
 

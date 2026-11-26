@@ -10,7 +10,6 @@ export {
   type ConversationState,
   type ConversationStatus,
   type ConversationSuspension,
-  type StampedOnset,
   startConversation,
   type Utterance,
   type UtteranceCut,
@@ -25,6 +24,7 @@ export {
   type SpokenRecoveryReason,
   type SpokenRefusal,
   type SpokenSendItem,
+  type SpokenLatest,
   type SpokenSendLedger,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
@@ -53,5 +53,6 @@ export {
   requestAnnouncement,
   runAnswerItems,
   type ThreadEventReducer,
+  type ThreadMoment,
   type VoiceThreadEvent,
 } from "./events.ts";

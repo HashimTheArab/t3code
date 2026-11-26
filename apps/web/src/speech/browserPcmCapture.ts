@@ -307,7 +307,6 @@ const PROCESSING = {
 } satisfies MediaTrackConstraints;
 const ENERGY_FRAMES = 64; // ~1.3 s of ticks: covers the worklet's PCM pre-roll
 const CLOCK_WINDOW_MS = 2_000;
-// The environment frees its speech slot just after a refused socket closes.
 const UPLOAD_BUSY_RETRY_MS = 250;
 const UPLOAD_BUSY_RETRIES = 8;
 
@@ -328,6 +327,8 @@ export interface ConversationDestination {
     signal: AbortSignal,
     canSend: () => boolean,
   ) => Promise<string>;
+  /** A host from before the server's slot wait: it refuses a busy slot at once, so busy is retried. */
+  readonly refusesBusyAtOnce?: boolean;
 }
 
 type Tick = Extract<ListenMessage, { t: "tick" }>;
@@ -345,7 +346,9 @@ class OpenCapture {
   private offset = 0; // controller-clock seconds minus graph seconds: the minimum of `mins`
   private mins = [Infinity, Infinity]; // per CLOCK_WINDOW_MS window: previous, current
   private windowStart = -Infinity;
+  clocked = false; // the graph reported its origin, so samples map to controller time
   floor = 0; // audio before this sample was captured while gated or before a cut
+  floorAt: number | null = null; // a floor marked before the clock existed, in controller ms
 
   constructor(
     readonly listener: Parameters<ConversationCapture["open"]>[0],
@@ -425,6 +428,8 @@ export function createBrowserConversationCapture(input: {
     switch (message.t) {
       case "origin":
         open.origin = message.frame / open.context!.sampleRate;
+        open.clocked = true;
+        if (open.floorAt !== null) open.floor = open.sampleOf(open.floorAt);
         return;
       case "pcm":
         if (active?.id === message.id)
@@ -436,11 +441,12 @@ export function createBrowserConversationCapture(input: {
       case "tick": {
         open.listener.frame(open.atOf(message.sample + message.samples));
         input.onLevel?.(message.rms);
-        const live = message.live && message.gen === gen;
+        // A latent microphone delivers audio heard before the last unmute or cut after it.
+        const live = message.live && message.gen === gen && message.sample >= open.floor;
         if (live) {
           if (energy.push(message) > ENERGY_FRAMES) energy.shift();
           const onset = open.onset.push(message);
-          if (onset) open.listener.onset({ ...onset, at: open.atOf(onset.onsetSample) });
+          if (onset) open.listener.onset(onset);
         }
         active?.tick(message, live);
       }
@@ -487,7 +493,9 @@ export function createBrowserConversationCapture(input: {
 
   // Samples reach the graph `latency` after capture, so those just after now were heard before it.
   const markFloor = () => {
-    if (session) session.floor = session.sampleOf(now());
+    if (!session) return;
+    if (session.clocked) session.floor = session.sampleOf(now());
+    else session.floorAt = now();
   };
 
   const capture: ConversationCapture = {
@@ -556,7 +564,6 @@ export function createBrowserConversationCapture(input: {
     let heardSpeech = false;
     let energyEnd: { readonly endSample: number; readonly voicedMs: number } | null = null;
     let fedThrough = from;
-    let takeover = from; // a fallback end never cuts audio from before it took over
     let refused: Promise<void> | null = null; // a socket closed for batch; its slot frees on close
     let heardThrough = from; // the end of the last tick, the clock busy retries wait on
     let wake: (PromiseWithResolvers<void> & { readonly at: number }) | null = null;
@@ -600,25 +607,21 @@ export function createBrowserConversationCapture(input: {
     };
     const unsubscribe = input.onConsentChange(() => input.hasAudioConsent() || fail());
 
-    // Ends a stream that lost its endpointer, or a batch recording, at the fallback's end.
+    // Ends a batch recording at the fallback's end.
     const fallbackEnd = () =>
       energyEnd &&
       listener.endpoint({
-        endSample: Math.max(energyEnd.endSample, takeover),
+        endSample: energyEnd.endSample,
         voicedMs: energyEnd.voicedMs,
         source: "fallback",
       });
-    const enterFallback = () => {
-      if (fallback) return;
-      fallback = true;
-      if (heardSpeech) listener.speechStart("fallback");
-      fallbackEnd();
-    };
     // Records locally from here on; a refused socket's speech slot frees once it has closed.
     const toBatch = (refusedBy: ConversationStream | null) => {
       if (refusedBy) refused = refusedBy.closed;
       socket = null;
-      enterFallback();
+      fallback = true;
+      if (heardSpeech) listener.speechStart("fallback");
+      fallbackEnd();
     };
     const pushEnergy = (frame: EnergyFrame) => {
       if (!endpointer || frame.sample < fedThrough) return;
@@ -645,14 +648,16 @@ export function createBrowserConversationCapture(input: {
       send({ t: "end", id, through: sealed });
     };
 
-    // Retries a transient busy slot on capture time, which runs in hidden tabs too.
+    // Retries on capture time, which runs in hidden tabs too; a server that waited is not retried.
     const upload = async (target: ConversationDestination, pcm: Uint8Array) => {
       for (let retry = 0; ; retry++) {
+        uploading = true;
         try {
           return await target.transcribe(pcm, abort.signal, canSend);
         } catch (error) {
           const busy = isVoiceTranscriptionError(error) && error.code === "busy";
-          if (!busy || retry >= UPLOAD_BUSY_RETRIES) throw error;
+          if (!busy || !target.refusesBusyAtOnce || retry >= UPLOAD_BUSY_RETRIES) throw error;
+          uploading = false; // the refused audio never reached the transcriber, so a mute withdraws it
           wake = Object.assign(Promise.withResolvers<void>(), {
             at: heardThrough + (UPLOAD_BUSY_RETRY_MS * LISTEN_RATE) / 1000,
           });
@@ -724,11 +729,6 @@ export function createBrowserConversationCapture(input: {
                 source: "server",
               }),
             onNoSpeech: () => listener.noSpeech(),
-            // Audio before the loss was the server's to endpoint, so the fallback ends no earlier.
-            onEndpointingLost: () => {
-              takeover = heardThrough;
-              enterFallback();
-            },
           },
         });
         if (done) {
@@ -747,7 +747,6 @@ export function createBrowserConversationCapture(input: {
           let text = "";
           if (socket) {
             if (base === null) socket.cancel();
-            // The environment holds no endpoint of its own after losing Silero.
             else text = await socket.finishThrough(through - base);
           } else if (base !== null && through > base) {
             const pcm = new Float32Array(through - base);
@@ -757,7 +756,6 @@ export function createBrowserConversationCapture(input: {
             chunks = [];
             await refused;
             if (!canSend()) throw cancelled();
-            uploading = true;
             text = await upload(target, new Uint8Array(pcm.buffer));
           }
           // The grant may have changed while the transcriber worked with no tick in between.

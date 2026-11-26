@@ -29,7 +29,6 @@ export interface SpeechStreamEndpointing {
     readonly voicedMs: number;
   }) => void;
   readonly onNoSpeech: () => void;
-  readonly onEndpointingLost: () => void;
   /**
    * Sends the utterance to this vendor, only when `finish()` is called; until then a cancel
    * uploads nothing. `canSend` must then require the cloud grant. A server that answers `ready`
@@ -186,10 +185,6 @@ export function openSpeechStream(input: {
         case "no-speech":
           if (!endpointing) throw translatableError(msg("Unexpected speech stream response."));
           endpointing.onNoSpeech();
-          break;
-        case "endpointing-lost":
-          if (!endpointing) throw translatableError(msg("Unexpected speech stream response."));
-          endpointing.onEndpointingLost();
           break;
         case "finished":
           if (!finishSent && (cloud || !endpointed))

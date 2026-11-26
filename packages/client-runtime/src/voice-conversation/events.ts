@@ -1,4 +1,4 @@
-import type { RunId, TurnItemId } from "@t3tools/contracts";
+import type { OrchestrationV2ThreadProjection, RunId, TurnItemId } from "@t3tools/contracts";
 import { orchestrationV2CutShortReplies } from "@t3tools/shared/orchestrationV2Timeline";
 import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 import { mFallback, msg } from "gt-i18n";
@@ -8,7 +8,6 @@ import { threadKey } from "../state/entities.ts";
 import type { ThreadStructure, ThreadStructureTurnItem } from "../state/models.ts";
 import { getProjectionArrayReplacementIndex } from "../state/orchestrationV2Projection.ts";
 import { derivePendingThreadRequests, type ChildThreadApproval } from "../state/threadRequests.ts";
-import type { AppliedThreadEvent } from "../state/threadState.ts";
 
 export type VoiceThreadEvent =
   | {
@@ -26,12 +25,22 @@ export type VoiceThreadEvent =
   | { readonly kind: "request"; readonly key: string }
   | { readonly kind: "request-cleared"; readonly key: string };
 
+/** One live publication of the thread; `sequence` stays put across a history page. */
+export interface ThreadMoment {
+  readonly projection: OrchestrationV2ThreadProjection;
+  readonly sequence: number;
+}
+
 export interface ThreadEventReducer {
-  /** Each applied event, from `observeThreadEvents`: the only path that speaks or ends a run. */
-  event(applied: AppliedThreadEvent): ReadonlyArray<VoiceThreadEvent>;
-  /** A live view and its sequence (never a cached one): the first view or a snapshot. */
-  view(view: ThreadStructure, sequence: number): ReadonlyArray<VoiceThreadEvent>;
-  childApprovals(approvals: ReadonlyArray<ChildThreadApproval>): ReadonlyArray<VoiceThreadEvent>;
+  /**
+   * What voice says between two consecutive live moments: screen cues, then requests, then runs.
+   * A null `previous` is a silent baseline; a null `next` (not live) reconciles child approvals only.
+   */
+  update(
+    previous: ThreadMoment | null,
+    next: ThreadMoment | null,
+    children: ReadonlyArray<ChildThreadApproval>,
+  ): ReadonlyArray<VoiceThreadEvent>;
   /** Read when the announcement plays: an approval's card can land after its request. */
   requestSummary(key: string): string | null | undefined;
   /** The request gate: a request of the thread or one of its children is open. */
@@ -44,7 +53,6 @@ type AssistantItem<View extends ThreadStructure> = Extract<
   { readonly type: "assistant_message" }
 >;
 
-const ACTIVE: ReadonlySet<Run["status"]> = new Set(["preparing", "starting", "running", "waiting"]);
 const ENDED: ReadonlySet<Run["status"]> = new Set([
   "completed",
   "interrupted",
@@ -57,21 +65,6 @@ const SUMMARY_MAX = 80;
 const isSteer = (item: ThreadStructureTurnItem) =>
   item.type === "user_message" &&
   (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer");
-
-/**
- * Entries of `next` that `previous` did not hold at the same index, newest first. Scans from the
- * tail and stops at the first kept entry, so a replace must carry the projection's hint.
- */
-function changed<T>(previous: ReadonlyArray<T>, next: ReadonlyArray<T>): T[] {
-  if (previous === next) return [];
-  const replaced = getProjectionArrayReplacementIndex(previous, next);
-  if (replaced !== undefined) return [next[replaced]!];
-  const entries: T[] = [];
-  for (let index = next.length - 1; index >= 0 && previous[index] !== next[index]; index -= 1) {
-    entries.push(next[index]!);
-  }
-  return entries;
-}
 
 /** The run's answers as a folded timeline keeps them, oldest first. */
 export function runAnswerItems<View extends ThreadStructure>(
@@ -120,42 +113,43 @@ export function requestAnnouncement(
     : resolve(msg("The agent needs you on screen: {summary}", { summary }));
 }
 
-const isRequestItem = (item: ThreadStructureTurnItem) =>
+type Item = OrchestrationV2ThreadProjection["turnItems"][number];
+
+// A send_to_user call whose message reached the screen.
+const isScreened = (item: Item | undefined) =>
+  item?.type === "dynamic_tool" &&
+  item.status === "completed" &&
+  sentMessageFromToolItem(item) !== undefined;
+
+const isRequestItem = (item: Item) =>
   item.type === "approval_request" ||
   item.type === "user_input_request" ||
   item.type === "secret_request";
 
+// Items an update replaced or appended, each with what `previous` held at its index.
+function changedItems(previous: ReadonlyArray<Item>, next: ReadonlyArray<Item>) {
+  if (previous === next) return [];
+  const replaced = getProjectionArrayReplacementIndex(previous, next);
+  const indices =
+    replaced === undefined ? next.keys() : ([replaced] as ReadonlyArray<number>).values();
+  const changed: Array<readonly [Item | undefined, Item]> = [];
+  for (const index of indices) {
+    const item = next[index]!;
+    const before = previous[index];
+    if (before !== item) changed.push([before?.id === item.id ? before : undefined, item]);
+  }
+  return changed;
+}
+
 /**
- * Turns one thread's updates into what a voice conversation says. A run is spoken only when an
- * applied event completes it after live data showed it active; requests are diffed by key.
+ * Turns a live thread's consecutive projections into what a voice conversation says. A run is
+ * spoken only when it ends between two live moments, so catch-up and history stay silent.
  */
 export function createThreadEventReducer(): ThreadEventReducer {
-  const active = new Set<RunId>(); // seen active in a live event or view
-  const screened = new Set<TurnItemId>();
   let own = new Map<string, string | null>();
-  let children = new Map<string, string | null>();
   let announced = new Map<string, string | null>();
-  let applied = -Infinity; // the last event's sequence
-  let covered = -Infinity; // the last sequence whose requests were reconciled
 
-  // Runs this event moved from active to ended; a replayed end counts only if live data saw it.
-  function endedRuns(previous: ThreadStructure, next: ThreadStructure, live: boolean): Run[] {
-    const finished: Run[] = [];
-    if (previous.runs === next.runs) return finished;
-    // Run updates replace in place without a hint, often ahead of queued runs.
-    for (const [index, run] of next.runs.entries()) {
-      if (previous.runs[index] === run) continue;
-      if (ACTIVE.has(run.status)) {
-        if (live) active.add(run.id);
-      } else if (ENDED.has(run.status) && (active.delete(run.id) || live)) {
-        const old = previous.runs.find((entry) => entry.id === run.id);
-        if (old !== undefined && ACTIVE.has(old.status)) finished.push(run);
-      }
-    }
-    return finished;
-  }
-
-  function setOwnRequests(view: ThreadStructure) {
+  function setOwnRequests(view: OrchestrationV2ThreadProjection) {
     const pending = derivePendingThreadRequests(view);
     own = new Map<string, string | null>([
       ...pending.approvals.map(
@@ -173,8 +167,14 @@ export function createThreadEventReducer(): ThreadEventReducer {
     ]);
   }
 
-  function diffRequests(): VoiceThreadEvent[] {
-    const next = new Map([...own, ...children]);
+  function diffRequests(children: ReadonlyArray<ChildThreadApproval>): VoiceThreadEvent[] {
+    const next = new Map<string, string | null>([
+      ...own,
+      ...children.map(
+        ({ thread, title, approval }) =>
+          [`child:${threadKey(thread)}:${approval.requestId}`, summarize(title)] as const,
+      ),
+    ]);
     const events: VoiceThreadEvent[] = [];
     for (const key of announced.keys()) {
       if (!next.has(key)) events.push({ kind: "request-cleared", key });
@@ -186,7 +186,7 @@ export function createThreadEventReducer(): ThreadEventReducer {
     return events;
   }
 
-  function answers(view: AppliedThreadEvent["projection"], runId: RunId): VoiceThreadEvent[] {
+  function answers(view: OrchestrationV2ThreadProjection, runId: RunId): VoiceThreadEvent[] {
     return runAnswerItems(view, runId).flatMap((item) => {
       // The projection restored deduped bodies; one still marked has no text to read.
       if (item.textOmitted === true || item.text.trim() === "") return [];
@@ -195,57 +195,64 @@ export function createThreadEventReducer(): ThreadEventReducer {
   }
 
   return {
-    event({ previous, projection, sequence, live }) {
-      applied = Math.max(applied, sequence);
-      const events: VoiceThreadEvent[] = [];
-      const items = changed(previous.turnItems, projection.turnItems).reverse();
-      for (const item of items) {
-        if (
-          item.type === "dynamic_tool" &&
-          item.status === "completed" &&
-          !screened.has(item.id) &&
-          (live || (item.runId !== null && active.has(item.runId))) &&
-          sentMessageFromToolItem(item) !== undefined
-        ) {
-          screened.add(item.id);
-          events.push({ kind: "screen", itemId: item.id });
+    update(previous, next, children) {
+      if (next === null) return diffRequests(children);
+      if (previous === null) {
+        setOwnRequests(next.projection);
+        return diffRequests(children);
+      }
+      const before = previous.projection;
+      const after = next.projection;
+      if (before === after) return diffRequests(children);
+      // A history page or metadata patch applied no events, so nothing in it is new.
+      const live = next.sequence !== previous.sequence;
+      const runs = new Map(before.runs.map((run) => [run.id, run]));
+      let lastOrdinal = 0;
+      for (const run of before.runs) lastOrdinal = Math.max(lastOrdinal, run.ordinal);
+      // Not ended in `previous`: open there, or newer than every run it held.
+      const inPlay = (runId: RunId | null) => {
+        if (runId === null) return false;
+        const old = runs.get(runId);
+        if (old !== undefined) return !ENDED.has(old.status);
+        const run = after.runs.find((entry) => entry.id === runId);
+        return run !== undefined && run.ordinal > lastOrdinal;
+      };
+
+      const screens: VoiceThreadEvent[] = [];
+      let requestsChanged = before.runtimeRequests !== after.runtimeRequests;
+      // Only a run in play or an open request changes these items, so an idle thread scans nothing.
+      if (
+        before.runs !== after.runs ||
+        announced.size > 0 ||
+        before.runs.some((run) => !ENDED.has(run.status))
+      ) {
+        for (const [old, item] of changedItems(before.turnItems, after.turnItems)) {
+          if (isRequestItem(item)) requestsChanged = true;
+          if (live && isScreened(item) && !isScreened(old) && inPlay(item.runId)) {
+            screens.push({ kind: "screen", itemId: item.id });
+          }
         }
       }
-      if (previous.runtimeRequests !== projection.runtimeRequests || items.some(isRequestItem)) {
-        covered = Math.max(covered, sequence);
-        setOwnRequests(projection);
-        events.push(...diffRequests());
-      }
-      for (const run of endedRuns(previous, projection, live)) {
-        const { status } = run;
-        if (status === "completed") events.push(...answers(projection, run.id));
-        else if (status === "failed" || status === "interrupted" || status === "cancelled") {
-          events.push({ kind: "run-ended", runId: run.id, status });
+      if (requestsChanged) setOwnRequests(after);
+
+      const ended: VoiceThreadEvent[] = [];
+      if (live && before.runs !== after.runs) {
+        for (const run of after.runs) {
+          if (!inPlay(run.id)) continue;
+          const old = runs.get(run.id);
+          // A queued message removed is not a stopped run; one that started, or was seen preparing or starting, is.
+          // A start failure leaves startedAt null, so a failure always counts.
+          const dequeued = run.startedAt !== null || (old !== undefined && old.status !== "queued");
+          if (run.status === "completed") ended.push(...answers(after, run.id));
+          else if (
+            run.status === "failed" ||
+            (dequeued && (run.status === "interrupted" || run.status === "cancelled"))
+          ) {
+            ended.push({ kind: "run-ended", runId: run.id, status: run.status });
+          }
         }
       }
-      return events;
-    },
-    view(view, sequence) {
-      // A view older than an applied event would revive runs that event ended.
-      if (sequence >= applied) {
-        for (const run of view.runs) {
-          if (ACTIVE.has(run.status)) active.add(run.id);
-          else active.delete(run.id);
-        }
-      }
-      if (sequence <= covered) return [];
-      covered = sequence;
-      setOwnRequests(view);
-      return diffRequests();
-    },
-    childApprovals(approvals) {
-      children = new Map(
-        approvals.map(
-          ({ thread, title, approval }) =>
-            [`child:${threadKey(thread)}:${approval.requestId}`, summarize(title)] as const,
-        ),
-      );
-      return diffRequests();
+      return [...screens, ...diffRequests(children), ...ended];
     },
     requestSummary: (key) => announced.get(key),
     pendingRequest: () => announced.size > 0,
