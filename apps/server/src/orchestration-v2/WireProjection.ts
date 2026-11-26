@@ -3,9 +3,9 @@ import type {
   MessageId,
   NodeId,
   OrchestrationV2Checkpoint,
-  OrchestrationMessageContext,
   OrchestrationV2DomainEvent,
   OrchestrationV2ContextHandoff,
+  OrchestrationV2ConversationMessage,
   OrchestrationV2StoredEvent,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
@@ -158,8 +158,6 @@ function capCheckpointItemFiles(item: OrchestrationV2TurnItem): OrchestrationV2T
 
 export function projectTurnItemForWire(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
-    case "user_message":
-      return withoutHeard(item);
     case "checkpoint":
       return capCheckpointFiles(item);
     case "handoff": {
@@ -291,7 +289,6 @@ export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): Orchest
           : {}),
       };
     case "handoff":
-    case "user_message":
       return projectTurnItemForWire(item);
     default:
       return item;
@@ -306,9 +303,9 @@ export function projectContextHandoffForWire(
 }
 
 /** Drops what speech recognition heard, which only provider turns read. */
-function withoutHeard<T extends { readonly context?: OrchestrationMessageContext | undefined }>(
-  message: T,
-): T {
+function withoutHeard(
+  message: OrchestrationV2ConversationMessage,
+): OrchestrationV2ConversationMessage {
   if (message.context?.spokenHeard === undefined) return message;
   const { spokenHeard: _spokenHeard, ...context } = message.context;
   return { ...message, context };

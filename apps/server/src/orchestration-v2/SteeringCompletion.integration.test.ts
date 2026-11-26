@@ -4170,6 +4170,10 @@ it.effect.each([
           : [],
       );
       if (spoken) assert.include(steered[0], '"goal ship it now"');
+      const steer = (yield* orchestrator.getThreadProjection(threadId)).turnItems.find(
+        (item) => item.type === "user_message" && item.messageId === "message:goal",
+      );
+      assert.isFalse(steer?.type === "user_message" && steer.context?.spokenHeard !== undefined);
       assert.deepEqual(yield* read(threadId), {
         queue: [],
         started: spoken ? ["first"] : ["first", "/goal ship it"],
@@ -4180,7 +4184,7 @@ it.effect.each([
 );
 
 it.effect.each([false, true])(
-  "a spoken message reaches the provider with one voice note when it starts, steers or leaves the queue (spoken: %s)",
+  "a spoken message reaches the provider with one voice note when it starts, steers or leaves the queue, and only the message keeps the heard words (spoken: %s)",
   (spoken) =>
     Effect.gen(function* () {
       const { events, started, steered, layer, startFirst } = yield* nextTurnSelectionHarness(
@@ -4189,7 +4193,7 @@ it.effect.each([false, true])(
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const context = spoken ? spokenContext : undefined;
+        const context = spoken ? { ...spokenContext, spokenHeard: "HEARD_WORDS" } : undefined;
         const threadId = yield* startFirst(context);
         for (const [id, text, delivery] of [
           ["steer", "keep going", "auto"],
@@ -4258,12 +4262,24 @@ it.effect.each([false, true])(
             .map((message) => message.text),
           ["first", "keep going", "then this"],
         );
+        assert.deepEqual(
+          projection.messages.flatMap((message) => message.context?.spokenHeard ?? []),
+          spoken ? ["HEARD_WORDS", "HEARD_WORDS", "HEARD_WORDS"] : [],
+        );
+        // Forks copy turn items and transcript exports read the visible rows, so neither holds them.
+        assert.notInclude(JSON.stringify(projection.turnItems), "HEARD_WORDS");
+        const { projection: snapshot } = yield* orchestrator.getThreadSnapshot(threadId);
+        assert.lengthOf(
+          snapshot.visibleTurnItems.filter((row) => row.item.type === "user_message"),
+          3,
+        );
+        assert.notInclude(JSON.stringify(snapshot.visibleTurnItems), "HEARD_WORDS");
       }).pipe(Effect.provide(layer));
     }),
 );
 
 // Edited words were typed, so only an edit that keeps the text keeps the spoken flag and the
-// heard words.
+// heard words; the timeline item never holds the heard words.
 it.effect.each([
   { row: "a command, context resent", text: "/compact", withContext: true, spoken: false },
   { row: "typed words", text: "fix it", withContext: false, spoken: false },
@@ -4352,6 +4368,7 @@ it.effect.each([
         (candidate) => candidate.type === "user_message" && candidate.messageId === messageId,
       );
       assert.equal(item?.type === "user_message" && item.context?.spoken === true, row.spoken);
+      assert.isFalse(item?.type === "user_message" && item.context?.spokenHeard !== undefined);
     }).pipe(Effect.provide(layer));
   }),
 );

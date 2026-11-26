@@ -11,7 +11,8 @@ function matchSpans(text: string, pattern: RegExp): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
   for (let match = search.exec(text); match !== null; match = search.exec(text)) {
     spans.push([match.index, match.index + match[0].length]);
-    search.lastIndex = match.index + 1;
+    // A whole code point: inside a surrogate pair a `u` search rewinds to the same match.
+    search.lastIndex = match.index + ((match[0].codePointAt(0) ?? 0) > 0xffff ? 2 : 1);
   }
   return spans;
 }
