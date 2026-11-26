@@ -133,3 +133,54 @@ it("keeps the 22-frame endpoint when the pause is already over by the end of one
   endpointer.extend(15);
   expect(endpointer.push(frames(10, 0.9))).toEqual([]);
 });
+
+const confidentPause = () => {
+  const endpointer = createEndpointer();
+  endpointer.push([...frames(10, 0.9), ...frames(6, 0)]);
+  endpointer.endEarly(endpointer.askTurn()!);
+  return endpointer;
+};
+const pauseEnd = { type: "endpoint", endSample: 10 * 512 + 3200, voicedMs: 10 * 32 } as const;
+
+it("ends a confident pause provisionally at 9 silent frames and finally 9 frames later", () => {
+  const endpointer = confidentPause();
+  expect(endpointer.push(frames(3, 0))).toEqual([{ ...pauseEnd, provisional: true }]);
+  expect(endpointer.held).toBe(pauseEnd.endSample);
+  expect(endpointer.push(frames(8, 0))).toEqual([]);
+  expect(endpointer.push(frames(1, 0))).toEqual([pauseEnd]);
+  expect(endpointer.held).toBeUndefined();
+  expect(endpointer.done).toBe(true);
+});
+
+it.each([
+  { resumeAt: 1, merged: true },
+  { resumeAt: 9, merged: true },
+  { resumeAt: 10, merged: false },
+])("speech on hold frame $resumeAt continues the utterance: $merged", ({ resumeAt, merged }) => {
+  const endpointer = confidentPause();
+  endpointer.push(frames(3, 0));
+  const events = endpointer.push([...frames(resumeAt - 1, 0), 0.9, ...frames(30, 0)]);
+  const silentFrom = 19 + resumeAt;
+  expect(events).toEqual(
+    merged
+      ? [{ type: "endpoint", endSample: silentFrom * 512 + 3200, voicedMs: 11 * 32 }]
+      : [pauseEnd],
+  );
+});
+
+it.each([
+  { after: 14, provisional: 15 },
+  { after: 20, provisional: 21 },
+  { after: 21, provisional: undefined },
+])("a confident verdict after silent frame $after still ends the pause at 22", (expected) => {
+  const endpointer = createEndpointer();
+  endpointer.push([...frames(10, 0.9), ...frames(expected.after, 0)]);
+  endpointer.endEarly(endpointer.askTurn()!);
+  const ends: [number, unknown][] = [];
+  for (let silent = expected.after + 1; !endpointer.done; silent++)
+    for (const event of endpointer.push([0])) ends.push([silent, event]);
+  expect(ends).toEqual([
+    ...(expected.provisional ? [[expected.provisional, { ...pauseEnd, provisional: true }]] : []),
+    [22, pauseEnd],
+  ]);
+});

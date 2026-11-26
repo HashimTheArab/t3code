@@ -11,6 +11,8 @@ export const SMART_TURN = {
 
 /** At or below this completion probability the speaker has not finished their thought. */
 export const SMART_TURN_UNFINISHED = 0.5;
+/** At or above this one they have, so a provisional stream may end the pause early. */
+export const SMART_TURN_FINISHED = 0.8;
 
 /** The window Smart Turn scores: the last 8 s of the stream. */
 export const SMART_TURN_SAMPLES = 8 * 16_000;

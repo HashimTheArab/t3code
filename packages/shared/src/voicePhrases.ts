@@ -338,3 +338,24 @@ export function isTranscriptionHallucination(
       : [primarySubtag(language.transcript)];
   return languages.some((code) => HALLUCINATIONS.get(code)?.has(phrase) === true);
 }
+
+export type TranscriptDrop = "empty" | "cancel-phrase" | "hallucination";
+
+/**
+ * The transcript as it is sent, without leading slashes so speech never runs a command, and why
+ * it is dropped instead. A null `language` skips the hallucination check (held capture).
+ */
+export function screenTranscript(
+  raw: string,
+  language: TranscriptLanguage | null,
+): { readonly text: string; readonly drop: TranscriptDrop | null } {
+  const text = raw.trim().replace(/^\/+/, "").trim();
+  const drop = !/[\p{L}\p{N}]/u.test(text)
+    ? "empty"
+    : isCancelPhrase(text)
+      ? "cancel-phrase"
+      : language !== null && isTranscriptionHallucination(text, language)
+        ? "hallucination"
+        : null;
+  return { text, drop };
+}

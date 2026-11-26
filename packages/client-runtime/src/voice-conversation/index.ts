@@ -35,12 +35,7 @@ export {
   type FallbackEvent,
 } from "./fallbackEndpoint.ts";
 export { createOnsetGate, type EnergyFrame, type Onset, type OnsetGate } from "./onset.ts";
-export {
-  isCancelPhrase,
-  isStopPhrase,
-  isTranscriptionHallucination,
-  type TranscriptLanguage,
-} from "./phrases.ts";
+export { isStopPhrase, type TranscriptLanguage } from "@t3tools/shared/voicePhrases";
 export {
   type SpeechCue,
   type SpeechDeps,

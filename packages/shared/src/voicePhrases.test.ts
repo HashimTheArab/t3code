@@ -1,10 +1,11 @@
+import { describe, expect, it } from "vite-plus/test";
 import {
   isCancelPhrase,
   isStopPhrase,
   isTranscriptionHallucination,
-} from "@t3tools/client-runtime/voice-conversation";
-import { describe, expect, it } from "vite-plus/test";
-import { PHRASES } from "./phrases.ts";
+  PHRASES,
+  screenTranscript,
+} from "./voicePhrases.ts";
 
 // A real short instruction in each language, and one that contains a cancel word.
 const INSTRUCTIONS: Record<keyof typeof PHRASES, readonly [string, string]> = {
@@ -135,4 +136,19 @@ describe("phrase language", () => {
     expect(isTranscriptionHallucination("[Music] Thanks for watching!", english)).toBe(true);
     expect(isTranscriptionHallucination("[Music] Run the tests", english)).toBe(false);
   });
+});
+
+it.each([
+  { raw: "  /cancel ", language: null, text: "cancel", drop: "cancel-phrase" },
+  { raw: "//deploy it", language: null, text: "deploy it", drop: null },
+  { raw: " ?! ", language: null, text: "?!", drop: "empty" },
+  { raw: "Thanks for watching.", language: null, text: "Thanks for watching.", drop: null },
+  {
+    raw: "Thanks for watching.",
+    language: { transcript: "en", ui: "en" },
+    text: "Thanks for watching.",
+    drop: "hallucination",
+  },
+] as const)("screens $raw with language $language", ({ raw, language, text, drop }) => {
+  expect(screenTranscript(raw, language)).toEqual({ text, drop });
 });

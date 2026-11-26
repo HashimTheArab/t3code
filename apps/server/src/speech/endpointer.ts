@@ -14,15 +14,16 @@ const CONFIRM_POSITIVE_FRAMES = 8;
 const CONFIRM_WINDOW_FRAMES = 16;
 const HANGOVER_FRAMES = 22;
 // Smart Turn trained on 200 ms of trailing silence; an unfinished thought may hold the pause to ~2 s.
-const TURN_ASK_FRAMES = 6;
+export const TURN_ASK_FRAMES = 6;
 const UNFINISHED_HANGOVER_FRAMES = 62;
+// A finished verdict ends the pause provisionally at 288 ms, then holds it as long again.
+const PROVISIONAL_FRAMES = 9;
+const HOLD_FRAMES = 9;
 const END_PAD_SAMPLES = 3200;
 const NO_SPEECH_FRAMES = 47;
 
-/**
- * Turns in-order Silero frame probabilities into utterance events; emits nothing after endpoint or no-speech.
- * A pause's hangover is extended only between pushes, so a verdict never ends a turn earlier.
- */
+// Turns in-order Silero frame probabilities into utterance events; nothing after endpoint or no-speech.
+// `endEarly` ends a pause provisionally, and speech within the hold continues the utterance.
 export function createEndpointer() {
   let frame = 0;
   let done = false;
@@ -33,6 +34,8 @@ export function createEndpointer() {
         silentFrom: number | undefined;
         askedPause?: number;
         extendedPause?: number;
+        earlyPause?: number;
+        holdUntil?: number | undefined; // the frame that makes a provisional endpoint final if still silent
       }
     | undefined;
 
@@ -41,19 +44,31 @@ export function createEndpointer() {
     if (speech) {
       if (probability >= NEGATIVE) {
         speech.silentFrom = undefined;
+        speech.holdUntil = undefined;
         if (probability >= POSITIVE) speech.positives += 1;
         return;
       }
       speech.silentFrom ??= index;
-      const hangover =
-        speech.extendedPause === speech.silentFrom ? UNFINISHED_HANGOVER_FRAMES : HANGOVER_FRAMES;
-      if (index - speech.silentFrom + 1 < hangover) return;
-      done = true;
-      return {
+      const endpoint = {
         type: "endpoint",
         endSample: speech.silentFrom * VAD_FRAME_SAMPLES + END_PAD_SAMPLES,
         voicedMs: speech.positives * FRAME_MS,
-      };
+      } as const;
+      const silent = index - speech.silentFrom + 1;
+      // A late verdict's hold is cut short so the 22-frame rule still ends the pause on time.
+      const last = speech.silentFrom + HANGOVER_FRAMES - 1;
+      if (speech.holdUntil === undefined && speech.earlyPause === speech.silentFrom) {
+        if (silent < PROVISIONAL_FRAMES) return;
+        if (index < last) {
+          speech.holdUntil = Math.min(index + HOLD_FRAMES, last);
+          return { ...endpoint, provisional: true };
+        }
+      }
+      const hangover =
+        speech.extendedPause === speech.silentFrom ? UNFINISHED_HANGOVER_FRAMES : HANGOVER_FRAMES;
+      if (index < (speech.holdUntil ?? speech.silentFrom + hangover - 1)) return;
+      done = true;
+      return endpoint;
     }
     if (candidate) {
       if (probability < NEGATIVE) candidate = undefined;
@@ -84,6 +99,11 @@ export function createEndpointer() {
     get done() {
       return done;
     },
+    /** The provisional endpoint's `endSample` while it is held. */
+    get held(): number | undefined {
+      if (done || speech?.holdUntil === undefined || speech.silentFrom === undefined) return;
+      return speech.silentFrom * VAD_FRAME_SAMPLES + END_PAD_SAMPLES;
+    },
     push(probabilities: readonly number[]): EndpointerEvent[] {
       const events: EndpointerEvent[] = [];
       for (const probability of probabilities) {
@@ -104,6 +124,10 @@ export function createEndpointer() {
     /** Holds that pause for an unfinished thought; ignored once speech resumed or the turn ended. */
     extend(pause: number) {
       if (!done && speech?.silentFrom === pause) speech.extendedPause = pause;
+    },
+    /** Ends that pause provisionally; ignored once speech resumed or the turn ended. */
+    endEarly(pause: number) {
+      if (!done && speech?.silentFrom === pause) speech.earlyPause = pause;
     },
   };
 }

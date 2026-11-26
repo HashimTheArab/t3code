@@ -45,6 +45,8 @@ export interface VoiceEngineSession {
     readonly replyId: string;
     readonly heardChars: number;
   }) => Effect.Effect<void>;
+  /** A cheap, idempotent hint that a turn is likely soon, so a sleeping runtime wakes. */
+  readonly prewarm: Effect.Effect<void>;
   /** Ending or failing closes the voice session. */
   readonly events: Stream.Stream<VoiceEngineEvent, VoiceEngineError>;
 }

@@ -11,7 +11,9 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -107,6 +109,15 @@ const end = (replyId: string, utteranceId: string) =>
   ({ type: "reply.end", replyId, utteranceId }) as const;
 const verbatim = (delegationId: string, utteranceId: string) =>
   ({ type: "delegate", delegationId, utteranceId, mode: "verbatim" }) as const;
+const cancelled = (call: "context" | "interrupt") => ({ type: "cancelled", call }) as const;
+const english = { transcript: "en", ui: "en" };
+const admit = (
+  service: Service,
+  sessionId: string,
+  utteranceId: string,
+  transcript: string,
+  provisionalAt?: number,
+) => service.admit(alice, sessionId, { utteranceId, transcript, language: english, provisionalAt });
 
 it.effect("a turn streams its reply and forwards one delegate for its utterance", () =>
   Effect.gen(function* () {
@@ -260,23 +271,142 @@ it.effect("a failed or defective turn is reported for its utterance and frees th
   }).pipe(Effect.scoped),
 );
 
-it.effect("context reaches the engine, and closing the session cancels a stalled update", () =>
+it.effect(
+  "context reaches the engine, and cancelling its request or closing the session cancels a stalled update",
+  () =>
+    Effect.gen(function* () {
+      const contextGate = yield* Deferred.make<void>();
+      const fake = yield* makeFakeVoiceEngine({ contextGate });
+      const session = yield* openSession(yield* serviceWith(fake.engine));
+      const context = (stateBlock: string) =>
+        session.refused({ type: "context", stateBlock }).pipe(Effect.forkScoped);
+      // A cancelled request stops its engine call first, so a stale block never lands after B.
+      const stale = yield* context("Thread state: running.");
+      assert.deepStrictEqual((yield* takeCalls(fake.calls, 2))[1], {
+        type: "context",
+        stateBlock: "Thread state: running.",
+      });
+      yield* Fiber.interrupt(stale);
+      assert.deepStrictEqual(yield* Queue.poll(fake.calls), Option.some(cancelled("context")));
+
+      const updating = yield* context("Thread state: idle.");
+      assert.deepStrictEqual(yield* Queue.take(fake.calls), {
+        type: "context",
+        stateBlock: "Thread state: idle.",
+      });
+      yield* session.send({ type: "end" });
+      // Released after teardown, it must not report success for a closed session.
+      yield* Deferred.succeed(contextGate, undefined);
+      assert.strictEqual(yield* Fiber.join(updating), "unknown-session");
+    }).pipe(Effect.scoped),
+);
+
+it.effect("a cut keeps the turn busy until the engine applied it, and a lost cut closes", () =>
   Effect.gen(function* () {
-    const contextGate = yield* Deferred.make<void>();
-    const fake = yield* makeFakeVoiceEngine({ contextGate });
-    const session = yield* openSession(yield* serviceWith(fake.engine));
-    const updating = yield* session
-      .refused({ type: "context", stateBlock: "Thread state: running." })
+    const interruptGate = yield* Deferred.make<void>();
+    const fake = yield* makeFakeVoiceEngine({ interruptGate });
+    const service = yield* serviceWith(fake.engine);
+    const session = yield* openSession(service);
+    yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "status" });
+    yield* fake.emit(delta("r1", "u1", "Two tests fail."), end("r1", "u1"));
+    yield* takeN(session.events, 2);
+    // Cut after reply.end: the next turn waits for heardChars, so its history holds only heard words.
+    const cutting = yield* session
+      .send({ type: "interrupt", replyId: "r1", heardChars: 4 })
       .pipe(Effect.forkScoped);
-    assert.deepStrictEqual((yield* takeCalls(fake.calls, 2))[1], {
-      type: "context",
-      stateBlock: "Thread state: running.",
+    assert.deepStrictEqual((yield* takeCalls(fake.calls, 3)).slice(1), [
+      { type: "turn", utteranceId: "u1", transcript: "status" },
+      { type: "interrupt", replyId: "r1", heardChars: 4 },
+    ]);
+    assert.strictEqual(
+      yield* session.refused({ type: "utterance", utteranceId: "u2", transcript: "which ones" }),
+      "turn-busy",
+    );
+    assert.strictEqual(yield* admit(service, session.sessionId, "u2", "which ones"), "refused");
+    assert.strictEqual(
+      yield* session.refused({ type: "interrupt", replyId: "r1", heardChars: 9 }),
+      "not-current",
+    );
+    yield* Deferred.succeed(interruptGate, undefined);
+    yield* Fiber.join(cutting);
+    yield* session.send({ type: "utterance", utteranceId: "u2", transcript: "which ones" });
+    assert.deepStrictEqual(yield* Queue.take(fake.calls), {
+      type: "turn",
+      utteranceId: "u2",
+      transcript: "which ones",
     });
-    yield* session.send({ type: "end" });
-    // Released after teardown, it must not report success for a closed session.
-    yield* Deferred.succeed(contextGate, undefined);
-    assert.strictEqual(yield* Fiber.join(updating), "unknown-session");
+
+    // A cancelled cut leaves the engine's history unknown, so the session closes.
+    const stalled = yield* makeFakeVoiceEngine({ interruptGate: yield* Deferred.make<void>() });
+    const otherService = yield* serviceWith(stalled.engine);
+    const other = yield* openSession(otherService);
+    yield* other.send({ type: "utterance", utteranceId: "u1", transcript: "read it" });
+    yield* stalled.emit(delta("r1", "u1", "The first"));
+    yield* other.next;
+    const lost = yield* other
+      .send({ type: "interrupt", replyId: "r1", heardChars: 3 })
+      .pipe(Effect.forkScoped);
+    yield* takeCalls(stalled.calls, 3);
+    assert.strictEqual(yield* admit(otherService, other.sessionId, "u2", "the second"), "refused");
+    yield* Fiber.interrupt(lost);
+    assert.deepStrictEqual(yield* Queue.poll(stalled.calls), Option.some(cancelled("interrupt")));
+    assert.deepStrictEqual(yield* other.next, { type: "closed", reason: "engine-closed" });
   }).pipe(Effect.scoped),
+);
+
+it.effect("a turn that fails while its cut is applying stays busy until the cut lands", () =>
+  Effect.gen(function* () {
+    const [turnGate, interruptGate] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()];
+    const fake = yield* makeFakeVoiceEngine({ turnGate, interruptGate, failTurn: "error" });
+    const service = yield* serviceWith(fake.engine);
+    const session = yield* openSession(service);
+    yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "read it" });
+    yield* fake.emit(delta("r1", "u1", "The first"));
+    yield* session.next;
+    const cutting = yield* session
+      .send({ type: "interrupt", replyId: "r1", heardChars: 3 })
+      .pipe(Effect.forkScoped);
+    yield* takeCalls(fake.calls, 3);
+    yield* Deferred.succeed(turnGate, undefined);
+    assert.deepStrictEqual(yield* session.next, {
+      type: "error",
+      code: "turn-failed",
+      utteranceId: "u1",
+    });
+    assert.strictEqual(yield* admit(service, session.sessionId, "u2", "the second"), "refused");
+    yield* Deferred.succeed(interruptGate, undefined);
+    yield* Fiber.join(cutting);
+    assert.strictEqual(yield* admit(service, session.sessionId, "u2", "the second"), "started");
+  }).pipe(Effect.scoped),
+);
+
+// Every op yields, and one side starts `lag` yields after the other, so the calls interleave at each step.
+it.effect("a bound transcript and a client utterance racing for one id start one turn", () =>
+  Effect.gen(function* () {
+    const fake = yield* makeFakeVoiceEngine();
+    const service = yield* serviceWith(fake.engine);
+    const after = <A, E>(yields: number, effect: Effect.Effect<A, E>) =>
+      Effect.forEach(Array.from({ length: Math.max(0, yields) }), () => Effect.yieldNow).pipe(
+        Effect.andThen(effect),
+      );
+    const started = [];
+    for (let lag = -4; lag <= 4; lag++) {
+      const session = yield* openSession(service, { thread: `thread-${lag}` });
+      const [admitted, sent] = yield* Effect.all(
+        [
+          after(-lag, admit(service, session.sessionId, "u1", "status")),
+          after(
+            lag,
+            session.send({ type: "utterance", utteranceId: "u1", transcript: "status" }),
+          ).pipe(Effect.isSuccess),
+        ],
+        { concurrency: "unbounded" },
+      );
+      started.push([admitted === "started", sent].filter(Boolean).length);
+      yield* session.send({ type: "end" });
+    }
+    assert.deepStrictEqual(started, Array<number>(9).fill(1));
+  }).pipe(Effect.scoped, Effect.provideService(Scheduler.MaxOpsBeforeYield, 1)),
 );
 
 it.effect("End and a cancelled stream close the engine at once", () =>
@@ -349,6 +479,41 @@ it.effect("a client that stops taking events closes the session at the backlog l
       { type: "closed", reason: "backlog" },
     ]);
     yield* Fiber.join(session.fiber);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("the backlog counts only events the client would get, turn failures included", () =>
+  Effect.gen(function* () {
+    const full = Array.from({ length: VoiceSession.VOICE_SESSION_BACKLOG }, (_, index) =>
+      delta("r1", "u1", `word ${index}`),
+    );
+    const stall = yield* Deferred.make<void>();
+    const fake = yield* makeFakeVoiceEngine();
+    const session = yield* openSession(yield* serviceWith(fake.engine), { stall });
+    yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "read it all" });
+    // The hang-up after the dropped delegate shows how the session ended.
+    yield* fake.emit(...full, verbatim("late", "other"));
+    yield* fake.hangUp;
+    assert.deepStrictEqual((yield* takeCalls(fake.calls, 3))[2], { type: "close" });
+    yield* Deferred.succeed(stall, undefined);
+    assert.deepStrictEqual(yield* takeN(session.events, full.length + 1), [
+      ...full,
+      { type: "closed", reason: "engine-closed" },
+    ]);
+
+    const failing = yield* makeFakeVoiceEngine({ failTurn: "error" });
+    const stalled = yield* openSession(yield* serviceWith(failing.engine), {
+      stall: yield* Deferred.make<void>(),
+    });
+    yield* Queue.take(failing.calls);
+    for (let index = 0; index <= VoiceSession.VOICE_SESSION_BACKLOG; index++) {
+      yield* stalled.send({ type: "utterance", utteranceId: `u${index}`, transcript: "hello" });
+      yield* Queue.take(failing.calls);
+    }
+    assert.strictEqual(
+      yield* stalled.refused({ type: "utterance", utteranceId: "next", transcript: "hello" }),
+      "unknown-session",
+    );
   }).pipe(Effect.scoped),
 );
 
@@ -465,6 +630,79 @@ it.effect("trace samples and engine stages land in the voice turn timers", () =>
         sum(Metrics.voiceTurnEngineReply),
       ]),
       [120, 450, 600, 700, 300, 500],
+    );
+  }).pipe(Effect.scoped, Effect.provideService(Metric.MetricRegistry, new Map())),
+);
+
+it.effect(
+  "a stream binds only to its principal's transcript session, and admit screens and claims",
+  () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeVoiceEngine();
+      const realtime = yield* makeFakeVoiceEngine({ id: "realtime", input: "realtime-audio" });
+      const service = yield* serviceWith(fake.engine, realtime.engine);
+      const session = yield* openSession(service);
+      const audio = yield* openSession(service, { thread: "thread-b", engine: "realtime" });
+      assert.isTrue(yield* service.bind(alice, session.sessionId));
+      assert.isFalse(yield* service.bind(bob, session.sessionId));
+      assert.isFalse(yield* service.bind(alice, "missing"));
+      assert.isFalse(yield* service.bind(alice, audio.sessionId));
+
+      for (const transcript of ["cancel", " /Cancel!", "Thanks for watching.", "♪ ♪"]) {
+        assert.strictEqual(yield* admit(service, session.sessionId, "u1", transcript), "filtered");
+      }
+      assert.strictEqual(
+        yield* admit(service, session.sessionId, "u1", "//run the tests "),
+        "started",
+      );
+      // `heard` precedes the turn's events, carrying the text the engine got.
+      yield* fake.emit(delta("r1", "u1", "Running them."), end("r1", "u1"));
+      assert.deepStrictEqual(yield* takeN(session.events, 3), [
+        { type: "heard", utteranceId: "u1", transcript: "run the tests" },
+        delta("r1", "u1", "Running them."),
+        end("r1", "u1"),
+      ]);
+      assert.deepStrictEqual((yield* takeCalls(fake.calls, 2))[1], {
+        type: "turn",
+        utteranceId: "u1",
+        transcript: "run the tests",
+      });
+      assert.strictEqual(yield* admit(service, session.sessionId, "u1", "again"), "refused");
+
+      yield* session.send({ type: "end" });
+      assert.isFalse(yield* service.bind(alice, session.sessionId));
+      assert.strictEqual(yield* admit(service, session.sessionId, "u2", "hello"), "refused");
+    }).pipe(Effect.scoped),
+);
+
+it.effect("onset wakes the engine and counts speech resumed within 1 s of a provisional cut", () =>
+  Effect.gen(function* () {
+    const fake = yield* makeFakeVoiceEngine();
+    const service = yield* serviceWith(fake.engine);
+    const session = yield* openSession(service);
+    yield* Queue.take(fake.calls);
+    const unmerged = Metric.value(
+      Metric.withAttributes(Metrics.voiceFalseCutoffs, { merged: "false" }),
+    ).pipe(Effect.map((state) => state.count));
+    // Capture samples, so a stream that opens later in wall time measures the same gap.
+    for (const [index, { onsetAt, counted }] of [
+      { onsetAt: 16_000 + 9_600, counted: 1 },
+      { onsetAt: 16_000 + 17_000, counted: 1 },
+      { onsetAt: 16_000 - 100, counted: 1 },
+    ].entries()) {
+      yield* admit(service, session.sessionId, `u${index}`, "cancel", 16_000);
+      yield* service.onset(alice, session.sessionId, onsetAt);
+      assert.strictEqual(yield* unmerged, counted);
+    }
+    // Each provisional endpoint is measured once, and a standby drops it because the capture clock restarts.
+    yield* service.onset(alice, session.sessionId, 16_100);
+    yield* admit(service, session.sessionId, "u9", "cancel", 16_000);
+    yield* session.send({ type: "standby" });
+    yield* service.onset(alice, session.sessionId, 16_100);
+    assert.strictEqual(yield* unmerged, 1);
+    assert.deepStrictEqual(
+      yield* takeCalls(fake.calls, 5),
+      Array.from({ length: 5 }, () => ({ type: "prewarm" })),
     );
   }).pipe(Effect.scoped, Effect.provideService(Metric.MetricRegistry, new Map())),
 );

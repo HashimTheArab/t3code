@@ -156,6 +156,11 @@ export const voiceTurnEngineReply = Metric.timer("t3_voice_turn_engine_reply", {
   description: "Voice turn: engine turn start to the end of its reply on the server.",
 });
 
+export const voiceFalseCutoffs = Metric.counter("t3_voice_false_cutoffs", {
+  description:
+    "Speech resumed within 1 s of a provisional endpoint; merged when it resumed inside the hold.",
+});
+
 export const metricAttributes = (
   attributes: Readonly<Record<string, unknown>>,
 ): ReadonlyArray<[string, string]> => Object.entries(compactMetricAttributes(attributes));

@@ -1,11 +1,15 @@
 import {
   type AuthSessionId,
+  SPEECH_SAMPLE_RATE,
+  SPOKEN_HEARD_MAX_CHARS,
+  type SpeechStreamTurn,
   type ThreadId,
   type VoiceSessionClientMessage,
   VoiceSessionError,
   type VoiceSessionEvent,
   type VoiceSessionStart,
 } from "@t3tools/contracts";
+import { screenTranscript, type TranscriptLanguage } from "@t3tools/shared/voicePhrases";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -44,6 +48,28 @@ export class VoiceSessionService extends Context.Service<
       sessionId: string,
       message: VoiceSessionClientMessage,
     ) => Effect.Effect<void, VoiceSessionError>;
+    /** Whether a speech stream may hand transcripts to the session; a check, not a claim. */
+    readonly bind: (principal: AuthSessionId, sessionId: string) => Effect.Effect<boolean>;
+    /**
+     * Screens a bound stream's transcript and starts its turn after a `heard` event. `provisionalAt` is the
+     * capture sample of the provisional endpoint that ended it, if one did.
+     */
+    readonly admit: (
+      principal: AuthSessionId,
+      sessionId: string,
+      input: {
+        readonly utteranceId: string;
+        readonly transcript: string;
+        readonly language: TranscriptLanguage;
+        readonly provisionalAt?: number | undefined;
+      },
+    ) => Effect.Effect<typeof SpeechStreamTurn.Type>;
+    /** Speech began on a bound stream at this capture sample: the engine wakes. */
+    readonly onset: (
+      principal: AuthSessionId,
+      sessionId: string,
+      captureSample: number,
+    ) => Effect.Effect<void>;
   }
 >()("t3/speech/VoiceSession/VoiceSessionService") {}
 
@@ -54,6 +80,7 @@ interface Turn {
   spoke: boolean;
   ended: boolean;
   delegated: boolean;
+  cut: "applying" | "applied" | null; // busy while applying, so the next turn sees only heard words
 }
 
 interface Session {
@@ -69,6 +96,7 @@ interface Session {
   readonly used: Set<string>; // every utterance id this session claimed: ids are single-use
   turn: Turn | null; // the latest engine turn: busy until its reply.end, and what an interrupt names
   grace: Fiber.Fiber<void> | null;
+  provisionalAt: number | undefined; // capture sample of the last turn's provisional endpoint
 }
 
 const refuse = (code: VoiceSessionError["code"]) => new VoiceSessionError({ code });
@@ -122,16 +150,33 @@ const make = Effect.gen(function* () {
         : teardown(session, reason);
     });
 
-  // A session closing cancels the call; the caller then sees the session gone.
+  // The request or the session closing cancels the call; a session closing reports it gone.
   const inSession = (session: Session, call: Effect.Effect<void>) =>
-    Effect.forkIn(call, session.scope).pipe(
-      Effect.flatMap(Fiber.await),
+    Effect.uninterruptibleMask((restore) =>
+      Effect.forkIn(call, session.scope).pipe(
+        Effect.flatMap((fiber) =>
+          restore(Fiber.await(fiber)).pipe(Effect.onInterrupt(() => Fiber.interrupt(fiber))),
+        ),
+      ),
+    ).pipe(
       Effect.flatMap((exit) =>
         Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
           ? Effect.fail(refuse("unknown-session"))
           : exit,
       ),
     );
+
+  // Every event but `ready` and `closed`, after its filter; false once the backlog closed the session.
+  const enqueue = (session: Session, event: VoiceSessionEvent) =>
+    Effect.suspend(() => {
+      if (session.closing) return Effect.succeed(false);
+      if (Queue.sizeUnsafe(session.events) < VOICE_SESSION_BACKLOG)
+        return Queue.offer(session.events, event).pipe(Effect.as(true));
+      return Effect.logWarning("voice session backlog full", { engine: session.engineId }).pipe(
+        Effect.andThen(close(session, "backlog", true)),
+        Effect.as(false),
+      );
+    });
 
   const record = (
     session: Session,
@@ -149,10 +194,6 @@ const make = Effect.gen(function* () {
     event: VoiceEngine.VoiceEngineEvent,
   ) {
     if (session.closing) return;
-    if (Queue.sizeUnsafe(session.events) >= VOICE_SESSION_BACKLOG) {
-      yield* Effect.logWarning("voice session backlog full", { engine: session.engineId });
-      return yield* close(session, "backlog", true);
-    }
     const turn = session.turn;
     const current =
       turn !== null &&
@@ -180,7 +221,7 @@ const make = Effect.gen(function* () {
         yield* record(session, Metrics.voiceTurnEngineReply, now - turn.startedAt);
       }
     }
-    yield* Queue.offer(session.events, event);
+    yield* enqueue(session, event);
   });
 
   const startSession = Effect.fn("VoiceSession.open")(function* (
@@ -205,6 +246,7 @@ const make = Effect.gen(function* () {
       used: new Set(),
       turn: null,
       grace: null,
+      provisionalAt: undefined,
     };
     // The first finalizer runs last, so the reservation counts until the engine has closed.
     yield* Effect.acquireRelease(reserve(session), () =>
@@ -241,64 +283,143 @@ const make = Effect.gen(function* () {
       startSession(principal, start, events),
     );
 
+  // `heard`: the server supplied the transcript, so the client learns it before the turn's events.
+  const startTurn = Effect.fnUntraced(function* (
+    session: Session,
+    engine: VoiceEngine.VoiceEngineSession,
+    utteranceId: string,
+    transcript: string,
+    heard: boolean,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    if (session.used.has(utteranceId)) return yield* refuse("utterance-claimed");
+    // Refused before the claim, so a busy refusal neither grows `used` nor burns the id.
+    const busy = session.turn;
+    if (busy !== null && (!busy.ended || busy.cut === "applying"))
+      return yield* refuse("turn-busy");
+    // Claimed before anything can yield, so a racing start for this id or turn is refused.
+    session.used.add(utteranceId);
+    session.turn = {
+      utteranceId,
+      startedAt: now,
+      replyId: null,
+      spoke: false,
+      ended: false,
+      delegated: false,
+      cut: null,
+    };
+    if (heard && !(yield* enqueue(session, { type: "heard", utteranceId, transcript })))
+      return yield* refuse("unknown-session");
+    // Forked, so admission resolves at once and closing the session cancels the call.
+    yield* engine.turn({ utteranceId, transcript }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("voice engine turn failed", { cause }).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (session.turn?.utteranceId !== utteranceId) return Effect.void;
+              // A cut still applying keeps the turn busy until the engine has its heardChars.
+              if (session.turn.cut !== "applying") session.turn = null;
+              return enqueue(session, { type: "error", code: "turn-failed", utteranceId });
+            }),
+          ),
+        ),
+      ),
+      Effect.forkIn(session.scope),
+    );
+  });
+
+  const bind: VoiceSessionService["Service"]["bind"] = (principal, sessionId) =>
+    Effect.sync(() => {
+      const found = find(principal, sessionId);
+      return (
+        found !== undefined &&
+        engines.get(found.session.engineId)?.capabilities.input === "transcript"
+      );
+    });
+
+  const admit = Effect.fn("VoiceSession.admit")(function* (
+    principal: AuthSessionId,
+    sessionId: string,
+    input: Parameters<VoiceSessionService["Service"]["admit"]>[2],
+  ) {
+    const found = find(principal, sessionId);
+    if (found === undefined) {
+      yield* Effect.logInfo("voice transcript refused", { code: "unknown-session" });
+      return "refused" as const;
+    }
+    found.session.provisionalAt = input.provisionalAt;
+    const { text, drop } = screenTranscript(input.transcript, input.language);
+    if (drop !== null) return "filtered" as const;
+    if (text.length > SPOKEN_HEARD_MAX_CHARS) {
+      yield* Effect.logInfo("voice transcript refused", { code: "too-long" });
+      return "refused" as const;
+    }
+    return yield* startTurn(found.session, found.engine, input.utteranceId, text, true).pipe(
+      Effect.as("started" as const),
+      Effect.catchTags({
+        VoiceSessionError: ({ code }) =>
+          Effect.logInfo("voice transcript refused", { code }).pipe(Effect.as("refused" as const)),
+      }),
+    );
+  });
+
+  // Speech that resumes within 1 s of a provisional endpoint, on the client's capture clock, is a
+  // false cutoff the hold did not catch.
+  const onset = Effect.fn("VoiceSession.onset")(function* (
+    principal: AuthSessionId,
+    sessionId: string,
+    captureSample: number,
+  ) {
+    const found = find(principal, sessionId);
+    if (found === undefined) return;
+    const { session, engine } = found;
+    const since = session.provisionalAt === undefined ? -1 : captureSample - session.provisionalAt;
+    session.provisionalAt = undefined;
+    if (since >= 0 && since <= SPEECH_SAMPLE_RATE)
+      yield* Metrics.increment(Metrics.voiceFalseCutoffs, { merged: "false" });
+    yield* engine.prewarm.pipe(
+      Effect.catchCause((cause) => Effect.logWarning("voice engine prewarm failed", { cause })),
+      Effect.forkIn(session.scope),
+    );
+  });
+
   const send = Effect.fn("VoiceSession.send")(function* (
     principal: AuthSessionId,
     sessionId: string,
     message: VoiceSessionClientMessage,
   ) {
-    const now = yield* Clock.currentTimeMillis;
     const found = find(principal, sessionId);
     if (found === undefined) return yield* refuse("unknown-session");
     const { session, engine } = found;
     switch (message.type) {
       case "context":
         return yield* inSession(session, engine.context(message.stateBlock));
-      case "utterance": {
-        const { utteranceId, transcript } = message;
-        if (session.used.has(utteranceId)) return yield* refuse("utterance-claimed");
-        // Refused before the claim, so a busy refusal neither grows `used` nor burns the id.
-        if (session.turn !== null && !session.turn.ended) return yield* refuse("turn-busy");
-        session.used.add(utteranceId);
-        session.turn = {
-          utteranceId,
-          startedAt: now,
-          replyId: null,
-          spoke: false,
-          ended: false,
-          delegated: false,
-        };
-        // Forked, so the send resolves on admission and closing the session cancels the call.
-        return yield* engine.turn({ utteranceId, transcript }).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("voice engine turn failed", { cause }).pipe(
-              Effect.andThen(
-                Effect.suspend(() => {
-                  if (session.turn?.utteranceId !== utteranceId) return Effect.void;
-                  session.turn = null;
-                  return Queue.offer(session.events, {
-                    type: "error",
-                    code: "turn-failed",
-                    utteranceId,
-                  });
-                }),
-              ),
-            ),
-          ),
-          Effect.forkIn(session.scope),
-          Effect.asVoid,
-        );
-      }
+      case "utterance":
+        return yield* startTurn(session, engine, message.utteranceId, message.transcript, false);
       case "interrupt": {
         const turn = session.turn;
-        if (turn === null || turn.replyId !== message.replyId) return yield* refuse("not-current");
-        // A cut reply is over for the client: the rest of it is dropped and the next turn admitted.
+        if (turn === null || turn.replyId !== message.replyId || turn.cut !== null)
+          return yield* refuse("not-current");
+        // The rest of a cut reply is dropped. A cut that fails or is cancelled leaves the engine's
+        // history unknown, so the session closes and the client reopens with its own.
         turn.ended = true;
+        turn.cut = "applying";
         return yield* inSession(
           session,
           engine.interrupt({ replyId: message.replyId, heardChars: message.heardChars }),
+        ).pipe(
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.sync(() => {
+                  turn.cut = "applied";
+                })
+              : close(session, "engine-closed"),
+          ),
         );
       }
       case "standby":
+        // A reopened capture restarts its clock.
+        session.provisionalAt = undefined;
         if (session.grace !== null) return;
         session.grace = yield* Effect.forkIn(
           Effect.sleep(VOICE_ENGINE_GRACE).pipe(Effect.andThen(close(session, "idle"))),
@@ -328,7 +449,7 @@ const make = Effect.gen(function* () {
     }
   });
 
-  return VoiceSessionService.of({ open, send });
+  return VoiceSessionService.of({ open, send, bind, admit, onset });
 });
 
 export const layer = Layer.effect(VoiceSessionService, make);

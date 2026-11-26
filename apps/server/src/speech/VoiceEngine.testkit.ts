@@ -13,14 +13,20 @@ export type FakeVoiceEngineCall =
   | { readonly type: "turn"; readonly utteranceId: string; readonly transcript: string }
   | { readonly type: "context"; readonly stateBlock: string }
   | { readonly type: "interrupt"; readonly replyId: string; readonly heardChars: number }
+  // A gated call that was interrupted before its gate opened.
+  | { readonly type: "cancelled"; readonly call: "context" | "interrupt" }
+  | { readonly type: "prewarm" }
   | { readonly type: "close" };
 
 export interface FakeVoiceEngineOptions {
   readonly id?: string;
+  readonly input?: "transcript" | "realtime-audio";
   /** Each gate stalls that call until the test completes it. */
   readonly openGate?: Deferred.Deferred<void>;
   readonly closeGate?: Deferred.Deferred<void>;
   readonly contextGate?: Deferred.Deferred<void>;
+  readonly interruptGate?: Deferred.Deferred<void>;
+  readonly turnGate?: Deferred.Deferred<void>;
   readonly failOpen?: boolean;
   readonly failTurn?: "error" | "defect";
   readonly failClose?: boolean;
@@ -37,10 +43,16 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
     | undefined;
   const fail = (operation: "open" | "turn") =>
     new VoiceEngine.VoiceEngineError({ engine: id, operation, cause: "scripted failure" });
+  const gated = (call: "context" | "interrupt", gate: Deferred.Deferred<void> | undefined) =>
+    gate
+      ? Deferred.await(gate).pipe(
+          Effect.onInterrupt(() => Queue.offer(calls, { type: "cancelled", call })),
+        )
+      : Effect.void;
 
   const engine: VoiceEngine.VoiceEngine = {
     id,
-    capabilities: { input: "transcript", output: "text", bargeIn: "client" },
+    capabilities: { input: options.input ?? "transcript", output: "text", bargeIn: "client" },
     open: Effect.fn("FakeVoiceEngine.open")(function* ({ threadId, history }) {
       yield* Queue.offer(calls, { type: "open", threadId, history });
       if (options.openGate) yield* Deferred.await(options.openGate);
@@ -59,6 +71,7 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
       return {
         turn: (input) =>
           Queue.offer(calls, { type: "turn", ...input }).pipe(
+            Effect.andThen(options.turnGate ? Deferred.await(options.turnGate) : Effect.void),
             Effect.andThen(
               options.failTurn === "error"
                 ? Effect.fail(fail("turn"))
@@ -69,10 +82,13 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
           ),
         context: (stateBlock) =>
           Queue.offer(calls, { type: "context", stateBlock }).pipe(
-            Effect.andThen(options.contextGate ? Deferred.await(options.contextGate) : Effect.void),
+            Effect.andThen(gated("context", options.contextGate)),
           ),
         interrupt: (input) =>
-          Queue.offer(calls, { type: "interrupt", ...input }).pipe(Effect.asVoid),
+          Queue.offer(calls, { type: "interrupt", ...input }).pipe(
+            Effect.andThen(gated("interrupt", options.interruptGate)),
+          ),
+        prewarm: Queue.offer(calls, { type: "prewarm" }).pipe(Effect.asVoid),
         events: Stream.fromQueue(events),
       };
     }),

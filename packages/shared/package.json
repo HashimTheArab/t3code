@@ -55,6 +55,10 @@
       "types": "./src/readAloud.ts",
       "import": "./src/readAloud.ts"
     },
+    "./voicePhrases": {
+      "types": "./src/voicePhrases.ts",
+      "import": "./src/voicePhrases.ts"
+    },
     "./secretShapes": {
       "types": "./src/secretShapes.ts",
       "import": "./src/secretShapes.ts"

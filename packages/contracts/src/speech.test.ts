@@ -5,7 +5,10 @@ import {
   EnvironmentSpeechModel,
   EnvironmentSpeechStatus,
   FRONT_MODEL_HISTORY_MAX_EXCHANGES,
+  DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
   FrontModelHistory,
+  SpeechStreamCommand,
+  SpeechStreamEvent,
   STATE_BLOCK_MAX_CHARS,
   VoiceSessionClientMessage,
   VoiceSessionError,
@@ -140,6 +143,7 @@ const voiceEvents: ReadonlyArray<VoiceSessionEvent> = [
     sessionId: "s1",
     capabilities: { input: "transcript", output: "text", bargeIn: "client" },
   },
+  { type: "heard", utteranceId: "u1", transcript: "run the tests" },
   { type: "reply.delta", replyId: "r1", utteranceId: "u1", text: "Sure." },
   { type: "reply.end", replyId: "r1", utteranceId: "u1" },
   { type: "reply.end", replyId: "r1", utteranceId: "u1", problem: "malformed" },
@@ -187,4 +191,37 @@ it("voice session messages round-trip and unknown or out-of-bounds ones are reje
   ]) {
     expect(() => decodeVoiceEvent(invalid)).toThrow();
   }
+});
+
+it("a bound speech stream's start, ready, endpoints and finish decode; oversized ids do not", () => {
+  const decodeCommand = Schema.decodeUnknownSync(SpeechStreamCommand);
+  const decodeEvent = Schema.decodeUnknownSync(SpeechStreamEvent);
+  const session = {
+    sessionId: "s1",
+    utteranceId: "u1",
+    language: { transcript: "auto", ui: "pt-BR" },
+    captureSample: 48_000,
+  };
+  const start = {
+    type: "start",
+    options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+    endpointing: true,
+    session,
+  };
+  expect(decodeCommand(start)).toEqual(start);
+  for (const event of [
+    { type: "ready", endpointing: true, bound: true },
+    { type: "endpoint", endSample: 9_000, voicedMs: 640, provisional: true },
+    { type: "finished", text: "run the tests", turn: "filtered" },
+  ]) {
+    expect(decodeEvent(event)).toEqual(event);
+  }
+  for (const invalid of [
+    { ...session, utteranceId: "x".repeat(129) },
+    { ...session, captureSample: -1 },
+    { ...session, language: { transcript: "auto" } },
+  ]) {
+    expect(() => decodeCommand({ ...start, session: invalid })).toThrow();
+  }
+  expect(() => decodeEvent({ type: "finished", text: "", turn: "speculative" })).toThrow();
 });
