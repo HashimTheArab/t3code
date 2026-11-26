@@ -134,7 +134,9 @@ thread ends it too, and the agent keeps working in text.
 - The start of each answer is read aloud with a voice installed on this device, and
   **Read more** reads the rest. Choose the voice, **Captions only**, and the speaking rate
   in the same settings. **Stop audio**, or holding the dictation shortcut and talking,
-  interrupts it. With **On headphones**, just talking interrupts it.
+  interrupts it. With **On headphones**, just talking interrupts it: a device voice stops at
+  once, while Phonon gets quieter as you start and stops once you keep talking, so a cough or
+  a quick "mm-hm" lets it carry on and sends nothing. A bare "stop" stops either one.
 - **Phonon (local, English)** is a natural English voice that runs in the page on this
   device. Its row in the same settings downloads it (about 62 MB) to the environment and
   then keeps a copy on this device; **Remove** deletes this device's copy. With **Automatic**

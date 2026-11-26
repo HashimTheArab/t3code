@@ -12,6 +12,7 @@ import {
 const ENGLISH: SpeechVoice = { id: null, language: "en-US" };
 
 // The page player as rendered speech sees it: the test decides when audio starts, is heard and fails.
+// Every segment is a second long.
 function fakePlayer() {
   let heard = 0;
   const plays: Array<{ fail(error: unknown): void; hear(ms: number): void; start(): void }> = [];
@@ -28,9 +29,9 @@ function fakePlayer() {
           start: () => onStart?.(30),
         });
       }),
-    pause() {},
-    resume() {},
+    duck() {},
     playedMs: () => heard,
+    heard: () => heard / 1000,
   };
   return { player, plays };
 }
@@ -93,7 +94,7 @@ describe("createFallbackSpeechOutput", () => {
     expect(h.device.spoken.map(({ text }) => text)).toEqual(["Hello."]);
     expect(h.fallbacks).toEqual([crash]);
     expect(starts).toEqual([30]);
-    expect(h.output.playedMs()).toBeUndefined();
+    expect(h.output.heard()).toBeUndefined();
 
     const later = h.device.next();
     const next = h.output.speak("Next.", { voice: ENGLISH, rate: 1, signal: live() });
@@ -192,6 +193,19 @@ describe("speech queue with a rendered voice", () => {
     expect(timers.filter(({ live }) => live).map(({ ms }) => ms)).toEqual([6_200]);
   });
 
+  it("only rendered audio being heard can be ducked: not while its model loads, nor once a device voice took over", async () => {
+    const h = setup();
+    const { queue } = queueOn(h);
+    queue.clause({ text: "Sure.", audio() {}, done() {} });
+    expect([queue.playing, queue.rendering]).toEqual([true, false]);
+    h.plays[0]!.start();
+    expect(queue.rendering).toBe(true);
+    const replay = h.device.next();
+    h.plays[0]!.fail(crash); // before any of it was heard
+    await replay;
+    expect([queue.playing, queue.rendering]).toEqual([true, false]);
+  });
+
   it("a clause cut by a failure after audio keeps what was heard, and the next goes to the device", async () => {
     const h = setup();
     const { queue } = queueOn(h);
@@ -199,7 +213,7 @@ describe("speech queue with a rendered voice", () => {
     const clause = (text: string) => ({
       text,
       audio() {},
-      done: (reached: boolean, heardMs?: number) => reports.push([text, reached, heardMs]),
+      done: (reached: boolean, heard?: number) => reports.push([text, reached, heard]),
     });
     queue.clause(clause("Sure,"));
     queue.clause(clause("let me look."));
@@ -208,7 +222,7 @@ describe("speech queue with a rendered voice", () => {
     const next = h.device.next();
     h.plays[0]!.fail(crash);
     await next;
-    expect(reports).toEqual([["Sure,", false, 120]]);
+    expect(reports).toEqual([["Sure,", false, 0.12]]);
     expect(h.device.spoken.map(({ text }) => text)).toEqual(["let me look."]);
     expect(h.fallbacks).toEqual([crash]);
     queue.stop();

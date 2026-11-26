@@ -106,7 +106,7 @@ export interface FrontModelHost {
   now(): number;
   timer(ms: number, run: () => void): () => void;
   capturing(): boolean; // capture is open and no lost connection holds it, so a turn may come
-  ducked(): boolean; // an onset Silero has neither confirmed nor dismissed
+  ducked(): boolean; // an onset not yet confirmed or dismissed, or talk-over not yet decided
   rerouted(): void; // hand-offs now go elsewhere, so speech already under way must not follow
   changed(): void;
 }
@@ -124,6 +124,15 @@ const isUnavailable = Schema.is(FrontModelUnavailable);
 // The account ran out or signed out: speech can still go to the agent directly.
 const isAccountLoss = (reason: FrontModelUnavailable): reason is "usage-limit" | "auth-failed" =>
   reason === "usage-limit" || reason === "auth-failed";
+
+// Where `share` of the clause's audio reaches in its text, back to a word's end: an estimate that
+// never claims a word half heard.
+function heardUpTo(text: string, from: number, to: number, share: number) {
+  const at = from + Math.floor(share * (to - from));
+  if (at >= to || /\s/u.test(text[at]!)) return at;
+  for (let index = at - 1; index > from; index--) if (/\s/u.test(text[index]!)) return index;
+  return from;
+}
 
 function traceMs(at: number | undefined, from: number): number | undefined {
   if (at === undefined) return undefined;
@@ -277,11 +286,13 @@ export function createFrontModel(host: FrontModelHost) {
         audio(latencyMs) {
           entry.firstAudio ??= host.now() + (latencyMs ?? 0);
         },
-        done(reached) {
+        done(reached, heard) {
           entry.clauses.delete(clause);
           entry.firstDone = true;
           // A clause that failed or was dropped freezes what was heard; captions go on.
           if (reached) reach(entry, from, to);
+          else if (heard !== undefined && entry.heard === from)
+            entry.heard = heardUpTo(entry.text, from, to, heard);
           host.changed();
         },
       };

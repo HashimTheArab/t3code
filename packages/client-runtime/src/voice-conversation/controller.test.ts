@@ -17,6 +17,7 @@ import {
   type ConversationThreadView,
   createRenderedSpeechOutput,
   createSpokenSendLedger,
+  PCM_SAMPLE_RATE,
   type SpeechOutput,
   type SpeechVoice,
   type SpokenRecoveryReason,
@@ -114,9 +115,22 @@ function recordSounds(sounds: FakeSound[], gateOpen: () => boolean): Play {
   };
 }
 
-// A rendered voice fakes its engine and audio device: each segment is one 100 ms chunk, and its
-// stream stays open until the test ends the sound.
-function fakeOutput(kind: SpeechOutput["kind"], sounds: FakeSound[], play: Play): SpeechOutput {
+// The audio device behind a rendered voice: what it has played and its ducks, set and read by tests.
+interface FakeAudio {
+  heard: number; // share of the segment playing or last cut
+  readonly ducks: boolean[];
+  loaded: Promise<void>; // the voice model, which synthesizes nothing before it settles
+}
+const fakeAudio = (): FakeAudio => ({ heard: 0, ducks: [], loaded: Promise.resolve() });
+
+// A rendered voice fakes its engine and audio device: each segment is one second of audio, synthesized
+// at once, and it plays until the test ends the sound.
+function fakeOutput(
+  kind: SpeechOutput["kind"],
+  sounds: FakeSound[],
+  play: Play,
+  audio = fakeAudio(),
+): SpeechOutput {
   const cue: SpeechOutput["cue"] = (cueKind, { signal }) =>
     play(`cue:${cueKind}`, null, null, signal);
   if (kind === "device") {
@@ -126,32 +140,29 @@ function fakeOutput(kind: SpeechOutput["kind"], sounds: FakeSound[], play: Play)
       cue,
     };
   }
-  let playedMs = 0;
+  let sounding = Promise.resolve();
   const output = createRenderedSpeechOutput({
     source: {
       async *stream(text, { voice, rate, signal }) {
-        const ended = play(text, voice, rate, signal);
-        yield new Int16Array(2_400);
-        await ended;
+        sounding = play(text, voice, rate, signal);
+        await audio.loaded;
+        yield new Int16Array(PCM_SAMPLE_RATE);
       },
     },
     player: {
       async play(open, { signal, onStart }) {
-        playedMs = 0;
+        audio.heard = 0;
         const iterator = open(signal)[Symbol.asyncIterator]();
         const aborted = new Promise<never>((_resolve, reject) => {
           signal.addEventListener("abort", () => reject(signal.reason), { once: true });
         });
-        for (;;) {
-          const next = await Promise.race([iterator.next(), aborted]);
-          if (next.done) return;
-          if (playedMs === 0) onStart?.();
-          playedMs += next.value.length / 24;
-        }
+        while (!(await Promise.race([iterator.next(), aborted])).done);
+        onStart?.();
+        await Promise.race([sounding, aborted]);
       },
-      pause() {},
-      resume() {},
-      playedMs: () => playedMs,
+      duck: (on) => audio.ducks.push(on),
+      playedMs: () => 0,
+      heard: () => audio.heard,
     },
     cue,
   });
@@ -365,6 +376,7 @@ async function harness(
   const timers: Array<{ at: number; run: () => void; live: boolean }> = [];
   const states: ConversationState[] = [];
   const sounds: FakeSound[] = [];
+  const audio = fakeAudio();
   const requests = new Map<string, string | null>(); // open requests and their summaries
   const gateOpen = () => capture.gate.at(-1) ?? capture.gatedAtOpen === false;
   const play = recordSounds(sounds, gateOpen);
@@ -467,7 +479,7 @@ async function harness(
     ledger: shared.ledger,
     submit: shared.submit,
     speech: {
-      output: fakeOutput(options.output ?? "device", sounds, play),
+      output: fakeOutput(options.output ?? "device", sounds, play, audio),
       voice: () => ({ id: "chosen-voice", language: "fr", rate: 1.25 }),
       requestSummary: (key) => (requests.has(key) ? requests.get(key) : undefined),
     },
@@ -508,6 +520,7 @@ async function harness(
     utterances,
     states,
     sounds,
+    audio,
     requests,
     gateOpen,
     heard: () => sounds.map((sound) => sound.text),
@@ -1886,35 +1899,6 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     expect(h.heard()).toEqual(["cue:done"]);
   });
 
-  it.each([
-    ["the server's speech-start", "run the linter too", ["run the linter too"]],
-    ["a fallback's confirmed onset before its stream is accepted", "stop", []],
-  ])(
-    "with headphones, %s over playback stops audio at once and the utterance is handled as usual",
-    async (label, text, sent) => {
-      const h = await harness({ output });
-      h.controller.headphones(true);
-      h.controller.threadEvents([REPLY]);
-      await h.played(); // the done cue
-      const speaking = h.sounds[1]!;
-      expect(speaking).toMatchObject({ text: "Done.", gateOpen: true });
-
-      h.pass(100);
-      const utterance = h.onset()!;
-      const fallback = label.startsWith("a fallback");
-      if (!fallback) utterance.streams[0]!.resolve("ok");
-      expect(speaking.signal.aborted).toBe(false);
-      utterance.events.speechStart("server");
-      expect(speaking.signal.aborted).toBe(true);
-
-      if (fallback) utterance.streams[0]!.resolve("ok");
-      utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500, source: "server" });
-      await h.finish(utterance, text);
-      expect(h.texts()).toEqual(sent);
-      expect(h.heard()).toEqual(["cue:done", "Done."]);
-    },
-  );
-
   it("with headphones, speech confirmed after its onset's segment ended drops only that reply", async () => {
     const h = await harness({ output });
     h.controller.headphones(true);
@@ -2140,13 +2124,15 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     expect(h.sounds[6]!.voice).toEqual({ id: null, language: "en" });
   });
 
-  it("a clause cut mid-sound reports the audio it played where the output can tell", async () => {
+  it("a clause cut mid-sound reports the share heard where the output can tell", async () => {
     const sounds: FakeSound[] = [];
+    const audio = fakeAudio();
     const queue = createSpeechQueue({
       output: fakeOutput(
         output,
         sounds,
         recordSounds(sounds, () => false),
+        audio,
       ),
       voice: () => ({ id: null, language: "en", rate: 1 }),
       requestSummary: () => undefined,
@@ -2159,14 +2145,15 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     const clause = {
       text: "Sure,",
       audio: () => audible.resolve(),
-      done: (reached: boolean, heardMs?: number) => reports.push([reached, heardMs]),
+      done: (reached: boolean, heard?: number) => reports.push([reached, heard]),
     };
     queue.clause(clause);
-    if (output === "rendered") await audible.promise; // its first chunk reached the player
+    if (output === "rendered") await audible.promise; // its whole second reached the player
+    audio.heard = 0.4;
 
     queue.cut(new Set([clause]));
     expect(sounds[0]!.signal.aborted).toBe(true);
-    expect(reports).toEqual([[false, output === "rendered" ? 100 : undefined]]);
+    expect(reports).toEqual([[false, output === "rendered" ? 0.4 : undefined]]);
   });
 
   it("the idle clock waits for our speech", async () => {
@@ -2179,6 +2166,205 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     expect(h.status()).toEqual({ kind: "listening" });
     h.pass(1);
     expect(h.status()).toEqual({ kind: "standby", reason: "idle" });
+  });
+});
+
+describe("talking over our audio on headphones", () => {
+  const REPLY = answer("run-1", "Done. Tests pass.");
+
+  // Headphones declared, the done cue played, "Done." playing, and an onset over it accepted.
+  async function overReply(output: SpeechOutput["kind"]) {
+    const h = await harness({ output });
+    h.controller.headphones(true);
+    h.controller.threadEvents([REPLY]);
+    await h.played(); // the done cue
+    const speaking = h.sounds[1]!;
+    expect(speaking).toMatchObject({ text: "Done.", gateOpen: true });
+    await speaking.audible;
+    h.pass(100);
+    const utterance = h.onset()!;
+    return { h, speaking, utterance };
+  }
+
+  it.each([
+    ["the server's speech-start", "run the linter too", ["run the linter too"]],
+    ["a fallback's confirmed onset before its stream is accepted", "stop", []],
+  ])(
+    "a device voice: %s stops audio at once and the utterance is handled as usual",
+    async (label, text, sent) => {
+      const { h, speaking, utterance } = await overReply("device");
+      const fallback = label.startsWith("a fallback");
+      if (!fallback) utterance.streams[0]!.resolve("ok");
+      expect(speaking.signal.aborted).toBe(false);
+      utterance.events.speechStart("server");
+      expect(speaking.signal.aborted).toBe(true);
+
+      if (fallback) utterance.streams[0]!.resolve("ok");
+      utterance.events.endpoint({ endSample: h.pass(600), voicedMs: 500, source: "server" });
+      await h.finish(utterance, text);
+      expect(h.texts()).toEqual(sent);
+      expect(h.heard()).toEqual(["cue:done", "Done."]);
+    },
+  );
+
+  it("a device voice: speech the fallback ends without confirming stops it then, and is sent", async () => {
+    const { h, speaking, utterance } = await overReply("device");
+    utterance.streams[0]!.resolve("ok");
+    utterance.events.voiced(280);
+    utterance.events.endpoint({ endSample: h.pass(1_500), voicedMs: 280, source: "fallback" });
+    expect(speaking.signal.aborted).toBe(true);
+    await h.finish(utterance, "run it");
+    expect(h.texts()).toEqual(["run it"]);
+  });
+
+  it("a rendered voice still loading its model is stopped by speech as a device voice is", async () => {
+    const h = await harness({ output: "rendered" });
+    h.controller.headphones(true);
+    h.audio.loaded = new Promise(() => {});
+    h.controller.threadEvents([REPLY]);
+    await h.played(); // the done cue
+    const loading = h.sounds[1]!;
+    h.pass(100);
+    const utterance = h.onset()!;
+    utterance.streams[0]!.resolve("ok");
+    utterance.events.speechStart("server");
+    expect(loading.signal.aborted).toBe(true);
+    utterance.events.endpoint({ endSample: h.pass(500), voicedMs: 380, source: "server" });
+    await h.finish(utterance, "retry");
+    expect(h.texts()).toEqual(["retry"]);
+    expect(h.audio.ducks).toEqual([]);
+  });
+
+  it("a rendered voice ducks at speech-start, and ~600 ms voiced stops it, drops its rest and sends as usual", async () => {
+    const { h, speaking, utterance } = await overReply("rendered");
+    utterance.streams[0]!.resolve("ok");
+    utterance.events.voiced(300);
+    expect(h.audio.ducks).toEqual([]);
+    utterance.events.speechStart("server");
+    expect(h.audio.ducks).toEqual([true]);
+    expect(speaking.signal.aborted).toBe(false);
+
+    utterance.events.voiced(590);
+    expect(speaking.signal.aborted).toBe(false);
+    utterance.events.voiced(610);
+    expect(speaking.signal.aborted).toBe(true);
+    expect(h.audio.ducks).toEqual([true, false]);
+
+    utterance.events.endpoint({ endSample: h.pass(1_200), voicedMs: 1_100, source: "server" });
+    await h.finish(utterance, "run the linter too");
+    expect(h.texts()).toEqual(["run the linter too"]);
+    expect(await h.drain()).toEqual(["cue:done", "Done."]);
+  });
+
+  it("a rendered voice stops when the endpoint counts ~600 ms voiced the capture had not", async () => {
+    const { h, speaking, utterance } = await overReply("rendered");
+    utterance.streams[0]!.resolve("ok");
+    utterance.events.speechStart("server");
+    utterance.events.voiced(400);
+    utterance.events.endpoint({ endSample: h.pass(900), voicedMs: 650, source: "server" });
+    expect(speaking.signal.aborted).toBe(true);
+    await h.finish(utterance, "use pnpm");
+    expect(h.texts()).toEqual(["use pnpm"]);
+  });
+
+  it.each<[string, (h: Harness, utterance: FakeUtterance) => unknown, ReadonlyArray<boolean>]>([
+    ["no speech", (_h, utterance) => utterance.events.noSpeech(), []],
+    [
+      "a cough",
+      (h, utterance) => {
+        utterance.events.speechStart("server");
+        utterance.events.voiced(280);
+        utterance.events.endpoint({ endSample: h.pass(300), voicedMs: 200, source: "server" });
+      },
+      [true, false],
+    ],
+    [
+      "two short bursts the fallback ends without confirming",
+      async (h, utterance) => {
+        utterance.events.voiced(280);
+        utterance.events.endpoint({ endSample: h.pass(1_500), voicedMs: 280, source: "fallback" });
+        await h.finish(utterance, "mm-hm");
+      },
+      [true, false],
+    ],
+    [
+      "a short backchannel",
+      async (h, utterance) => {
+        utterance.events.speechStart("server");
+        utterance.events.voiced(450);
+        utterance.events.endpoint({ endSample: h.pass(500), voicedMs: 420, source: "server" });
+        expect(h.audio.ducks).toEqual([true]); // until its transcript shows it was no stop
+        await h.finish(utterance, "yeah");
+      },
+      [true, false],
+    ],
+  ])(
+    "a rendered voice: %s restores the volume, keeps playing and sends nothing",
+    async (_label, talk, ducks) => {
+      const { h, speaking, utterance } = await overReply("rendered");
+      utterance.streams[0]!.resolve("ok");
+      await talk(h, utterance);
+      expect(h.audio.ducks).toEqual(ducks);
+      expect(speaking.signal.aborted).toBe(false);
+      expect(h.state()).toMatchObject({ utterance: null, notice: null, transcript: null });
+      expect(await h.drain()).toEqual(["cue:done", "Done.", "Tests pass."]);
+      expect(h.submits).toEqual([]);
+    },
+  );
+
+  it("a rendered voice: the next clause plays on, ducked, when the one talked over ends", async () => {
+    const { h, utterance } = await overReply("rendered");
+    utterance.streams[0]!.resolve("ok");
+    utterance.events.speechStart("server");
+    await h.played(); // "Done." ends under the talk-over
+    expect(h.heard()).toEqual(["cue:done", "Done.", "Tests pass."]);
+    utterance.events.endpoint({ endSample: h.pass(500), voicedMs: 420, source: "server" });
+    await h.finish(utterance, "mm-hm");
+    expect(h.audio.ducks).toEqual([true, false]);
+    expect(h.submits).toEqual([]);
+    expect(await h.drain()).toEqual(["cue:done", "Done.", "Tests pass."]);
+  });
+
+  it("a rendered voice: speech confirmed once its sound ended stops the rest, and a short answer is sent", async () => {
+    const { h, utterance } = await overReply("rendered");
+    utterance.streams[0]!.resolve("ok");
+    await h.played(); // "Done." ends before the server confirms speech
+    utterance.events.speechStart("server");
+    utterance.events.endpoint({ endSample: h.pass(500), voicedMs: 350, source: "server" });
+    await h.finish(utterance, "yes");
+    expect(h.texts()).toEqual(["yes"]);
+    expect(h.audio.ducks).toEqual([]);
+    expect(await h.drain()).toEqual(["cue:done", "Done."]);
+  });
+
+  it("a rendered voice: a short answer over the reply's last words is sent once nothing is left of it", async () => {
+    const h = await harness({ output: "rendered" });
+    h.controller.headphones(true);
+    h.controller.threadEvents([answer("run-1", "Want me to run the tests?")]);
+    await h.played(); // the done cue
+    await h.sounds[1]!.audible;
+    h.pass(100);
+    const utterance = h.onset()!;
+    utterance.streams[0]!.resolve("ok");
+    utterance.events.speechStart("server");
+    await h.played(); // the question ends under the answer
+    utterance.events.endpoint({ endSample: h.pass(500), voicedMs: 350, source: "server" });
+    await h.finish(utterance, "yes");
+    expect(h.texts()).toEqual(["yes"]);
+    expect(h.audio.ducks).toEqual([true, false]);
+  });
+
+  it("a rendered voice: a bare stop under ~600 ms stops it and is dropped as today", async () => {
+    const { h, speaking, utterance } = await overReply("rendered");
+    utterance.streams[0]!.resolve("ok");
+    utterance.events.speechStart("server");
+    utterance.events.endpoint({ endSample: h.pass(500), voicedMs: 380, source: "server" });
+    await h.finish(utterance, "Stop.");
+    expect(speaking.signal.aborted).toBe(true);
+    expect(h.audio.ducks).toEqual([true, false]);
+    expect(h.state().notice).toMatchObject({ kind: "cancel-phrase" });
+    expect(await h.drain()).toEqual(["cue:done", "Done."]);
+    expect(h.submits).toEqual([]);
   });
 });
 
@@ -2197,9 +2383,9 @@ it("a rendered source that fails to open rejects, and the queue moves on", async
         const iterator = open(signal)[Symbol.asyncIterator]();
         while (!(await iterator.next()).done);
       },
-      pause() {},
-      resume() {},
+      duck() {},
       playedMs: () => 0,
+      heard: () => undefined,
     },
     cue: async () => {},
   });
@@ -2345,6 +2531,52 @@ describe("front model", () => {
       replyId: "r1",
       heardChars: 0,
     });
+  });
+
+  it("on a rendered voice, talk-over that reaches ~600 ms cancels the held delegate and reports the words heard", async () => {
+    const { h, e, link } = await engaged({ output: "rendered" });
+    h.controller.headphones(true);
+    link.emit(delta("Let me pass that on."));
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    await h.sounds[0]!.audible; // the clause's whole second reached the player
+    h.pass(100);
+    const onset = h.onset()!;
+    onset.streams[0]!.resolve("ok");
+    onset.events.speechStart("server");
+    h.pass(1_500); // the delegate's cap passes while the talk-over is undecided
+    expect(h.submits).toEqual([]);
+    h.audio.heard = 0.5;
+    onset.events.voiced(600);
+
+    expect(h.sounds[0]!.signal.aborted).toBe(true);
+    expect(h.submits).toEqual([]);
+    expect(h.items()).toEqual([["run the tests", "unsent", "front-model"]]);
+    expect(await e.sent(link, "interrupt")).toEqual({
+      type: "interrupt",
+      replyId: "r1",
+      heardChars: "Let me".length,
+    });
+  });
+
+  it("on a rendered voice, talk-over that restores the volume lets the held delegate send", async () => {
+    const { h, link } = await engaged({ output: "rendered" });
+    h.controller.headphones(true);
+    link.emit(delta("Let me pass that on."));
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    await h.sounds[0]!.audible;
+    h.pass(100);
+    const onset = h.onset()!;
+    onset.streams[0]!.resolve("ok");
+    onset.events.speechStart("server");
+    onset.events.endpoint({ endSample: h.pass(1_500), voicedMs: 400, source: "server" });
+    expect(h.submits).toEqual([]);
+
+    await h.finish(onset, "mm-hm");
+    expect(h.texts()).toEqual(["run the tests"]);
+    expect(h.sounds[0]!.signal.aborted).toBe(false);
+    expect(h.audio.ducks).toEqual([true, false]);
   });
 
   it("speech still transcribing when the front model fails is offered back, never relayed", async () => {
