@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { readAloudLead, splitReadAloudText } from "./readAloud.ts";
+import { nextSpeechClause, readAloudLead, splitReadAloudText } from "./readAloud.ts";
 
 const phrases = { code: "Code omitted", hash: "a hash" };
 const graphemes = (text: string) =>
@@ -195,5 +195,49 @@ describe("splitReadAloudText", () => {
     const run = `${"!".repeat(100_000)}x`;
     expect(splitReadAloudText(run).join("")).toBe(run);
     expect(spoken(run).replace("\n", "")).toBe(`${run}.`);
+  });
+});
+
+describe("nextSpeechClause", () => {
+  // Every clause a reply streamed in two deltas split at `cut` yields, flushed at its end.
+  const streamed = (text: string, cut: number) => {
+    const clauses: string[] = [];
+    let from = 0;
+    for (const [received, final] of [
+      [text.slice(0, cut), false],
+      [text, false],
+      [text, true],
+    ] as const) {
+      let next = nextSpeechClause(received, from, final);
+      while (next !== null) {
+        clauses.push(next.speech);
+        from = next.end;
+        next = nextSpeechClause(received, from, final);
+      }
+    }
+    return clauses;
+  };
+
+  it.each([
+    ["Sure, I can do that. It takes a minute.", ["Sure,", "I can do that.", "It takes a minute."]],
+    ["He said “done.” Then it stopped.", ["He said “done.”", "Then it stopped."]],
+    ["はい、わかりました。次です。", ["はい、", "わかりました。", "次です。"]],
+    [
+      "Version 3.5 ships today. Use e.g. pnpm here.",
+      ["Version 3.5 ships today.", "Use e.g. pnpm here."],
+    ],
+    ["Line one\nLine two", ["Line one", "Line two"]],
+    ["  No boundary at all", ["No boundary at all"]],
+    ["Done!! [[slnc 900]] Next.", ["Done!!", "[slnc 900] Next."]],
+  ])("cuts %j the same wherever the deltas split", (text, clauses) => {
+    for (let cut = 0; cut <= text.length; cut++) expect(streamed(text, cut)).toEqual(clauses);
+  });
+
+  it("waits for text after a boundary, since it may continue the sentence", () => {
+    expect(nextSpeechClause("Use e.g. ", 0, false)).toBeNull();
+    expect(nextSpeechClause("Done. ", 6, false)).toBeNull();
+    expect(nextSpeechClause("It is 3.", 0, false)).toBeNull();
+    expect(nextSpeechClause("It is 3.5", 0, true)).toEqual({ end: 9, speech: "It is 3.5" });
+    expect(nextSpeechClause("Sure,", 0, false)).toBeNull();
   });
 });

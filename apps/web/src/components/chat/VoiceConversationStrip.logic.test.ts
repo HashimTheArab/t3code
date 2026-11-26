@@ -17,6 +17,7 @@ const state = (patch: Partial<ConversationState>): ConversationState => ({
   speech: SPEECH,
   transcript: null,
   notice: null,
+  frontModel: null,
   ...patch,
 });
 

@@ -18,6 +18,7 @@ export {
   type UtteranceStart,
   type UtteranceTranscript,
 } from "./controller.ts";
+export { type ConversationEngine, type EngineLink, type FrontModelState } from "./frontModel.ts";
 export {
   type ConversationThreadView,
   createSpokenSendLedger,

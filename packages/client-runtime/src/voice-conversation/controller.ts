@@ -2,6 +2,12 @@ import type { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 import { screenTranscript, type TranscriptDrop } from "@t3tools/shared/voicePhrases";
 import * as Schema from "effect/Schema";
 
+import {
+  type ConversationEngine,
+  createFrontModel,
+  type FrontModel,
+  type FrontModelState,
+} from "./frontModel.ts";
 import type {
   ConversationThreadView,
   SpokenRecoveryReason,
@@ -109,7 +115,13 @@ export interface Utterance {
 }
 
 // "playback" closes only hands-free capture: our audio or its echo tail in half-duplex.
-export type ConversationGateReason = "request" | "playback" | ConversationSuspension;
+// "front-model": it failed, until Retry or Switch to direct relay; "preview": a rewrite awaits a tap.
+export type ConversationGateReason =
+  | "request"
+  | "playback"
+  | "front-model"
+  | "preview"
+  | ConversationSuspension;
 /** Capture closes while one holds and reopens when it lifts, with no Resume. */
 export type ConversationSuspension = "editing" | "background";
 export type UtteranceDropReason = TranscriptDrop | "too-short";
@@ -146,6 +158,7 @@ export interface ConversationState {
     readonly kind: "didnt-catch-that" | "transcription-busy" | UtteranceDropReason;
     readonly seq: number;
   } | null;
+  readonly frontModel: FrontModelState | null; // null without an engine
 }
 
 export interface ConversationControllerDeps {
@@ -159,6 +172,8 @@ export interface ConversationControllerDeps {
   /** `ready()` runs right before the frame is written; false sends nothing. */
   submit(input: SpokenSubmit, ready: () => boolean): Promise<SpokenSubmitOutcome>;
   readonly speech: SpeechDeps;
+  /** Hand-offs go to this front model instead of straight to the ledger; null is direct relay. */
+  readonly engine?: ConversationEngine | null;
   ids(): { readonly messageId: MessageId; readonly commandId: CommandId };
   now(): number; // monotonic, the clock capture stamps `at` with
   timer(ms: number, run: () => void): () => void; // returns its cancel
@@ -209,6 +224,14 @@ export interface ConversationController {
   };
   /** Idempotent; settles once the microphone and the voice session lock are released. */
   end(reason?: ConversationEndReason): Promise<void>;
+  /** Without an engine, each does nothing. */
+  readonly frontModel: {
+    /** Retry front model (`true`) or Switch to direct relay. */
+    use(on: boolean): void;
+    /** The preview's Send and Discard, by its `id`. */
+    send(id: string): void;
+    discard(id: string): void;
+  };
 }
 
 interface Current {
@@ -216,6 +239,7 @@ interface Current {
   withheld: SpokenRecoveryReason | null; // joins the ledger unsent: a request or a failed send meanwhile
   utterance: Utterance | null;
   stage: "hearing" | "transcribing";
+  sealedAt: number; // where capture ended, or a sealed hold was released
   heard: boolean;
   released: boolean; // held only: a sealed hold's text waits for release
   transcript: UtteranceTranscript | null;
@@ -284,10 +308,28 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     timer: deps.timer,
     onChange: () => sync(),
   });
+  const frontModel: FrontModel | null = deps.engine
+    ? createFrontModel({
+        threadId,
+        engine: deps.engine,
+        ledger,
+        speech,
+        translate: deps.speech.translate,
+        view: () => view,
+        submit: deps.submit,
+        ids: deps.ids,
+        now: deps.now,
+        timer: deps.timer,
+        capturing: () => session !== null && !held(),
+        ducked: () => current !== null && !current.heard,
+        changed: () => sync(),
+      })
+    : null;
 
   const gateReasons = (): ConversationGateReason[] => [
     ...(requestOpen ? (["request"] as const) : []),
     ...suspended,
+    ...(frontModel?.gate() ?? []),
   ];
   const show = (kind: NonNullable<ConversationState["notice"]>["kind"]) => {
     notice = { kind, seq: (notice?.seq ?? 0) + 1 };
@@ -309,6 +351,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   const idle = () =>
     session !== null &&
     current === null &&
+    !frontModel?.busy() &&
     !view.running &&
     !speech.playing &&
     !requestOpen &&
@@ -358,6 +401,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       speech: speech.state(),
       transcript,
       notice,
+      frontModel: frontModel?.state() ?? null,
     };
     const snapshot = JSON.stringify(state);
     if (snapshot === lastState) return;
@@ -367,6 +411,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
 
   function sync() {
     if (ended()) return;
+    frontModel?.step(); // first, so a preview it raises closes the gate below
     // Nothing plays over an open utterance, confirmed or not, so a reply never cuts one short.
     speech.hold(current !== null);
     if (speech.playing !== wasPlaying) {
@@ -422,6 +467,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   function finish(entry: Current, cut: UtteranceCut) {
     if (entry.stage !== "hearing" || entry.utterance === null) return;
     entry.stage = "transcribing";
+    entry.sealedAt = deps.now();
     entry.utterance.seal(cut);
     emit();
     // The destination transcribes only a stream it accepted.
@@ -452,6 +498,9 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     );
     transcript = { text, seq: (transcript?.seq ?? 0) + 1 };
     if (reason) show(reason);
+    // Speech latched as withheld never reaches the front model, which could still send it.
+    else if (frontModel?.engaged() && entry.withheld === null)
+      frontModel.utterance(text, entry.sealedAt);
     else {
       const ids = deps.ids();
       ledger.send(threadId, {
@@ -486,6 +535,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       withheld: null,
       utterance: null,
       stage: "hearing",
+      sealedAt: 0,
       heard: mode === "held",
       released: false,
       transcript: null,
@@ -499,6 +549,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       speechStart() {
         if (current !== entry) return;
         entry.heard = true;
+        // First: dropping a playing first clause would otherwise release its held delegate.
+        frontModel?.barge();
         // Only set in duplex: half-duplex capture is closed while anything plays.
         entry.bargeIn?.();
         emit();
@@ -550,6 +602,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     }
     session = token;
     phase = { kind: "open" };
+    frontModel?.resume();
     touch();
     stopPresence = watch(
       PRESENCE_MS,
@@ -599,6 +652,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   // Standby, a lost microphone or End: closes capture and sends nothing still open.
   function shut(next: Phase) {
     if (!held() || next.kind === "ended") phase = next;
+    frontModel?.standby();
     closeMic();
     dropCurrent();
     emit();
@@ -608,6 +662,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     if (open === requestOpen) return;
     requestOpen = open;
     if (open) {
+      frontModel?.abandon({ kind: "request" });
       ledger.withdraw(threadId);
       if (current) current.withheld ??= { kind: "request" };
     }
@@ -629,13 +684,25 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
   };
 
-  // Only the open utterance can follow a send that failed meanwhile; waiting ones the ledger marked.
+  // The open utterance and the front model's awaited one can follow a send that failed meanwhile;
+  // waiting ones the ledger marked.
   function ledgerChanged(settled: SpokenSettlement | null) {
     if (settled?.threadId === threadId) {
       if (settled.kind === "sent") speech.sent();
-      else if (current) current.withheld ??= { kind: "preceding-unsent" };
+      else {
+        if (current) current.withheld ??= { kind: "preceding-unsent" };
+        frontModel?.preceded();
+      }
     }
     sync();
+  }
+
+  // Stop audio, Repeat, Read more and a hold also end the front model's reply.
+  function barge(run: () => void) {
+    return () => {
+      frontModel?.barge();
+      run();
+    };
   }
 
   function tap(run: () => void) {
@@ -661,6 +728,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       // Even with capture closed: a fresh phase also cancels a Resume waiting on teardown.
       if (!held()) phase = { kind: "paused", reason: "stopped" };
       dropCurrent();
+      frontModel?.abandon(null);
       ledger.discard(threadId);
       sync();
     },
@@ -680,7 +748,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       if (phase.kind === "paused" && phase.reason === "connection-lost") return;
       phase = { kind: "paused", reason };
       dropCurrent();
-      if (reason === "connection-lost") ledger.withdraw(threadId, { kind: "connection-lost" });
+      if (reason === "connection-lost") {
+        frontModel?.abandon({ kind: "connection-lost" });
+        ledger.withdraw(threadId, { kind: "connection-lost" });
+      }
       sync();
     },
     suspend(reason, on) {
@@ -688,7 +759,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       if (on) {
         suspended.add(reason);
         dropCurrent();
-        if (reason === "editing") ledger.withdraw(threadId, { kind: "editing" });
+        if (reason === "editing") {
+          frontModel?.abandon({ kind: "editing" });
+          ledger.withdraw(threadId, { kind: "editing" });
+        }
       } else suspended.delete(reason);
       sync();
     },
@@ -698,9 +772,9 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       sync();
     },
     speech: {
-      stop: () => tap(speech.stop),
-      repeat: () => tap(speech.repeat),
-      readMore: () => tap(speech.readMore),
+      stop: () => tap(barge(speech.stop)),
+      repeat: () => tap(barge(speech.repeat)),
+      readMore: () => tap(barge(speech.readMore)),
       voiceOff: (off) => tap(() => speech.voiceOff(off)),
     },
     headphones(on) {
@@ -725,7 +799,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       start() {
         touch();
         if (!holdable()) return false;
-        speech.stop(); // a deliberate hold interrupts our audio
+        barge(speech.stop)(); // a deliberate hold interrupts our audio
         begin("held", { kind: "held", at: deps.now(), maxMs: HELD_CAP_MS });
         return true;
       },
@@ -733,8 +807,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         const entry = current;
         if (entry?.mode !== "held" || entry.released) return;
         entry.released = true;
-        if (entry.transcript) handOff(entry, entry.transcript);
-        else finish(entry, { at: deps.now() });
+        if (entry.transcript) {
+          entry.sealedAt = deps.now();
+          handOff(entry, entry.transcript);
+        } else finish(entry, { at: deps.now() });
       },
       cancel() {
         if (current?.mode === "held") dropCurrent();
@@ -743,11 +819,19 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     end(reason = "user") {
       if (ended()) return closing;
       unsubscribe();
+      const released = frontModel?.end();
       speech.end();
       echoTail?.();
       shut({ kind: "ended", reason });
       ledger.discard(threadId);
+      // A replacing conversation opens only once the server also let the thread go.
+      closing = Promise.all([closing, released]).then(() => undefined);
       return closing;
+    },
+    frontModel: {
+      use: (on) => tap(() => frontModel?.use(on)),
+      send: (id) => tap(() => frontModel?.send(id)),
+      discard: (id) => tap(() => frontModel?.discard(id)),
     },
   };
 }

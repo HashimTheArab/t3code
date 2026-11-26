@@ -18,7 +18,13 @@ export interface SpeechOutput {
   readonly kind: "device"; // installed system voices
   speak(
     segment: string,
-    options: { readonly voice: SpeechVoice; readonly rate: number; readonly signal: AbortSignal },
+    options: {
+      readonly voice: SpeechVoice;
+      readonly rate: number;
+      readonly signal: AbortSignal;
+      /** When the segment's audio starts; `latencyMs`: the output device's, where it is known. */
+      readonly onStart?: (latencyMs?: number) => void;
+    },
   ): Promise<void>;
   cue(kind: SpeechCue, options: { readonly signal: AbortSignal }): Promise<void>;
 }
@@ -39,9 +45,19 @@ export interface SpeechDeps {
   readonly translate?: MFunctionType;
 }
 
+/** One clause of a front model's reply, reported back as it plays. */
+export interface SpeechClause {
+  readonly text: string;
+  audio(latencyMs?: number): void;
+  /** Once, however it leaves the queue: `played` only when its sound ended on its own. */
+  done(played: boolean): void;
+}
+
 type Item =
   | { readonly kind: "cue"; readonly cue: SpeechCue; readonly key?: string }
   | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "clause"; readonly clause: SpeechClause }
+  | { readonly kind: "phrase"; readonly text: string } // fixed copy in the UI language
   | { readonly kind: "announce"; readonly key: string };
 
 // A missing end event must not hold the queue (and a half-duplex microphone) forever. The pace
@@ -49,8 +65,13 @@ type Item =
 const WATCHDOG_MS = 5_000;
 const WATCHDOG_MS_PER_CODE_POINT = 400;
 
-// A pending request's cue or announcement, which Repeat and Read more keep.
-const isAlert = (item: Item) => item.kind !== "text" && item.key !== undefined;
+// A pending request's cue or announcement, or a fixed phrase, which Repeat and Read more keep.
+const isAlert = (item: Item) =>
+  item.kind === "phrase" ||
+  ((item.kind === "cue" || item.kind === "announce") && item.key !== undefined);
+const isAgentText = (item: Item) => item.kind === "text" || item.kind === "clause";
+
+export type SpeechQueue = ReturnType<typeof createSpeechQueue>;
 
 /** Plays one item at a time; `onChange` fires before a sound starts and after the queue drains. */
 export function createSpeechQueue(
@@ -63,7 +84,7 @@ export function createSpeechQueue(
   const translate = deps.translate ?? mFallback;
   const played = new Set<string>();
   let queue: Item[] = [];
-  let playing: { readonly item: Item; settle(): void } | null = null;
+  let playing: { readonly item: Item; settle(played: boolean): void } | null = null;
   let held = false;
   let voiceOff = false;
   let ended = false;
@@ -85,17 +106,27 @@ export function createSpeechQueue(
     }
     const agent = deps.voice();
     const text =
-      item.kind === "text"
-        ? item.text
-        : requestAnnouncement(deps.requestSummary(item.key) ?? null, translate);
-    const voice =
-      item.kind === "text"
-        ? { id: agent.id, language: agent.language }
-        : { id: null, language: deps.uiLocale() };
+      item.kind === "clause"
+        ? item.clause.text
+        : item.kind === "announce"
+          ? requestAnnouncement(deps.requestSummary(item.key) ?? null, translate)
+          : item.text;
+    const voice = isAgentText(item)
+      ? { id: agent.id, language: agent.language }
+      : { id: null, language: deps.uiLocale() };
+    const onStart = item.kind === "clause" ? { onStart: item.clause.audio } : {};
     return {
-      promise: deps.output.speak(text, { voice, rate: agent.rate, signal }),
+      promise: deps.output.speak(text, { voice, rate: agent.rate, signal, ...onStart }),
       ms: WATCHDOG_MS + (Array.from(text).length * WATCHDOG_MS_PER_CODE_POINT) / agent.rate,
     };
+  }
+
+  // Every way out of the queue reports a clause, so its owner never waits on it.
+  function drop(removed: (item: Item) => boolean) {
+    const gone = queue.filter(removed);
+    queue = queue.filter((item) => !removed(item));
+    if (playing !== null && removed(playing.item)) playing.settle(false);
+    for (const item of gone) if (item.kind === "clause") item.clause.done(false);
   }
 
   // Returns whether a sound started.
@@ -106,31 +137,33 @@ export function createSpeechQueue(
     let unwatch = () => {};
     const entry = {
       item,
-      settle() {
+      settle(played: boolean) {
         if (playing !== entry) return;
         unwatch();
         abort.abort();
         playing = null;
+        if (item.kind === "clause") item.clause.done(played);
         if (!pump()) deps.onChange();
       },
     };
     playing = entry;
     deps.onChange(); // a half-duplex microphone closes before the sound starts
     const started = sound(item, abort.signal);
-    unwatch = deps.timer(started.ms, entry.settle);
-    started.promise.then(entry.settle, entry.settle);
+    unwatch = deps.timer(started.ms, () => entry.settle(false));
+    started.promise.then(
+      () => entry.settle(true),
+      () => entry.settle(false),
+    );
     return true;
   }
 
   function stop() {
-    queue = [];
-    playing?.settle();
+    drop(() => true);
   }
 
   function replay(texts: ReadonlyArray<string>) {
     if (voiceOff) return;
-    queue = queue.filter(isAlert);
-    if (playing !== null && !isAlert(playing.item)) playing.settle();
+    drop((item) => !isAlert(item));
     queue.push(...texts.flatMap(spoken));
     pump();
   }
@@ -142,7 +175,7 @@ export function createSpeechQueue(
     state(): SpeechState {
       return {
         speaking: playing !== null && playing.item.kind !== "cue",
-        replyReady: held && queue.some((item) => item.kind === "text"),
+        replyReady: held && queue.some(isAgentText),
         caption: reply?.leads.join("\n") || null,
         more: (reply?.rest.length ?? 0) > 0,
         voiceOff,
@@ -152,10 +185,7 @@ export function createSpeechQueue(
     interruption() {
       const items = new Set(queue);
       if (playing !== null) items.add(playing.item);
-      return () => {
-        queue = queue.filter((item) => !items.has(item));
-        if (playing !== null && items.has(playing.item)) playing.settle();
-      };
+      return () => drop((item) => items.has(item));
     },
     /** Nothing new starts while held; a sound already playing finishes. */
     hold(next: boolean) {
@@ -186,9 +216,9 @@ export function createSpeechQueue(
           queue.push({ kind: "cue", cue: "needs-you", key: event.key });
           if (!voiceOff) queue.push({ kind: "announce", key: event.key });
         } else {
-          const cleared = (item: Item) => item.kind !== "text" && item.key === event.key;
-          queue = queue.filter((item) => !cleared(item));
-          if (playing !== null && cleared(playing.item)) playing.settle();
+          drop(
+            (item) => (item.kind === "cue" || item.kind === "announce") && item.key === event.key,
+          );
         }
       }
       pump();
@@ -197,6 +227,22 @@ export function createSpeechQueue(
       queue.push({ kind: "cue", cue: "sent" });
       pump();
     },
+    /** False, queueing nothing, under Voice off. */
+    clause(clause: SpeechClause): boolean {
+      if (voiceOff || ended) return false;
+      queue.push({ kind: "clause", clause });
+      pump();
+      return true;
+    },
+    phrase(text: string) {
+      if (voiceOff) return;
+      queue.push({ kind: "phrase", text });
+      pump();
+    },
+    /** Drops `clauses` whether queued or playing. */
+    cut(clauses: ReadonlySet<SpeechClause>) {
+      drop((item) => item.kind === "clause" && clauses.has(item.clause));
+    },
     /** Stop audio: aborts the sound and drops everything queued. */
     stop,
     repeat: () => replay(reply?.leads ?? []),
@@ -204,9 +250,7 @@ export function createSpeechQueue(
     /** Cues keep playing; agent text and announcements stop until it is turned back on. */
     voiceOff(off: boolean) {
       voiceOff = off;
-      if (!off) return;
-      queue = queue.filter((item) => item.kind === "cue");
-      if (playing !== null && playing.item.kind !== "cue") playing.settle();
+      if (off) drop((item) => item.kind !== "cue");
     },
     end() {
       ended = true;

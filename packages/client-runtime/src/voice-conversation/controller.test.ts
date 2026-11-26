@@ -1,9 +1,22 @@
-import { CommandId, MessageId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import {
+  CommandId,
+  type FrontModelHistory,
+  type FrontModelProblem,
+  MessageId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type VoiceSessionClientMessage,
+  type VoiceSessionEvent,
+} from "@t3tools/contracts";
+import {
+  buildThreadStateBlock,
+  type ConversationEngine,
   type ConversationState,
   type ConversationThreadView,
   createSpokenSendLedger,
   type SpeechVoice,
+  type SpokenRecoveryReason,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
   type UtteranceCut,
@@ -16,6 +29,7 @@ import {
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import type { Onset } from "./onset.ts";
+import { applyFixtureEvents, fixtureThread } from "./events.testFixtures.ts";
 
 import {
   acquireVoiceSession,
@@ -73,6 +87,7 @@ interface FakeSound {
   readonly signal: AbortSignal;
   readonly gateOpen: boolean; // the capture gate when the sound started
   readonly done: Deferred<void>;
+  readonly onStart: ((latencyMs?: number) => void) | undefined;
 }
 
 const answer = (run: string, text: string, item = `${run}-answer`): VoiceThreadEvent => ({
@@ -122,6 +137,103 @@ function sharedLedger(options: { lane?: boolean } = {}) {
 
 type Shared = ReturnType<typeof sharedLedger>;
 
+// One voice session as the client sees it; a test delivers its events and releases it by hand.
+interface FakeLink {
+  readonly history: FrontModelHistory;
+  readonly sent: VoiceSessionClientMessage[];
+  ends: number;
+  refuse: (message: VoiceSessionClientMessage) => boolean;
+  emit(event: VoiceSessionEvent): void;
+  ready(): void;
+  /** The server let the thread go. */
+  release(): Promise<void>;
+  /** The stream failed, so `done` rejects. */
+  lose(): Promise<void>;
+}
+
+// Fakes the voice session RPC at the engine boundary.
+function fakeEngine() {
+  const links: FakeLink[] = [];
+  const logged: string[] = [];
+  const waiters = new Set<{ test(): boolean; resolve(): void }>();
+  const check = () => {
+    for (const waiter of waiters) {
+      if (!waiter.test()) continue;
+      waiters.delete(waiter);
+      waiter.resolve();
+    }
+  };
+  // Resolves once a call into the fake made `test` true.
+  const until = (test: () => boolean) =>
+    new Promise<void>((resolve) => {
+      if (test()) resolve();
+      else waiters.add({ test, resolve });
+    });
+  const engine: ConversationEngine = {
+    open(history, on) {
+      const done = deferred<void>();
+      const link: FakeLink = {
+        history,
+        sent: [],
+        ends: 0,
+        refuse: () => false,
+        emit: on,
+        ready: () =>
+          on({
+            type: "ready",
+            sessionId: `s${links.indexOf(link)}`,
+            capabilities: { input: "transcript", output: "text", bargeIn: "client" },
+          }),
+        async release() {
+          done.resolve();
+          await done.promise;
+        },
+        async lose() {
+          done.reject(new Error("stream lost"));
+          await done.promise.catch(() => undefined);
+        },
+      };
+      links.push(link);
+      check();
+      return {
+        done: done.promise,
+        send(message) {
+          link.sent.push(message);
+          check();
+          return link.refuse(message) ? Promise.reject(new Error("refused")) : Promise.resolve();
+        },
+        end() {
+          link.ends++;
+          check();
+        },
+      };
+    },
+    log(message, detail) {
+      logged.push(`${message}: ${String(detail.utteranceId)}`);
+    },
+  };
+  const ofType = (link: FakeLink, type: VoiceSessionClientMessage["type"]) =>
+    link.sent.filter((message) => message.type === type);
+  return {
+    engine,
+    links,
+    logged,
+    async link(index: number) {
+      await until(() => links.length > index);
+      return links[index]!;
+    },
+    /** The `count`th message of `type` the link sent, once it has. */
+    async sent(link: FakeLink, type: VoiceSessionClientMessage["type"], count = 1) {
+      await until(() => ofType(link, type).length >= count);
+      return ofType(link, type)[count - 1]!;
+    },
+    ofType,
+    ended: (link: FakeLink) => until(() => link.ends > 0),
+  };
+}
+
+type FakeEngine = ReturnType<typeof fakeEngine>;
+
 // Fakes only the capture, transcription and server boundaries; time and samples move by hand.
 async function harness(
   options: {
@@ -134,6 +246,7 @@ async function harness(
     streamLog?: string[];
     log?: string[];
     name?: string;
+    engine?: FakeEngine;
   } = {},
 ) {
   const shared = options.shared ?? sharedLedger();
@@ -169,9 +282,10 @@ async function harness(
     voice: SpeechVoice | null,
     rate: number | null,
     signal: AbortSignal,
+    onStart?: (latencyMs?: number) => void,
   ) => {
     const done = deferred<void>();
-    sounds.push({ text, voice, rate, signal, gateOpen: gateOpen(), done });
+    sounds.push({ text, voice, rate, signal, gateOpen: gateOpen(), done, onStart });
     return done.promise;
   };
   // Granted capture delivers its first frame at once.
@@ -275,7 +389,7 @@ async function harness(
     speech: {
       output: {
         kind: "device",
-        speak: (text, { voice, rate, signal }) => play(text, voice, rate, signal),
+        speak: (text, { voice, rate, signal, onStart }) => play(text, voice, rate, signal, onStart),
         cue: (kind, { signal }) => play(`cue:${kind}`, null, null, signal),
       },
       voice: () => ({ id: "chosen-voice", language: "fr", rate: 1.25 }),
@@ -297,6 +411,7 @@ async function harness(
     onStateChange: (state) => {
       states.push(state);
     },
+    ...(options.engine ? { engine: options.engine.engine } : {}),
   });
   const controller = started!;
 
@@ -958,6 +1073,54 @@ describe("spoken send ledger", () => {
       expect(h.items()).toEqual(after);
     },
   );
+
+  it("reports once per change that leaves a front-model item unsent or uncertain", async () => {
+    const ledger = createSpokenSendLedger();
+    // Each change's `onFailed` calls, joined; a second call in one change would show as "a+b".
+    const corrections: Array<string | null> = [];
+    let calls: string | null = null;
+    ledger.subscribe(() => {
+      corrections.push(calls);
+      calls = null;
+    });
+    const onFailed = (kind: string) => {
+      calls = calls === null ? kind : `${calls}+${kind}`;
+    };
+    const outcomes: Array<Deferred<SpokenSubmitOutcome>> = [];
+    const send = (text: string, origin?: "front-model", withheld?: SpokenRecoveryReason) =>
+      ledger.send(THREAD, {
+        text,
+        messageId: MessageId.make(text),
+        submit: () => {
+          const outcome = deferred<SpokenSubmitOutcome>();
+          outcomes.push(outcome);
+          return outcome.promise;
+        },
+        ...(origin === undefined ? {} : { onFailed }),
+        ...(withheld === undefined ? {} : { withheld }),
+      });
+    const settle = async (index: number, outcome: SpokenSubmitOutcome) => {
+      outcomes[index]!.resolve(outcome);
+      await outcomes[index]!.promise;
+    };
+
+    send("withheld", "front-model", { kind: "request" });
+    send("direct");
+    send("voiced", "front-model");
+    send("voiced too", "front-model");
+    expect(corrections).toEqual(["unsent", null, null, null]);
+    await settle(0, { kind: "uncertain" }); // the direct send; both behind it never left
+    expect(corrections.at(-1)).toBe("unsent");
+    send("voiced again", "front-model");
+    await settle(1, { kind: "uncertain" });
+    expect(corrections.at(-1)).toBe("uncertain");
+    send("voiced last", "front-model");
+    ledger.withdraw(THREAD);
+    expect(corrections.slice(-2)).toEqual([null, "unsent"]);
+    send("direct again");
+    ledger.withdraw(THREAD);
+    expect(corrections.slice(-2)).toEqual([null, null]);
+  });
 
   it("records an outcome that lands after End", async () => {
     const h = await harness();
@@ -1909,5 +2072,718 @@ describe("conversation speech", () => {
     expect(h.status()).toEqual({ kind: "listening" });
     h.pass(1);
     expect(h.status()).toEqual({ kind: "standby", reason: "idle" });
+  });
+});
+
+describe("front model", () => {
+  const delta = (text: string, utteranceId = "u1", replyId = "r1"): VoiceSessionEvent => ({
+    type: "reply.delta",
+    replyId,
+    utteranceId,
+    text,
+  });
+  const replyEnd = (
+    utteranceId = "u1",
+    problem?: FrontModelProblem,
+    replyId = "r1",
+  ): VoiceSessionEvent => ({
+    type: "reply.end",
+    replyId,
+    utteranceId,
+    ...(problem === undefined ? {} : { problem }),
+  });
+  const verbatim = (utteranceId = "u1", delegationId = "d1"): VoiceSessionEvent => ({
+    type: "delegate",
+    delegationId,
+    utteranceId,
+    mode: "verbatim",
+  });
+  const rewrite = (text: string, utteranceId = "u1", delegationId = "d1"): VoiceSessionEvent => ({
+    type: "delegate",
+    delegationId,
+    utteranceId,
+    mode: "rewrite",
+    text,
+  });
+  const FAILED = "Voice replies stopped working. Check the screen.";
+  const UNSENT = "That didn't send.";
+  const UNSURE = "Not sure that sent; check the screen.";
+
+  // A conversation whose session is ready and has been handed `text` as utterance u1.
+  async function engaged(options: Parameters<typeof harness>[0] = {}, text = "run the tests") {
+    const e = fakeEngine();
+    const h = await harness({ ...options, engine: e });
+    const link = await e.link(0);
+    link.ready();
+    await h.say(text);
+    await e.sent(link, "utterance");
+    return { h, e, link };
+  }
+
+  it("a verbatim delegate for the awaited utterance sends its transcript once, after the first clause played", async () => {
+    const { h, e, link } = await engaged();
+    expect(link.sent).toEqual([
+      { type: "utterance", utteranceId: "u1", transcript: "run the tests" },
+    ]);
+    expect(h.state().frontModel).toMatchObject({ link: "ready", replying: true });
+    expect(h.state().speech.speaking).toBe(false);
+
+    link.emit(delta("Sure, I'll pass "));
+    link.emit(verbatim());
+    link.emit(delta("that on."));
+    expect(h.heard()).toEqual(["Sure,"]);
+    expect(h.submits).toEqual([]);
+
+    await h.played();
+    expect(h.submits).toEqual([
+      { threadId: THREAD, text: "run the tests", messageId: "m1", commandId: "c1" },
+    ]);
+    link.emit(replyEnd());
+    expect(await h.drain()).toEqual(["Sure,", "I'll pass that on."]);
+    expect(h.submits).toHaveLength(1);
+    expect(e.logged).toEqual([]);
+    expect(h.state().frontModel).toMatchObject({
+      replying: false,
+      reply: "Sure, I'll pass that on.",
+      preview: null,
+    });
+  });
+
+  it.each<[string, (h: Harness) => unknown, ReadonlyArray<ReadonlyArray<string | null>>]>([
+    ["Stop", (h) => h.controller.stop(), []],
+    ["End", (h) => void h.controller.end(), []],
+    ["a request", (h) => h.request(true), [["run the tests", "unsent", "request"]]],
+    [
+      "a lost connection",
+      (h) => h.controller.pause("connection-lost"),
+      [["run the tests", "unsent", "connection-lost"]],
+    ],
+  ])("a delegate after %s is refused and logged", async (_label, clear, rows) => {
+    const { h, e, link } = await engaged();
+    link.emit(delta("On it, "));
+    clear(h);
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    h.pass(1_500);
+
+    expect(h.submits).toEqual([]);
+    expect(e.logged).toEqual(["voice delegate refused: u1"]);
+    expect(h.items()).toEqual(rows);
+  });
+
+  it("with headphones, speech confirmed over the first clause cancels its held delegate", async () => {
+    const { h, e, link } = await engaged();
+    h.controller.headphones(true);
+    link.emit(delta("Let me pass that on."));
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    h.pass(100);
+    const onset = h.onset()!;
+    onset.streams[0]!.resolve("ok");
+    onset.events.speechStart("server");
+
+    expect(h.sounds[0]!.signal.aborted).toBe(true);
+    expect(h.submits).toEqual([]);
+    expect(h.items()).toEqual([["run the tests", "unsent", "front-model"]]);
+    expect(await e.sent(link, "interrupt")).toEqual({
+      type: "interrupt",
+      replyId: "r1",
+      heardChars: 0,
+    });
+  });
+
+  it("speech still transcribing when the front model fails is offered back, never relayed", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    link.ready();
+    const utterance = h.speak();
+    link.emit({ type: "closed", reason: "engine-closed" });
+    await h.finish(utterance, "push main");
+
+    expect(h.submits).toEqual([]);
+    expect(e.ofType(link, "utterance")).toEqual([]);
+    expect(h.items()).toEqual([["push main", "unsent", "front-model"]]);
+  });
+
+  it("a send that fails while the next utterance awaits its delegate withholds that delegate", async () => {
+    const { h, e, link } = await engaged();
+    h.controller.headphones(true);
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    expect(h.texts()).toEqual(["run the tests"]);
+    await h.say("and push main");
+    await e.sent(link, "utterance", 2);
+
+    await h.settle(0, { kind: "unsent", reason: { kind: "failed" } });
+    link.emit(delta("Pushing main.", "u2", "r2"));
+    link.emit(verbatim("u2", "d2"));
+    link.emit(replyEnd("u2", undefined, "r2"));
+    h.pass(1_500);
+
+    expect(h.texts()).toEqual(["run the tests"]);
+    expect(h.items()).toEqual([
+      ["run the tests", "unsent", "failed"],
+      ["and push main", "unsent", "preceding-unsent"],
+    ]);
+    expect(await h.drain()).toEqual([UNSENT]);
+  });
+
+  it("a rewrite preview closes capture at once, even with nothing to play", async () => {
+    const { h, link } = await engaged();
+    h.controller.speech.voiceOff(true);
+    expect(h.gateOpen()).toBe(true);
+    link.emit(delta("Here is what I'd send."));
+    link.emit(rewrite("Rename foo to bar"));
+    link.emit(replyEnd());
+
+    expect(h.state().frontModel?.preview?.text).toBe("Rename foo to bar");
+    expect(h.gateOpen()).toBe(false);
+    h.controller.frontModel.discard("u1");
+    expect(h.gateOpen()).toBe(true);
+  });
+
+  it("a session whose stream fails fails the front model, and Retry opens the next", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const first = await e.link(0);
+    await first.lose();
+    expect(h.state().frontModel).toMatchObject({ mode: "failed", link: null });
+
+    h.controller.frontModel.use(true);
+    expect(e.links).toHaveLength(2);
+  });
+
+  it("capture closing for any reason puts the session on standby, even one ready only after", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e, prompt: true });
+    const link = await e.link(0);
+    await h.deny();
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-lost" });
+    link.ready();
+    expect(await e.sent(link, "standby")).toEqual({ type: "standby" });
+
+    h.capture.prompt = false;
+    await h.controller.resume();
+    expect(await e.sent(link, "resume")).toEqual({ type: "resume" });
+    h.pass(1_500);
+    h.capture.silent = true;
+    h.pass(2_000);
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-lost" });
+    await e.sent(link, "standby", 2);
+    expect(link.sent.map((message) => message.type)).toEqual(["standby", "resume", "standby"]);
+  });
+
+  it("an utterance whose session never becomes ready fails after 4 s and is offered back", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    await h.say("run the tests");
+    h.pass(3_999);
+    expect(h.state().frontModel?.mode).toBe("on");
+
+    h.pass(1);
+    expect(h.state().frontModel).toMatchObject({ mode: "failed", link: "releasing" });
+    expect(link.ends).toBe(1);
+    expect(await h.drain()).toEqual([FAILED, UNSENT]);
+    expect(h.items()).toEqual([["run the tests", "unsent", "front-model"]]);
+  });
+
+  it("a lost connection ends the session, and only Resume opens the next", async () => {
+    const { h, e, link } = await engaged();
+    h.controller.pause("connection-lost");
+    expect(link.ends).toBe(1);
+    await link.release();
+    expect(e.links).toHaveLength(1);
+    expect(h.state().frontModel?.mode).toBe("on");
+
+    await h.controller.resume();
+    expect((await e.link(1)).history).toEqual([{ user: "run the tests", reply: "" }]);
+  });
+
+  it("a delegate for another utterance or from a replaced session is refused", async () => {
+    const { h, e, link } = await engaged();
+    link.emit(verbatim("u9"));
+    // Cut before the reply began: the engine cannot be told, so a new session takes the history.
+    h.controller.speech.stop();
+    expect(link.ends).toBe(1);
+    await link.release();
+    const next = await e.link(1);
+    link.emit(verbatim("u1"));
+    next.ready();
+    next.emit(verbatim("u1"));
+
+    expect(h.submits).toEqual([]);
+    expect(e.logged).toEqual([
+      "voice delegate refused: u9",
+      "voice delegate refused: u1",
+      "voice delegate refused: u1",
+    ]);
+    expect(next.history).toEqual([{ user: "run the tests", reply: "" }]);
+  });
+
+  it("speech whose transcription outlived a request never reaches the front model", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    link.ready();
+    const utterance = h.speak();
+    h.request(true);
+    h.request(false);
+    await h.finish(utterance, "delete the branch");
+
+    expect(h.items()).toEqual([["delete the branch", "unsent", "request"]]);
+    expect(link.sent).toEqual([]);
+    expect(h.state().frontModel?.replying).toBe(false);
+  });
+
+  it.each<[string, (h: Harness, link: FakeLink) => void]>([
+    ["the cap passes", (h) => h.pass(1)],
+    ["the reply ends with nothing to say", (_h, link) => link.emit(replyEnd())],
+    [
+      "Voice off has nothing to play",
+      (h, link) => {
+        h.controller.speech.voiceOff(true);
+        link.emit(delta("Sure, passing it on."));
+      },
+    ],
+  ])("a held delegate goes once %s", async (_label, release) => {
+    const { h, link } = await engaged();
+    link.emit(verbatim());
+    h.pass(1_499);
+    expect(h.submits).toEqual([]);
+    release(h, link);
+    expect(h.texts()).toEqual(["run the tests"]);
+  });
+
+  it.each([
+    ["Silero dismisses it, so it goes", (u: FakeUtterance) => u.events.noSpeech(), true],
+    [
+      "Silero confirms it, so it is cancelled",
+      (u: FakeUtterance) => u.events.speechStart("server"),
+      false,
+    ],
+  ])(
+    "a delegate held past its cap and its reply's end waits for an onset over the reply: %s",
+    async (_label, decide, sends) => {
+      const { h, e, link } = await engaged();
+      h.controller.headphones(true);
+      link.emit(delta("Let me pass that on."));
+      link.emit(verbatim());
+      link.emit(replyEnd());
+      expect(h.heard()).toEqual(["Let me pass that on."]);
+      h.pass(100);
+      const onset = h.onset()!;
+      onset.streams[0]!.resolve("ok");
+      await h.played();
+      h.pass(1_500);
+      expect(h.submits).toEqual([]);
+
+      decide(onset);
+      expect(h.texts()).toEqual(sends ? ["run the tests"] : []);
+      expect(h.items()).toEqual(
+        sends ? [["run the tests", "sending", null]] : [["run the tests", "unsent", "front-model"]],
+      );
+      if (!sends) {
+        expect(await e.sent(link, "interrupt")).toEqual({
+          type: "interrupt",
+          replyId: "r1",
+          heardChars: 20,
+        });
+      }
+    },
+  );
+
+  it("Stop audio after the delegate went cuts only the audio and reports what played", async () => {
+    const { h, e, link } = await engaged();
+    link.emit(delta("Sure, passing it on. Anything "));
+    link.emit(verbatim());
+    await h.played();
+    expect(h.texts()).toEqual(["run the tests"]);
+
+    h.controller.speech.stop();
+    link.emit(delta("else?"));
+    link.emit(replyEnd());
+    expect(h.heard()).toEqual(["Sure,", "passing it on."]);
+    expect(h.sounds[1]!.signal.aborted).toBe(true);
+    expect(await e.sent(link, "interrupt")).toEqual({
+      type: "interrupt",
+      replyId: "r1",
+      heardChars: 5,
+    });
+    expect(h.texts()).toEqual(["run the tests"]);
+    expect(h.items()).toEqual([["run the tests", "sending", null]]);
+  });
+
+  it.each<[string, (h: Harness, link: FakeLink) => Promise<unknown> | void, number]>([
+    [
+      "captions only",
+      (h, link) => {
+        h.controller.speech.voiceOff(true);
+        link.emit(delta("Sure, done. More"));
+      },
+      0,
+    ],
+    [
+      "Voice off turned on mid-reply",
+      async (h, link) => {
+        link.emit(delta("Sure, done. More"));
+        await h.played();
+        h.controller.speech.voiceOff(true);
+      },
+      5,
+    ],
+    [
+      "a first clause that failed to play",
+      async (h, link) => {
+        link.emit(delta("Sure, done. More"));
+        h.sounds[0]!.done.reject(new Error("no voice"));
+        await h.sounds[0]!.done.promise.catch(() => undefined);
+        await h.played(); // "done." plays to its end
+      },
+      0,
+    ],
+  ])("a cut reports only audio that played as heard: %s", async (_label, play, heardChars) => {
+    const { h, e, link } = await engaged();
+    await play(h, link);
+    expect(h.state().frontModel?.reply).toBe("Sure, done. More");
+    h.controller.speech.stop();
+    expect(await e.sent(link, "interrupt")).toEqual({
+      type: "interrupt",
+      replyId: "r1",
+      heardChars,
+    });
+  });
+
+  it("a refused interrupt reopens with the history cut at what played", async () => {
+    const { h, e, link } = await engaged();
+    link.refuse = (message) => message.type === "interrupt";
+    link.emit(delta("Sure, done. More"));
+    await h.played();
+    h.controller.speech.stop();
+    await e.ended(link);
+    await link.release();
+    expect(link.ends).toBe(1);
+    expect((await e.link(1)).history).toEqual([
+      { user: "run the tests", reply: "Sure, [interrupted]" },
+    ]);
+  });
+
+  it("a rewrite shows a preview, is never spoken, and sends only on its own Send", async () => {
+    const { h, link } = await engaged({}, "do the second one");
+    link.emit(delta("Here is what I'd send."));
+    link.emit(rewrite("Rename foo to bar in utils.ts"));
+    link.emit(replyEnd());
+    await h.played();
+    expect(h.state().frontModel?.preview).toEqual({
+      id: "u1",
+      text: "Rename foo to bar in utils.ts",
+      heard: "do the second one",
+    });
+    expect(h.state().gate).toEqual(["preview", "playback"]);
+
+    h.controller.frontModel.send("u2");
+    h.controller.frontModel.discard("u2");
+    expect(h.submits).toEqual([]);
+    h.controller.frontModel.send("u1");
+    expect(h.submits).toEqual([
+      {
+        threadId: THREAD,
+        text: "Rename foo to bar in utils.ts",
+        spokenHeard: "do the second one",
+        messageId: "m1",
+        commandId: "c1",
+      },
+    ]);
+    expect(h.state().frontModel?.preview).toBeNull();
+    expect(h.state().gate).not.toContain("preview");
+    expect(await h.drain()).toEqual(["Here is what I'd send."]);
+  });
+
+  it("a discarded preview sends nothing, and a stale tap never approves a newer one", async () => {
+    const { h, e, link } = await engaged({}, "do the second one");
+    link.emit(rewrite("Rename foo"));
+    link.emit(replyEnd());
+    h.controller.frontModel.discard("u1");
+    expect(h.state().frontModel?.preview).toBeNull();
+
+    link.emit({ type: "closed", reason: "engine-closed" });
+    await link.release();
+    h.controller.frontModel.use(true);
+    const next = await e.link(1);
+    next.ready();
+    await h.drain();
+    h.pass(300);
+    await h.say("do the first one");
+    await e.sent(next, "utterance");
+    next.emit(rewrite("Rename bar", "u2", "d1")); // the same delegation id
+    next.emit(replyEnd("u2"));
+    h.controller.frontModel.send("u1");
+    expect(h.submits).toEqual([]);
+    h.controller.frontModel.send("u2");
+    expect(h.texts()).toEqual(["Rename bar"]);
+  });
+
+  it.each<[string, SpokenSubmitOutcome, string]>([
+    ["sent", { kind: "sent" }, "cue:sent"],
+    [
+      "refused",
+      { kind: "unsent", reason: { kind: "refused", refusal: "request-pending" } },
+      UNSENT,
+    ],
+    ["uncertain", { kind: "uncertain" }, UNSURE],
+  ])(
+    "a front-model send that settles %s plays only the ledger's cue",
+    async (_label, outcome, cue) => {
+      const { h, link } = await engaged();
+      link.emit(verbatim());
+      link.emit(replyEnd());
+      expect(h.texts()).toEqual(["run the tests"]);
+      await h.settle(0, outcome);
+      expect(await h.drain()).toEqual([cue]);
+    },
+  );
+
+  it("a correction still plays after Switch to direct relay; a direct send plays none", async () => {
+    const { h, link } = await engaged();
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    h.controller.frontModel.use(false);
+    await h.settle(0, { kind: "uncertain" });
+    expect(await h.drain()).toEqual([UNSURE]);
+    h.pass(300);
+    await h.say("and push");
+    await h.settle(1, { kind: "unsent", reason: { kind: "failed" } });
+    expect(h.texts()).toEqual(["run the tests", "and push"]);
+    expect(await h.drain()).toEqual([UNSURE]);
+  });
+
+  it.each<FrontModelProblem>(["malformed", "incomplete", "empty-speech"])(
+    "a reply that ends %s with nothing sent offers the transcript back with a correction",
+    async (problem) => {
+      const { h, link } = await engaged();
+      link.emit(delta("Passing that on."));
+      link.emit(replyEnd("u1", problem));
+      expect(await h.drain()).toEqual(["Passing that on.", UNSENT]);
+      expect(h.items()).toEqual([["run the tests", "unsent", "front-model"]]);
+    },
+  );
+
+  it("a reply with no delegate settles with no row and joins the history", async () => {
+    const { h, e, link } = await engaged({}, "what is it doing");
+    link.emit(delta("Running the tests."));
+    link.emit(replyEnd());
+    expect(await h.drain()).toEqual(["Running the tests."]);
+    expect(h.items()).toEqual([]);
+    h.controller.frontModel.use(false);
+    h.controller.frontModel.use(true);
+    await link.release();
+    expect((await e.link(1)).history).toEqual([
+      { user: "what is it doing", reply: "Running the tests." },
+    ]);
+  });
+
+  it.each<[string, (h: Harness, link: FakeLink) => void]>([
+    [
+      "a failed turn with a delegate held",
+      (h, link) => {
+        link.emit(verbatim());
+        h.pass(1_000);
+        link.emit({ type: "error", code: "turn-failed", utteranceId: "u1" });
+      },
+    ],
+    [
+      "a closed engine with a delegate held",
+      (h, link) => {
+        link.emit(verbatim());
+        h.pass(1_000);
+        link.emit({ type: "closed", reason: "engine-closed" });
+      },
+    ],
+    ["no reply text within 4 s", (h) => h.pass(4_000)],
+  ])("%s speaks the fixed phrase and offers the transcript back", async (_label, failure) => {
+    const { h, link } = await engaged();
+    failure(h, link);
+
+    expect(h.submits).toEqual([]);
+    expect(h.state().frontModel).toMatchObject({ mode: "failed", link: "releasing" });
+    expect(h.state().gate).toEqual(["front-model", "playback"]);
+    expect(link.ends).toBe(1);
+    expect(await h.drain()).toEqual([FAILED, UNSENT]);
+    const [row] = h.ledger.items(THREAD);
+    expect(row).toMatchObject({ status: "unsent", reason: { kind: "front-model" } });
+    expect(h.ledger.take(row!.id)).toBe("run the tests");
+  });
+
+  it("a failure after the delegate went keeps the ledger's outcome and offers nothing back", async () => {
+    const { h, link } = await engaged();
+    link.emit(delta("Sure, passing it on."));
+    link.emit(verbatim());
+    await h.played();
+    link.emit({ type: "closed", reason: "engine-closed" });
+    await h.settle(0, { kind: "uncertain" });
+
+    expect(await h.drain()).toEqual(["Sure,", FAILED, UNSURE]);
+    const [item] = h.ledger.items(THREAD);
+    expect(item).toMatchObject({ text: "run the tests", status: "uncertain" });
+    expect(h.ledger.take(item!.id)).toBeNull();
+  });
+
+  it.each<[string, VoiceSessionEvent & { type: "closed" }, "failed" | "on"]>([
+    ["engine-closed", { type: "closed", reason: "engine-closed" }, "failed"],
+    ["idle", { type: "closed", reason: "idle" }, "on"],
+  ])("a session closed %s between turns", async (_label, closed, mode) => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    link.ready();
+    link.emit(closed);
+    await link.release();
+
+    expect(h.state().frontModel?.mode).toBe(mode);
+    expect(e.links).toHaveLength(mode === "on" ? 2 : 1);
+    expect(h.heard()).toEqual(mode === "on" ? [] : [FAILED]);
+  });
+
+  it("a refused start fails, and Retry opens once the old session let the thread go", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const first = await e.link(0);
+    await first.release(); // refused before ready
+    expect(h.state().frontModel?.mode).toBe("failed");
+
+    h.controller.frontModel.use(true);
+    const second = await e.link(1);
+    second.ready();
+    second.emit({ type: "error", code: "turn-failed", utteranceId: "u0" }); // no awaited turn
+    expect(h.state().frontModel?.mode).toBe("on");
+  });
+
+  it("Retry and the Off-On toggle wait for the server to let the thread go", async () => {
+    const { h, e, link } = await engaged();
+    link.emit({ type: "error", code: "turn-failed", utteranceId: "u1" });
+    h.controller.frontModel.use(true);
+    h.controller.frontModel.use(false);
+    h.controller.frontModel.use(true);
+    expect(h.state().frontModel).toMatchObject({ mode: "on", link: "releasing" });
+    expect(h.state().gate).toEqual(["playback"]); // the failure's phrase
+    expect(e.links).toHaveLength(1);
+
+    await link.release();
+    const next = await e.link(1);
+    expect(e.links).toHaveLength(2);
+    expect(next.history).toEqual([{ user: "run the tests", reply: "" }]);
+  });
+
+  it("Switch to direct relay sends the next utterance straight to the ledger, and back", async () => {
+    const { h, e, link } = await engaged();
+    link.emit({ type: "error", code: "turn-failed", utteranceId: "u1" });
+    h.controller.frontModel.use(false);
+    expect(h.state().frontModel?.mode).toBe("direct");
+    expect(h.state().gate).toEqual(["playback"]);
+    await h.drain();
+    h.pass(300);
+    await h.say("push main");
+    expect(h.texts()).toEqual(["push main"]);
+    expect(e.ofType(link, "utterance")).toHaveLength(1);
+
+    h.controller.frontModel.use(true);
+    await link.release();
+    const next = await e.link(1);
+    next.ready();
+    await h.say("and tag it");
+    expect(await e.sent(next, "utterance")).toEqual({
+      type: "utterance",
+      utteranceId: "u2",
+      transcript: "and tag it",
+    });
+  });
+
+  it("End settles, and Start on the thread opens capture, only once the server let the thread go", async () => {
+    const e = fakeEngine();
+    const log: string[] = [];
+    const micClosed = deferred<void>();
+    const first = await harness({ engine: e, log, name: "first", close: () => micClosed.promise });
+    const link = await e.link(0);
+    link.ready();
+    const ending = first.controller.end().then(() => log.push("ended"));
+    expect(link.ends).toBe(1);
+    const starting = harness({ engine: e, log, name: "second" });
+    micClosed.resolve();
+    // One step past the controller's own close chain, so an End blind to the engine has settled.
+    await micClosed.promise
+      .catch(() => undefined)
+      .then(() => undefined)
+      .then(() => undefined);
+    expect(log).toEqual(["first:open", "first:close"]);
+
+    log.push("released");
+    await link.release();
+    await ending;
+    const second = await starting;
+    expect(log).toEqual(["first:open", "first:close", "released", "ended", "second:open"]);
+    expect(second.state().frontModel?.mode).toBe("on");
+    expect((await e.link(1)).history).toEqual([]);
+  });
+
+  it("pushes the thread state rebuilt whole on ready and when the thread changes, never for the clock", async () => {
+    const t = fixtureThread();
+    const running = applyFixtureEvents(t.run("run-1", "running")).projection;
+    const input = {
+      projection: running,
+      requests: { onScreen: false, secret: false },
+      pendingRequest: null,
+      now: 0,
+    };
+    const e = fakeEngine();
+    const h = await harness({ engine: e, view: idle({ running: true, state: input }) });
+    const link = await e.link(0);
+    link.ready();
+    expect(await e.sent(link, "context")).toEqual({
+      type: "context",
+      stateBlock: buildThreadStateBlock(input),
+    });
+    expect(buildThreadStateBlock(input)).toContain("Run: running");
+
+    h.controller.updateThread(idle({ running: true, state: { ...input, now: 60_000 } }));
+    const done = {
+      ...input,
+      now: 90_000,
+      projection: applyFixtureEvents(t.run("run-1", "completed"), running).projection,
+    };
+    h.controller.updateThread(idle({ state: done }));
+    expect(await e.sent(link, "context", 2)).toEqual({
+      type: "context",
+      stateBlock: buildThreadStateBlock(done),
+    });
+    expect(e.ofType(link, "context")).toHaveLength(2);
+  });
+
+  it("traces each turn from where the controller sealed its capture", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    link.ready();
+    const utterance = h.speak();
+    h.pass(200);
+    await h.finish(utterance, "run the tests");
+    await e.sent(link, "utterance");
+    h.pass(300);
+    link.emit(delta("Sure"));
+    h.pass(100);
+    link.emit(delta(", ok"));
+    h.pass(50);
+    h.sounds[0]!.onStart?.(20);
+    link.emit(replyEnd());
+    await h.drain();
+
+    expect(await e.sent(link, "trace")).toEqual({
+      type: "trace",
+      utteranceId: "u1",
+      transcriptMs: 200,
+      firstDeltaMs: 500,
+      firstClauseMs: 600,
+      firstAudioMs: 670,
+    });
   });
 });

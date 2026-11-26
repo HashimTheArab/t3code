@@ -23,6 +23,7 @@ const conversationState = (patch: Partial<ConversationState> = {}): Conversation
   speech: SPEECH,
   transcript: null,
   notice: null,
+  frontModel: null,
   ...patch,
 });
 
