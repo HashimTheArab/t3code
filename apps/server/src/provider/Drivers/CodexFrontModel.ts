@@ -1,8 +1,8 @@
 import type { ThreadId } from "@t3tools/contracts";
 import {
-  FRONT_MODEL_PROCESS_VARIABLES,
   FrontModelError,
   type FrontModelRoute,
+  pickFrontModelProcessEnv,
   type ProviderFrontModel,
   type ProviderFrontModelSession,
 } from "@t3tools/provider-core/server/frontModel";
@@ -177,11 +177,7 @@ export interface CodexFrontModelInput {
 const codexFrontModelEnv = (
   input: Pick<CodexFrontModelInput, "homePath" | "processEnv">,
 ): Readonly<Record<string, string>> => {
-  const env: Record<string, string> = {};
-  for (const name of FRONT_MODEL_PROCESS_VARIABLES) {
-    const value = input.processEnv[name];
-    if (value !== undefined) env[name] = value;
-  }
+  const env = pickFrontModelProcessEnv(input.processEnv);
   for (const [name, value] of Object.entries(codexAppServerEnvironment(undefined))) {
     if (value !== undefined) env[name] = value;
   }
@@ -219,25 +215,17 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
       yield* Effect.addFinalizer(() => Scope.close(processScope, Exit.void));
       let clean = true;
       let tripped = false;
-      yield* Scope.addFinalizer(
-        processScope,
-        Effect.sync(() => {
-          tripped = true;
-        }),
-      );
+      const trip = Effect.sync(() => {
+        tripped = true;
+      });
+      yield* Scope.addFinalizer(processScope, trip);
       const frames = yield* Queue.unbounded<ServerMessage>();
-      const closing = new Map<string, Deferred.Deferred<void>>();
       const observe = (message: ServerMessage) =>
-        Effect.suspend(() => {
-          if (trips(message)) tripped = true;
-          if (message.method === "thread/closed") {
-            const closed = closing.get(String(at(message.params, "threadId")));
-            if (closed !== undefined) return Deferred.succeed(closed, undefined);
-          }
-          return trips(message) || RELAYED.has(message.method)
-            ? Queue.offer(frames, message)
+        trips(message)
+          ? trip.pipe(Effect.andThen(Queue.offer(frames, message)), Effect.asVoid)
+          : RELAYED.has(message.method)
+            ? Queue.offer(frames, message).pipe(Effect.asVoid)
             : Effect.void;
-        }).pipe(Effect.asVoid);
 
       const command = yield* makeCodexAppServerSpawnCommand({
         command: input.binaryPath || "codex",
@@ -257,12 +245,8 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
       );
       yield* client.awaitTermination.pipe(
         Effect.ignore,
-        Effect.andThen(
-          Effect.suspend(() => {
-            tripped = true;
-            return Queue.offer(frames, EXITED);
-          }),
-        ),
+        Effect.andThen(trip),
+        Effect.andThen(Queue.offer(frames, EXITED)),
         Effect.forkIn(processScope),
       );
       // Applied as they arrive, so a window spent during startup or standby is seen at the next check.
@@ -282,18 +266,15 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
       const rpc = (method: string, params: unknown) =>
         client.raw.request(method, params).pipe(Effect.mapError(failedError));
 
-      // The pins and the MCP servers this process would start for a thread now.
-      const readConfig = Effect.gen(function* () {
+      // A server that starts anyway, added since this read, trips the session.
+      const startThread = Effect.gen(function* () {
         const config = at(yield* rpc("config/read", { cwd }), "config");
         const pinned = pins(catalog).every(
           ([key, value]) => UNREPORTED.has(key) || at(config, key) === value,
         );
         if (!pinned || at(config, "openai_base_url") != null) return yield* unverified();
-        const servers = at(config, "mcp_servers");
-        return isRecord(servers) ? Object.keys(servers) : [];
-      });
-      const startThread = Effect.gen(function* () {
-        const servers = yield* readConfig;
+        const configured = at(config, "mcp_servers");
+        const servers = isRecord(configured) ? Object.keys(configured) : [];
         const started = yield* rpc("thread/start", {
           model: FRONT_MODEL_SLUG,
           cwd,
@@ -316,9 +297,7 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
           at(started, "sandbox.networkAccess") !== true &&
           at(started, "approvalPolicy") === "never" &&
           at(started, "cwd") === cwd;
-        // A server added since the first read started with this thread.
-        const added = (yield* readConfig).some((name) => !servers.includes(name));
-        if (!isolated || added) return yield* unverified();
+        if (!isolated) return yield* unverified();
         return threadId;
       });
 
@@ -344,26 +323,13 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
       let thread = yield* Deferred.make<string, FrontModelError>();
       yield* Deferred.succeed(thread, yield* startThread);
 
-      // The thread a clean turn ran on is closed before the next one starts.
-      const rotate = Effect.fn("CodexFrontModel.rotate")(
-        function* (previous: string) {
-          const closed = yield* Deferred.make<void>();
-          closing.set(previous, closed);
-          const answer = yield* rpc("thread/unsubscribe", { threadId: previous });
-          if (at(answer, "status") !== "unsubscribed") return yield* failedError();
-          yield* Deferred.await(closed);
-          return yield* startThread;
-        },
-        (effect, previous) =>
-          effect.pipe(
-            Effect.ensuring(Effect.sync(() => closing.delete(previous))),
-            Effect.tapError(() =>
-              Effect.sync(() => {
-                tripped = true;
-              }),
-            ),
-          ),
-      );
+      // Frames of the unsubscribed thread are dropped by id; `thread_unload_delay_secs=0` frees it.
+      const rotate = (previous: string) =>
+        rpc("thread/unsubscribe", { threadId: previous }).pipe(
+          Effect.filterOrFail((answer) => at(answer, "status") === "unsubscribed", failedError),
+          Effect.andThen(startThread),
+          Effect.tapError(() => trip),
+        );
 
       const turn: ProviderFrontModelSession["turn"] = ({ message, guard }) =>
         Stream.unwrap(
@@ -371,6 +337,8 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
             // Reused only once this turn ends clean.
             clean = false;
             const threadId = yield* Deferred.await(thread);
+            // An MCP server that started with this thread: no turn goes out on it.
+            if (tripped) return yield* failedError();
             const turnScope = yield* Effect.scope;
             let handOff:
               | Exit.Exit<Effect.Effect<unknown, CodexError.CodexAppServerError>, unknown>

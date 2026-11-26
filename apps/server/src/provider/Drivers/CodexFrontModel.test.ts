@@ -156,13 +156,12 @@ describe("Codex front model session", () => {
               assert.isTrue(session.reusable());
             }
             assert.strictEqual(app.children.length, 1);
-            // Each finished thread is closed before the next one starts.
-            assert.deepStrictEqual(methods(app).slice(5, 11), [
+            // Each finished thread is unsubscribed before the next one starts.
+            assert.deepStrictEqual(methods(app).slice(4, 9), [
               "turn/start",
               "thread/unsubscribe",
               "config/read",
               "thread/start",
-              "config/read",
               "turn/start",
             ]);
           }),
@@ -256,15 +255,6 @@ describe("Codex front model session", () => {
           "policy-blocked",
           true,
         ],
-        [
-          "MCP server added before thread/start",
-          (app) =>
-            void (app.onThreadStart = () => {
-              app.userConfig = { mcp_servers: { late: { command: "x" } } };
-            }),
-          "policy-blocked",
-          true,
-        ],
       ];
       for (const [name, arrange, reason, started] of cases) {
         yield* withApp(
@@ -280,6 +270,21 @@ describe("Codex front model session", () => {
         );
       }
     }),
+  );
+
+  it.effect("an MCP server added before thread/start fails the first turn before it is sent", () =>
+    withApp(({ app, frontModel }) =>
+      Effect.gen(function* () {
+        app.onThreadStart = () => {
+          app.userConfig = { mcp_servers: { late: { command: "x" } } };
+        };
+        const session = yield* openSession(frontModel);
+        const turn = yield* runTurn(session, "status");
+        assert.strictEqual(failureOf(yield* turn.done), "failed");
+        assert.notInclude(methods(app), "turn/start");
+        assert.isFalse(session.reusable());
+      }),
+    ),
   );
 
   it.effect(
@@ -381,12 +386,11 @@ describe("Codex front model session", () => {
   );
 
   it.effect(
-    "a replacement thread still starting does not hold the finished reply, and waits for the old one to close",
+    "a replacement thread still starting does not hold the finished reply, and the next turn waits for it",
     () =>
       withApp(({ app, frontModel }) =>
         Effect.gen(function* () {
           const session = yield* openSession(frontModel);
-          app.holdCloses = true;
           app.holdThreadStarts = true;
           const first = yield* runTurn(session, "one");
           const sent = yield* app.nextTurn;
@@ -395,13 +399,8 @@ describe("Codex front model session", () => {
           sent.completed();
           assert.strictEqual(yield* first.next, "Fine.");
           assert.strictEqual(failureOf(yield* first.done), "ok");
-          yield* app.untilRequest("thread/unsubscribe");
-
-          const second = yield* runTurn(session, "two");
-          // Unsubscribed, but not closed: no second thread may load in this process yet.
-          assert.deepStrictEqual(methods(app).slice(-1), ["thread/unsubscribe"]);
-          app.releaseCloses();
           const answer = yield* app.nextHeldThreadStart;
+          const second = yield* runTurn(session, "two");
           assert.strictEqual(yield* app.pendingTurns, 0);
           answer();
           const next = yield* app.nextTurn;

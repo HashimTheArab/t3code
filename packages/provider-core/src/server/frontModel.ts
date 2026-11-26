@@ -21,7 +21,7 @@ export class FrontModelError extends Schema.TaggedError<FrontModelError>()("Fron
 }) {}
 
 // What a front-model CLI needs to start, sign in and reach the network. Nothing here configures it.
-export const FRONT_MODEL_PROCESS_VARIABLES = [
+const FRONT_MODEL_PROCESS_VARIABLES = [
   "PATH",
   "HOME",
   "USER",
@@ -55,6 +55,19 @@ export const FRONT_MODEL_PROCESS_VARIABLES = [
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
 ] as const;
+
+/** The defined values of those variables and of `extra`, and nothing else from `env`. */
+export const pickFrontModelProcessEnv = (
+  env: NodeJS.ProcessEnv,
+  extra: ReadonlyArray<string> = [],
+): Record<string, string> => {
+  const picked: Record<string, string> = {};
+  for (const name of [...FRONT_MODEL_PROCESS_VARIABLES, ...extra]) {
+    const value = env[name];
+    if (value !== undefined) picked[name] = value;
+  }
+  return picked;
+};
 
 /** A provider instance's own model as a voice front model, on the user's sign-in. */
 export interface ProviderFrontModel {

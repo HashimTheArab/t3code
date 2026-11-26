@@ -76,8 +76,6 @@ export const makeFakeCodexAppServer = Effect.fn("test.makeFakeCodexAppServer")(f
   const spawns = yield* Queue.unbounded<FakeCodexChild>();
   const turns = yield* Queue.unbounded<FakeCodexTurn>();
   const heldThreadStarts = yield* Queue.unbounded<() => void>();
-  const requestLog = yield* Queue.unbounded<string>();
-  const heldCloses: Array<() => void> = [];
   let threads = 0;
 
   const spawner = ChildProcessSpawner.make((command) =>
@@ -122,7 +120,6 @@ export const makeFakeCodexAppServer = Effect.fn("test.makeFakeCodexAppServer")(f
         const params = frame.params;
         if (id === undefined || frame.method === undefined) return;
         child.requests.push({ method, params });
-        Queue.offerUnsafe(requestLog, method);
         switch (method) {
           case "initialize":
             return respond(id, {
@@ -143,6 +140,12 @@ export const makeFakeCodexAppServer = Effect.fn("test.makeFakeCodexAppServer")(f
             const threadId = `codex-thread-${++threads}`;
             const start = params as Json;
             const answer = () => {
+              // Codex starts every configured server the thread's config does not disable.
+              const disabled = (start.config as Json | undefined)?.mcp_servers as Json | undefined;
+              for (const name of Object.keys((app.userConfig.mcp_servers as Json) ?? {})) {
+                if ((disabled?.[name] as Json | undefined)?.enabled !== false)
+                  child.notify("mcpServer/startupStatus/updated", { name, status: "starting" });
+              }
               child.threads.push(threadId);
               respond(id, {
                 thread: { id: threadId, ephemeral: start.ephemeral, turns: [] },
@@ -163,11 +166,7 @@ export const makeFakeCodexAppServer = Effect.fn("test.makeFakeCodexAppServer")(f
           }
           case "thread/unsubscribe": {
             respond(id, { status: "unsubscribed" });
-            const threadId = (params as Json).threadId;
-            const close = () => child.notify("thread/closed", { threadId } as Json);
-            if (app.holdCloses) heldCloses.push(close);
-            else close();
-            return;
+            return child.notify("thread/closed", { threadId: (params as Json).threadId } as Json);
           }
           case "turn/start": {
             const start = params as Json;
@@ -248,16 +247,7 @@ export const makeFakeCodexAppServer = Effect.fn("test.makeFakeCodexAppServer")(f
     holdThreadStarts: false,
     /** The answer of the next held `thread/start`. */
     nextHeldThreadStart: Queue.take(heldThreadStarts),
-    holdCloses: false,
-    releaseCloses: () => {
-      for (const close of heldCloses.splice(0)) close();
-    },
     holdTurnStarts: false,
-    /** Waits until a request for `method` arrives, consuming the log up to it. */
-    untilRequest: (method: string): Effect.Effect<void> =>
-      Queue.take(requestLog).pipe(
-        Effect.flatMap((seen) => (seen === method ? Effect.void : app.untilRequest(method))),
-      ),
     nextSpawn: Queue.take(spawns),
     nextTurn: Queue.take(turns),
     pendingTurns: Queue.size(turns),
