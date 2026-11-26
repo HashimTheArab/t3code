@@ -135,8 +135,8 @@ thread ends it too, and the agent keeps working in text.
   **Read more** reads the rest. Choose the voice, **Captions only**, and the speaking rate
   in the same settings. **Stop audio**, or holding the dictation shortcut and talking,
   interrupts it. With **On headphones**, just talking interrupts it.
-- **Phonon (local, English)** is a natural English voice that runs in the page, offline once
-  downloaded. Its row in the same settings downloads it (about 62 MB) to the environment and
+- **Phonon (local, English)** is a natural English voice that runs in the page on this
+  device. Its row in the same settings downloads it (about 62 MB) to the environment and
   then keeps a copy on this device; **Remove** deletes this device's copy. With **Automatic**
   chosen, English replies use it. Other languages, a device that cannot keep up (**Retry**
   measures again), or a failure switch replies to a device voice, and the strip says why.
