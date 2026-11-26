@@ -1115,7 +1115,7 @@ const make = Effect.gen(function* () {
     if (!session) return undefined;
     yield* prepareTurn;
     const streamScope = yield* Effect.scope;
-    const endpointer = createEndpointer({ provisional });
+    const endpointer = createEndpointer();
     const received: Float32Array[] = [];
     let byteLength = 0;
     let scored = 0; // samples Silero has scored; Smart Turn judges only these
@@ -1149,9 +1149,20 @@ const make = Effect.gen(function* () {
       (previous ? Effect.asVoid(Fiber.await(previous.fiber)) : Effect.void).pipe(
         Effect.andThen(transcribeRange(end)),
       );
-    const finishedPause = (pause: number) => (probability: number) => {
+    const applyVerdict = (pause: number) => (probability: number) => {
       if (probability <= SMART_TURN_UNFINISHED) endpointer.extend(pause);
-      if (probability >= SMART_TURN_FINISHED) endpointer.endEarly(pause);
+      if (provisional && probability >= SMART_TURN_FINISHED) endpointer.endEarly(pause);
+    };
+    const judge = (end: number) => {
+      const worker = turn;
+      const pause = worker ? endpointer.askTurn() : undefined;
+      return worker && pause !== undefined
+        ? judgePause(
+            worker,
+            copyReceived(Math.max(0, end - SMART_TURN_SAMPLES), end),
+            applyVerdict(pause),
+          )
+        : Effect.void;
     };
     const stream: EndpointingStream = {
       feed: Effect.fnUntraced(function* (bytes) {
@@ -1189,14 +1200,7 @@ const make = Effect.gen(function* () {
             scored += VAD_FRAME_SAMPLES;
             if (held !== undefined && endpointer.held === undefined && !endpointer.done)
               yield* Metrics.increment(Metrics.voiceFalseCutoffs, { merged: "true" });
-            const worker = turn;
-            const pause = worker ? endpointer.askTurn() : undefined;
-            if (worker && pause !== undefined)
-              yield* judgePause(
-                worker,
-                copyReceived(Math.max(0, scored - SMART_TURN_SAMPLES), scored),
-                finishedPause(pause),
-              );
+            yield* judge(scored);
           }
         } else events.push(...endpointer.push(probabilities.value));
         for (const event of events) {
@@ -1207,14 +1211,7 @@ const make = Effect.gen(function* () {
         if (held !== undefined && !transcribe && prefetch?.end !== held) {
           prefetch = { end: held, fiber: yield* Effect.forkIn(after(prefetch, held), streamScope) };
         }
-        const worker = turn;
-        const pause = !provisional && worker ? endpointer.askTurn() : undefined;
-        if (worker && pause !== undefined)
-          yield* judgePause(
-            worker,
-            copyReceived(Math.max(0, byteLength / 4 - SMART_TURN_SAMPLES), byteLength / 4),
-            finishedPause(pause),
-          ).pipe(Effect.forkIn(streamScope));
+        if (!provisional) yield* judge(byteLength / 4).pipe(Effect.forkIn(streamScope));
         return events;
       }),
       finish: (endSample) =>

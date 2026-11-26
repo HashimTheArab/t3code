@@ -1611,6 +1611,24 @@ it.live.each([
     ),
 );
 
+it.live("a stream without endpointing ignores its session and hands nothing off", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const principal = yield* route.pair;
+      const voice = yield* route.voice.open(principal.sessionId);
+      const a = route.connect(yield* principal.url, false, undefined, {
+        sessionId: voice.sessionId,
+        utteranceId: "u1",
+      });
+      expect(yield* wait(a.next())).toEqual({ type: "ready" });
+      a.socket.send(finish);
+      expect(yield* wait(a.next())).toEqual({ type: "finished", text: "hello" });
+      const calls = yield* takeAll(route.voice.fake.calls);
+      expect(calls.map((call) => call.type)).not.toContain("turn");
+    }),
+  ),
+);
+
 /** A bound stream with Smart Turn loaded and its first `speech` scored. */
 const boundWithTurn = (
   route: Parameters<Parameters<typeof withRoute>[0]>[0],

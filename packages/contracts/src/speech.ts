@@ -384,6 +384,9 @@ export const SpeechStreamText = Schema.Struct({
 });
 export type SpeechStreamText = typeof SpeechStreamText.Type;
 
+// Whether a bound stream's transcript started its session's engine turn.
+export const SpeechStreamTurn = Schema.Literals(["started", "filtered", "refused"]);
+
 export const SpeechStreamEvent = Schema.Union([
   // `endpointing` answers a start that asked for it, and `start.cloud` is honoured only with it;
   // absent means off.
@@ -414,7 +417,7 @@ export const SpeechStreamEvent = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("finished"),
     text: Schema.String,
-    turn: Schema.optionalKey(Schema.Literals(["started", "filtered", "refused"])),
+    turn: Schema.optionalKey(SpeechStreamTurn),
   }),
   Schema.Struct({
     type: Schema.Literal("error"),

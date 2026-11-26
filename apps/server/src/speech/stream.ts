@@ -62,9 +62,11 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   let endpointed = false;
   // A cloud utterance uploads only on the client's consent-checked `finish`, never at the endpoint.
   let cloudStream = false;
-  let binding: NonNullable<StartCommand["session"]> | undefined;
+  let binding:
+    | (NonNullable<StartCommand["session"]> & { readonly voice: NonNullable<typeof voice> })
+    | undefined;
   let held: number | undefined; // the last provisional endpoint's endSample
-  let cut: number | undefined; // the final endpoint's capture sample, when it was that provisional one
+  let provisionalAt: number | undefined; // capture sample of a final endpoint that was provisional first
   // Transcribes the utterance after an endpoint while the processor keeps acknowledging audio.
   let terminal: Fiber.Fiber<unknown, unknown> | undefined;
   let ended = false;
@@ -85,13 +87,14 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
     end({ type: "error", message, ...(code ? { code } : {}) }, 1008);
   // Every transcript a bound stream reports goes through the session's screened admission first.
   const finished = Effect.fn("speech.finished")(function* (text: string) {
-    if (ended || !binding || !voice) return yield* end({ type: "finished", text });
+    if (ended || !binding) return yield* end({ type: "finished", text });
+    const { voice } = binding;
     const turn = yield* Effect.uninterruptible(
       voice.sessions.admit(voice.principal, binding.sessionId, {
         utteranceId: binding.utteranceId,
         transcript: text,
         language: binding.language,
-        cut,
+        provisionalAt,
       }),
     );
     yield* end({ type: "finished", text, turn });
@@ -149,15 +152,11 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
         const command = yield* decodeCommand(data);
         if (command.type === "start") {
           if (stream || conversation) return yield* fail("Speech stream already started.");
-          if (command.session && !command.endpointing)
-            return yield* fail("Invalid speech stream command.");
           if (command.endpointing) {
             const { options, cloud: vendor, session } = command;
             const bound =
-              session &&
-              voice &&
-              (yield* voice.sessions.bind(voice.principal, session.sessionId, session.utteranceId))
-                ? session
+              session && voice && (yield* voice.sessions.bind(voice.principal, session.sessionId))
+                ? { ...session, voice }
                 : undefined;
             const started = yield* speech
               .startEndpointingStream(
@@ -201,11 +200,12 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
             if (event.type === "endpoint") {
               final = !event.provisional;
               if (event.provisional) held = event.endSample;
-              else if (binding && held === event.endSample) cut = binding.captureSample + held;
+              else if (binding && held === event.endSample)
+                provisionalAt = binding.captureSample + held;
             }
-            if (event.type === "speech-start" && binding && voice)
-              yield* voice.sessions.onset(
-                voice.principal,
+            if (event.type === "speech-start" && binding)
+              yield* binding.voice.sessions.onset(
+                binding.voice.principal,
                 binding.sessionId,
                 binding.captureSample + event.startSample,
               );

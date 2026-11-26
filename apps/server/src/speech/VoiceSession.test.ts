@@ -115,8 +115,8 @@ const admit = (
   sessionId: string,
   utteranceId: string,
   transcript: string,
-  cut?: number,
-) => service.admit(alice, sessionId, { utteranceId, transcript, language: english, cut });
+  provisionalAt?: number,
+) => service.admit(alice, sessionId, { utteranceId, transcript, language: english, provisionalAt });
 
 it.effect("a turn streams its reply and forwards one delegate for its utterance", () =>
   Effect.gen(function* () {
@@ -587,10 +587,10 @@ it.effect(
       const service = yield* serviceWith(fake.engine, realtime.engine);
       const session = yield* openSession(service);
       const audio = yield* openSession(service, { thread: "thread-b", engine: "realtime" });
-      assert.isTrue(yield* service.bind(alice, session.sessionId, "u1"));
-      assert.isFalse(yield* service.bind(bob, session.sessionId, "u1"));
-      assert.isFalse(yield* service.bind(alice, "missing", "u1"));
-      assert.isFalse(yield* service.bind(alice, audio.sessionId, "u1"));
+      assert.isTrue(yield* service.bind(alice, session.sessionId));
+      assert.isFalse(yield* service.bind(bob, session.sessionId));
+      assert.isFalse(yield* service.bind(alice, "missing"));
+      assert.isFalse(yield* service.bind(alice, audio.sessionId));
 
       for (const transcript of ["cancel", " /Cancel!", "Thanks for watching.", "♪ ♪"]) {
         assert.strictEqual(yield* admit(service, session.sessionId, "u1", transcript), "filtered");
@@ -611,11 +611,10 @@ it.effect(
         utteranceId: "u1",
         transcript: "run the tests",
       });
-      assert.isFalse(yield* service.bind(alice, session.sessionId, "u1"));
       assert.strictEqual(yield* admit(service, session.sessionId, "u1", "again"), "refused");
 
       yield* session.send({ type: "end" });
-      assert.isFalse(yield* service.bind(alice, session.sessionId, "u2"));
+      assert.isFalse(yield* service.bind(alice, session.sessionId));
       assert.strictEqual(yield* admit(service, session.sessionId, "u2", "hello"), "refused");
     }).pipe(Effect.scoped),
 );
@@ -639,7 +638,7 @@ it.effect("onset wakes the engine and counts speech resumed within 1 s of a prov
       yield* service.onset(alice, session.sessionId, onsetAt);
       assert.strictEqual(yield* unmerged, counted);
     }
-    // Each cut is measured once, and a standby drops it because the capture clock restarts.
+    // Each provisional endpoint is measured once, and a standby drops it because the capture clock restarts.
     yield* service.onset(alice, session.sessionId, 16_100);
     yield* admit(service, session.sessionId, "u9", "cancel", 16_000);
     yield* session.send({ type: "standby" });

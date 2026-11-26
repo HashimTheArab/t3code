@@ -339,7 +339,7 @@ export function isTranscriptionHallucination(
   return languages.some((code) => HALLUCINATIONS.get(code)?.has(phrase) === true);
 }
 
-type TranscriptDrop = "empty" | "cancel-phrase" | "hallucination";
+export type TranscriptDrop = "empty" | "cancel-phrase" | "hallucination";
 
 /**
  * The transcript as it is sent, without leading slashes so speech never runs a command, and why

@@ -1,5 +1,5 @@
 import type { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
-import { screenTranscript } from "@t3tools/shared/voicePhrases";
+import { screenTranscript, type TranscriptDrop } from "@t3tools/shared/voicePhrases";
 import * as Schema from "effect/Schema";
 
 import type {
@@ -112,7 +112,7 @@ export interface Utterance {
 export type ConversationGateReason = "request" | "playback" | ConversationSuspension;
 /** Capture closes while one holds and reopens when it lifts, with no Resume. */
 export type ConversationSuspension = "editing" | "background";
-export type UtteranceDropReason = "empty" | "cancel-phrase" | "hallucination" | "too-short";
+export type UtteranceDropReason = TranscriptDrop | "too-short";
 
 export type ConversationStandbyReason = "idle" | "presence";
 export type ConversationPauseReason =

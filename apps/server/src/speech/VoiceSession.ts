@@ -2,6 +2,7 @@ import {
   type AuthSessionId,
   SPEECH_SAMPLE_RATE,
   SPOKEN_HEARD_MAX_CHARS,
+  type SpeechStreamTurn,
   type ThreadId,
   type VoiceSessionClientMessage,
   VoiceSessionError,
@@ -47,14 +48,10 @@ export class VoiceSessionService extends Context.Service<
       sessionId: string,
       message: VoiceSessionClientMessage,
     ) => Effect.Effect<void, VoiceSessionError>;
-    /** Whether a speech stream may hand this utterance to the session; a check, not a claim. */
-    readonly bind: (
-      principal: AuthSessionId,
-      sessionId: string,
-      utteranceId: string,
-    ) => Effect.Effect<boolean>;
+    /** Whether a speech stream may hand transcripts to the session; a check, not a claim. */
+    readonly bind: (principal: AuthSessionId, sessionId: string) => Effect.Effect<boolean>;
     /**
-     * Screens a bound stream's transcript and starts its turn after a `heard` event. `cut` is the
+     * Screens a bound stream's transcript and starts its turn after a `heard` event. `provisionalAt` is the
      * capture sample of the provisional endpoint that ended it, if one did.
      */
     readonly admit: (
@@ -64,9 +61,9 @@ export class VoiceSessionService extends Context.Service<
         readonly utteranceId: string;
         readonly transcript: string;
         readonly language: TranscriptLanguage;
-        readonly cut?: number | undefined;
+        readonly provisionalAt?: number | undefined;
       },
-    ) => Effect.Effect<"started" | "filtered" | "refused">;
+    ) => Effect.Effect<typeof SpeechStreamTurn.Type>;
     /** Speech began on a bound stream at this capture sample: the engine wakes. */
     readonly onset: (
       principal: AuthSessionId,
@@ -99,7 +96,7 @@ interface Session {
   readonly used: Set<string>; // every utterance id this session claimed: ids are single-use
   turn: Turn | null; // the latest engine turn: busy until its reply.end, and what an interrupt names
   grace: Fiber.Fiber<void> | null;
-  cut: number | undefined; // capture sample of the last turn's provisional endpoint
+  provisionalAt: number | undefined; // capture sample of the last turn's provisional endpoint
 }
 
 const refuse = (code: VoiceSessionError["code"]) => new VoiceSessionError({ code });
@@ -249,7 +246,7 @@ const make = Effect.gen(function* () {
       used: new Set(),
       turn: null,
       grace: null,
-      cut: undefined,
+      provisionalAt: undefined,
     };
     // The first finalizer runs last, so the reservation counts until the engine has closed.
     yield* Effect.acquireRelease(reserve(session), () =>
@@ -329,13 +326,12 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const bind: VoiceSessionService["Service"]["bind"] = (principal, sessionId, utteranceId) =>
+  const bind: VoiceSessionService["Service"]["bind"] = (principal, sessionId) =>
     Effect.sync(() => {
       const found = find(principal, sessionId);
       return (
         found !== undefined &&
-        engines.get(found.session.engineId)?.capabilities.input === "transcript" &&
-        !found.session.used.has(utteranceId)
+        engines.get(found.session.engineId)?.capabilities.input === "transcript"
       );
     });
 
@@ -349,7 +345,7 @@ const make = Effect.gen(function* () {
       yield* Effect.logInfo("voice transcript refused", { code: "unknown-session" });
       return "refused" as const;
     }
-    found.session.cut = input.cut;
+    found.session.provisionalAt = input.provisionalAt;
     const { text, drop } = screenTranscript(input.transcript, input.language);
     if (drop !== null) return "filtered" as const;
     if (text.length > SPOKEN_HEARD_MAX_CHARS) {
@@ -375,8 +371,8 @@ const make = Effect.gen(function* () {
     const found = find(principal, sessionId);
     if (found === undefined) return;
     const { session, engine } = found;
-    const since = session.cut === undefined ? -1 : captureSample - session.cut;
-    session.cut = undefined;
+    const since = session.provisionalAt === undefined ? -1 : captureSample - session.provisionalAt;
+    session.provisionalAt = undefined;
     if (since >= 0 && since <= SPEECH_SAMPLE_RATE)
       yield* Metrics.increment(Metrics.voiceFalseCutoffs, { merged: "false" });
     yield* engine.prewarm.pipe(
@@ -421,7 +417,7 @@ const make = Effect.gen(function* () {
       }
       case "standby":
         // A reopened capture restarts its clock.
-        session.cut = undefined;
+        session.provisionalAt = undefined;
         if (session.grace !== null) return;
         session.grace = yield* Effect.forkIn(
           Effect.sleep(VOICE_ENGINE_GRACE).pipe(Effect.andThen(close(session, "idle"))),

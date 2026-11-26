@@ -22,13 +22,9 @@ const HOLD_FRAMES = 9;
 const END_PAD_SAMPLES = 3200;
 const NO_SPEECH_FRAMES = 47;
 
-/**
- * Turns in-order Silero frame probabilities into utterance events; emits nothing after endpoint or no-speech.
- * A direct stream's verdicts land between pushes and only extend a pause. A provisional stream's
- * `endEarly` ends one at 9 silent frames, provisionally: speech in the next 9 scored frames
- * continues the utterance, and only a silent 9th frame makes the endpoint final.
- */
-export function createEndpointer({ provisional = false }: { readonly provisional?: boolean } = {}) {
+// Turns in-order Silero frame probabilities into utterance events; nothing after endpoint or no-speech.
+// `endEarly` ends a pause provisionally, and speech within the hold continues the utterance.
+export function createEndpointer() {
   let frame = 0;
   let done = false;
   let candidate: number[] | undefined; // positive frame indices; the first is the onset
@@ -125,9 +121,9 @@ export function createEndpointer({ provisional = false }: { readonly provisional
     extend(pause: number) {
       if (!done && speech?.silentFrom === pause) speech.extendedPause = pause;
     },
-    /** Ends that pause provisionally; only a provisional endpointer takes it. */
+    /** Ends that pause provisionally; ignored once speech resumed or the turn ended. */
     endEarly(pause: number) {
-      if (provisional && !done && speech?.silentFrom === pause) speech.earlyPause = pause;
+      if (!done && speech?.silentFrom === pause) speech.earlyPause = pause;
     },
   };
 }
