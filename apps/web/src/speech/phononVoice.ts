@@ -453,3 +453,6 @@ export const phonon: PhononVoice = createPhononVoice({
   cacheName: "t3code-voice-files-v1",
   lockName: "t3code:voice-phonon",
 });
+
+// Read once at load so a conversation can tell, inside its start gesture, whether a copy is here.
+if (phononRunnable()) void phonon.refresh();

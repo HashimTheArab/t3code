@@ -423,20 +423,19 @@ function openSession(input: SessionInput) {
   const automatic = () =>
     getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_AUTOMATIC;
   const device = createDeviceSpeechOutput(() => recordMarks([markNow("first-audio")]));
+  // Only a copy this page knows is complete changes the output, so without one nothing differs.
+  const phononOnDevice = () => phonon.device().stored === PHONON_VOICE.files.length;
   const local =
-    automatic() && phononRunnable() && phononSpeaks(agentVoice())
+    automatic() && phononRunnable() && phononSpeaks(agentVoice()) && phononOnDevice()
       ? phonon.open(abort.signal)
       : null;
   let output: SpeechOutput = device;
   if (local === null) {
     loadDeviceNotice();
     // A downloaded Phonon that stays silent for this language says why.
-    if (automatic() && phononRunnable()) {
-      void phonon.refresh().then((stored) => {
-        if (ended || stored < PHONON_VOICE.files.length) return;
-        notices.phonon = phononNotEnglishReason();
-        showNotice();
-      });
+    if (automatic() && phononOnDevice() && !phononSpeaks(agentVoice())) {
+      notices.phonon = phononNotEnglishReason();
+      showNotice();
     }
   } else {
     local.ready.catch(phononFailure);

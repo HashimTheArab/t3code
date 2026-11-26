@@ -52,6 +52,7 @@ import { render, stubGlobal } from "../../test/render";
 import { devVoiceConversation, useVoiceConversationActive } from "./useVoiceConversation";
 import { chooseAudioDestination } from "./voiceConsent";
 import { PHONON_VOICE } from "@t3tools/shared/speech";
+import { phonon } from "./phononVoice";
 
 // The socket and the devices are the only fake layers; see test/appScenarios.renders.tsx.
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
@@ -893,7 +894,8 @@ async function storePhonon(resources: DisposableStack) {
   for (const file of PHONON_VOICE.files) {
     await cache.put(`https://t3code-voice.invalid/${file.sha256}`, new Response("stand-in"));
   }
-  resources.defer(() => void caches.delete("t3code-voice-files-v1"));
+  resources.defer(() => void caches.delete("t3code-voice-files-v1").then(phonon.refresh));
+  await phonon.refresh(); // as Settings or the page's load would
   const workers: unknown[] = [];
   resources.use(
     stubGlobal(
