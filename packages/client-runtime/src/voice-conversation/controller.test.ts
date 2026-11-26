@@ -147,6 +147,8 @@ interface FakeLink {
   ready(): void;
   /** The server let the thread go. */
   release(): Promise<void>;
+  /** The stream failed, so `done` rejects. */
+  lose(): Promise<void>;
 }
 
 // Fakes the voice session RPC at the engine boundary.
@@ -185,6 +187,10 @@ function fakeEngine() {
         async release() {
           done.resolve();
           await done.promise;
+        },
+        async lose() {
+          done.reject(new Error("stream lost"));
+          await done.promise.catch(() => undefined);
         },
       };
       links.push(link);
@@ -2163,6 +2169,124 @@ describe("front model", () => {
     expect(h.submits).toEqual([]);
     expect(e.logged).toEqual(["voice delegate refused: u1"]);
     expect(h.items()).toEqual(rows);
+  });
+
+  it("with headphones, speech confirmed over the first clause cancels its held delegate", async () => {
+    const { h, e, link } = await engaged();
+    h.controller.headphones(true);
+    link.emit(delta("Let me pass that on."));
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    h.pass(100);
+    const onset = h.onset()!;
+    onset.streams[0]!.resolve("ok");
+    onset.events.speechStart("server");
+
+    expect(h.sounds[0]!.signal.aborted).toBe(true);
+    expect(h.submits).toEqual([]);
+    expect(h.items()).toEqual([["run the tests", "unsent", "front-model"]]);
+    expect(await e.sent(link, "interrupt")).toEqual({
+      type: "interrupt",
+      replyId: "r1",
+      heardChars: 0,
+    });
+  });
+
+  it("speech still transcribing when the front model fails is offered back, never relayed", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    link.ready();
+    const utterance = h.speak();
+    link.emit({ type: "closed", reason: "engine-closed" });
+    await h.finish(utterance, "push main");
+
+    expect(h.submits).toEqual([]);
+    expect(e.ofType(link, "utterance")).toEqual([]);
+    expect(h.items()).toEqual([["push main", "unsent", "front-model"]]);
+  });
+
+  it("a send that fails while the next utterance awaits its delegate withholds that delegate", async () => {
+    const { h, e, link } = await engaged();
+    h.controller.headphones(true);
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    expect(h.texts()).toEqual(["run the tests"]);
+    await h.say("and push main");
+    await e.sent(link, "utterance", 2);
+
+    await h.settle(0, { kind: "unsent", reason: { kind: "failed" } });
+    link.emit(delta("Pushing main.", "u2", "r2"));
+    link.emit(verbatim("u2", "d2"));
+    link.emit(replyEnd("u2", undefined, "r2"));
+    h.pass(1_500);
+
+    expect(h.texts()).toEqual(["run the tests"]);
+    expect(h.items()).toEqual([
+      ["run the tests", "unsent", "failed"],
+      ["and push main", "unsent", "preceding-unsent"],
+    ]);
+    expect(await h.drain()).toEqual([UNSENT]);
+  });
+
+  it("a rewrite preview closes capture at once, even with nothing to play", async () => {
+    const { h, link } = await engaged();
+    h.controller.speech.voiceOff(true);
+    expect(h.gateOpen()).toBe(true);
+    link.emit(delta("Here is what I'd send."));
+    link.emit(rewrite("Rename foo to bar"));
+    link.emit(replyEnd());
+
+    expect(h.state().frontModel?.preview?.text).toBe("Rename foo to bar");
+    expect(h.gateOpen()).toBe(false);
+    h.controller.frontModel.discard("u1");
+    expect(h.gateOpen()).toBe(true);
+  });
+
+  it("a session whose stream fails fails the front model, and Retry opens the next", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const first = await e.link(0);
+    await first.lose();
+    expect(h.state().frontModel).toMatchObject({ mode: "failed", link: null });
+
+    h.controller.frontModel.use(true);
+    expect(e.links).toHaveLength(2);
+  });
+
+  it("capture closing for any reason puts the session on standby, even one ready only after", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e, prompt: true });
+    const link = await e.link(0);
+    await h.deny();
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-lost" });
+    link.ready();
+    expect(await e.sent(link, "standby")).toEqual({ type: "standby" });
+
+    h.capture.prompt = false;
+    await h.controller.resume();
+    expect(await e.sent(link, "resume")).toEqual({ type: "resume" });
+    h.pass(1_500);
+    h.capture.silent = true;
+    h.pass(2_000);
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-lost" });
+    await e.sent(link, "standby", 2);
+    expect(link.sent.map((message) => message.type)).toEqual(["standby", "resume", "standby"]);
+  });
+
+  it("an utterance whose session never becomes ready fails after 4 s and is offered back", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    await h.say("run the tests");
+    h.pass(3_999);
+    expect(h.state().frontModel?.mode).toBe("on");
+
+    h.pass(1);
+    expect(h.state().frontModel).toMatchObject({ mode: "failed", link: "releasing" });
+    expect(link.ends).toBe(1);
+    expect(await h.drain()).toEqual([FAILED, UNSENT]);
+    expect(h.items()).toEqual([["run the tests", "unsent", "front-model"]]);
   });
 
   it("a lost connection ends the session, and only Resume opens the next", async () => {

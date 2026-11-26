@@ -173,13 +173,14 @@ export function createFrontModel(host: FrontModelHost) {
     };
     opened = created;
     link = created;
-    void session.done.then(() => {
+    const gone = () => {
       if (link !== created) return;
       link = null;
       // Only our own end or an idle close is expected; a refused start or lost stream fails.
       if (created.status !== "releasing") fail();
       host.changed();
-    });
+    };
+    session.done.then(gone, gone);
   }
 
   // Rebuilt whole from the thread; a passing clock alone is no change.
@@ -200,7 +201,8 @@ export function createFrontModel(host: FrontModelHost) {
       text,
       messageId: host.ids().messageId,
       withheld: reason,
-      onFailed: correct,
+      // The failed send it followed already played its correction.
+      ...(reason.kind === "preceding-unsent" ? {} : { onFailed: correct }),
       submit: () => Promise.resolve({ kind: "unsent", reason }),
     });
   }
@@ -348,6 +350,8 @@ export function createFrontModel(host: FrontModelHost) {
     switch (event.type) {
       case "ready":
         source.status = "ready";
+        // Capture closed while it opened: the server's grace timer starts now.
+        if (!host.capturing()) send(source, { type: "standby" }).catch(() => undefined);
         break;
       case "reply.delta":
         if (entry === null) break;
@@ -418,17 +422,11 @@ export function createFrontModel(host: FrontModelHost) {
       () => {
         if (turn !== entry || entry.cut || entry.link !== live) return;
         // Released behind an earlier turn's refused cut: the next session takes it.
-        if (live.status === "releasing") {
-          entry.link = null;
-          entry.stopFirstText();
-        } else fail();
+        if (live.status === "releasing") entry.link = null;
+        else fail();
         host.changed();
       },
     );
-    entry.stopFirstText = host.timer(FIRST_TEXT_MS, () => {
-      if (turn === entry && entry.firstDelta === undefined && !entry.ended) fail();
-      host.changed();
-    });
   }
 
   function stepOnce() {
@@ -457,8 +455,8 @@ export function createFrontModel(host: FrontModelHost) {
             : { id: turn.id, text: turn.preview, heard: turn.transcript },
       };
     },
-    /** Whether hand-offs go to the front model. */
-    active: () => mode === "on",
+    /** Whether hand-offs go to the front model rather than straight to the ledger. */
+    engaged: () => mode !== "direct",
     gate(): ReadonlyArray<"front-model" | "preview"> {
       if (mode === "failed") return ["front-model"];
       return turn?.preview == null ? [] : ["preview"];
@@ -482,10 +480,11 @@ export function createFrontModel(host: FrontModelHost) {
     /** A screened transcript for the front model; `sealedAt` is where its capture ended. */
     utterance(transcript: string, sealedAt: number) {
       if (turn !== null) cut(turn, { kind: "front-model" }, false);
-      if (transcript.length > SPOKEN_HEARD_MAX_CHARS)
+      // Failed: only Switch to direct relay sends speech verbatim.
+      if (mode === "failed" || transcript.length > SPOKEN_HEARD_MAX_CHARS)
         return addRow(transcript, { kind: "front-model" });
       reply = null;
-      turn = {
+      const entry: Turn = {
         id: `u${++nextId}`,
         transcript,
         sealedAt,
@@ -504,10 +503,20 @@ export function createFrontModel(host: FrontModelHost) {
         admitted: false,
         stopFirstText: () => {},
       };
+      turn = entry;
+      // From the hand-off, so a session that never becomes ready is bounded too.
+      entry.stopFirstText = host.timer(FIRST_TEXT_MS, () => {
+        if (turn === entry && entry.firstDelta === undefined && !entry.ended) fail();
+        host.changed();
+      });
     },
     /** Confirmed speech, a hold, Stop audio, Repeat or Read more over the awaited reply. */
     barge() {
       if (turn !== null) cut(turn, { kind: "front-model" }, false);
+    },
+    /** A send before the awaited utterance failed: it is offered back unless already admitted. */
+    preceded() {
+      if (turn !== null && !turn.admitted) cut(turn, { kind: "preceding-unsent" }, true);
     },
     /** Stop (`null`: nothing is offered back), a request, an edit or a lost connection. */
     abandon(row: SpokenRecoveryReason | null) {

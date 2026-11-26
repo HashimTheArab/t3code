@@ -411,6 +411,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
 
   function sync() {
     if (ended()) return;
+    frontModel?.step(); // first, so a preview it raises closes the gate below
     // Nothing plays over an open utterance, confirmed or not, so a reply never cuts one short.
     speech.hold(current !== null);
     if (speech.playing !== wasPlaying) {
@@ -436,7 +437,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       }
       if (open && current === null) capture.rearm();
     }
-    frontModel?.step();
     const isIdle = idle();
     if (isIdle && !stopIdle) {
       stopIdle = deps.timer(IDLE_STANDBY_MS, () => {
@@ -499,7 +499,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     transcript = { text, seq: (transcript?.seq ?? 0) + 1 };
     if (reason) show(reason);
     // Speech latched as withheld never reaches the front model, which could still send it.
-    else if (frontModel?.active() && entry.withheld === null)
+    else if (frontModel?.engaged() && entry.withheld === null)
       frontModel.utterance(text, entry.sealedAt);
     else {
       const ids = deps.ids();
@@ -549,9 +549,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       speechStart() {
         if (current !== entry) return;
         entry.heard = true;
+        // First: dropping a playing first clause would otherwise release its held delegate.
+        frontModel?.barge();
         // Only set in duplex: half-duplex capture is closed while anything plays.
         entry.bargeIn?.();
-        frontModel?.barge();
         emit();
       },
       endpoint({ endSample, voicedMs }) {
@@ -651,7 +652,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   // Standby, a lost microphone or End: closes capture and sends nothing still open.
   function shut(next: Phase) {
     if (!held() || next.kind === "ended") phase = next;
-    if (next.kind === "standby") frontModel?.standby();
+    frontModel?.standby();
     closeMic();
     dropCurrent();
     emit();
@@ -683,11 +684,15 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     },
   };
 
-  // Only the open utterance can follow a send that failed meanwhile; waiting ones the ledger marked.
+  // The open utterance and the front model's awaited one can follow a send that failed meanwhile;
+  // waiting ones the ledger marked.
   function ledgerChanged(settled: SpokenSettlement | null) {
     if (settled?.threadId === threadId) {
       if (settled.kind === "sent") speech.sent();
-      else if (current) current.withheld ??= { kind: "preceding-unsent" };
+      else {
+        if (current) current.withheld ??= { kind: "preceding-unsent" };
+        frontModel?.preceded();
+      }
     }
     sync();
   }
