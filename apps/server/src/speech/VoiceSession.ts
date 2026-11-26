@@ -54,6 +54,7 @@ interface Turn {
   spoke: boolean;
   ended: boolean;
   delegated: boolean;
+  cut: "applying" | "applied" | null; // busy while applying, so the next turn sees only heard words
 }
 
 interface Session {
@@ -122,16 +123,33 @@ const make = Effect.gen(function* () {
         : teardown(session, reason);
     });
 
-  // A session closing cancels the call; the caller then sees the session gone.
+  // The request or the session closing cancels the call; a session closing reports it gone.
   const inSession = (session: Session, call: Effect.Effect<void>) =>
-    Effect.forkIn(call, session.scope).pipe(
-      Effect.flatMap(Fiber.await),
+    Effect.uninterruptibleMask((restore) =>
+      Effect.forkIn(call, session.scope).pipe(
+        Effect.flatMap((fiber) =>
+          restore(Fiber.await(fiber)).pipe(Effect.onInterrupt(() => Fiber.interrupt(fiber))),
+        ),
+      ),
+    ).pipe(
       Effect.flatMap((exit) =>
         Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
           ? Effect.fail(refuse("unknown-session"))
           : exit,
       ),
     );
+
+  // Every event but `ready` and `closed`, after its filter; false once the backlog closed the session.
+  const enqueue = (session: Session, event: VoiceSessionEvent) =>
+    Effect.suspend(() => {
+      if (session.closing) return Effect.succeed(false);
+      if (Queue.sizeUnsafe(session.events) < VOICE_SESSION_BACKLOG)
+        return Queue.offer(session.events, event).pipe(Effect.as(true));
+      return Effect.logWarning("voice session backlog full", { engine: session.engineId }).pipe(
+        Effect.andThen(close(session, "backlog", true)),
+        Effect.as(false),
+      );
+    });
 
   const record = (
     session: Session,
@@ -149,10 +167,6 @@ const make = Effect.gen(function* () {
     event: VoiceEngine.VoiceEngineEvent,
   ) {
     if (session.closing) return;
-    if (Queue.sizeUnsafe(session.events) >= VOICE_SESSION_BACKLOG) {
-      yield* Effect.logWarning("voice session backlog full", { engine: session.engineId });
-      return yield* close(session, "backlog", true);
-    }
     const turn = session.turn;
     const current =
       turn !== null &&
@@ -180,7 +194,7 @@ const make = Effect.gen(function* () {
         yield* record(session, Metrics.voiceTurnEngineReply, now - turn.startedAt);
       }
     }
-    yield* Queue.offer(session.events, event);
+    yield* enqueue(session, event);
   });
 
   const startSession = Effect.fn("VoiceSession.open")(function* (
@@ -257,7 +271,9 @@ const make = Effect.gen(function* () {
         const { utteranceId, transcript } = message;
         if (session.used.has(utteranceId)) return yield* refuse("utterance-claimed");
         // Refused before the claim, so a busy refusal neither grows `used` nor burns the id.
-        if (session.turn !== null && !session.turn.ended) return yield* refuse("turn-busy");
+        const busy = session.turn;
+        if (busy !== null && (!busy.ended || busy.cut === "applying"))
+          return yield* refuse("turn-busy");
         session.used.add(utteranceId);
         session.turn = {
           utteranceId,
@@ -266,6 +282,7 @@ const make = Effect.gen(function* () {
           spoke: false,
           ended: false,
           delegated: false,
+          cut: null,
         };
         // Forked, so the send resolves on admission and closing the session cancels the call.
         return yield* engine.turn({ utteranceId, transcript }).pipe(
@@ -275,11 +292,7 @@ const make = Effect.gen(function* () {
                 Effect.suspend(() => {
                   if (session.turn?.utteranceId !== utteranceId) return Effect.void;
                   session.turn = null;
-                  return Queue.offer(session.events, {
-                    type: "error",
-                    code: "turn-failed",
-                    utteranceId,
-                  });
+                  return enqueue(session, { type: "error", code: "turn-failed", utteranceId });
                 }),
               ),
             ),
@@ -290,12 +303,23 @@ const make = Effect.gen(function* () {
       }
       case "interrupt": {
         const turn = session.turn;
-        if (turn === null || turn.replyId !== message.replyId) return yield* refuse("not-current");
-        // A cut reply is over for the client: the rest of it is dropped and the next turn admitted.
+        if (turn === null || turn.replyId !== message.replyId || turn.cut !== null)
+          return yield* refuse("not-current");
+        // The rest of a cut reply is dropped. A cut that fails or is cancelled leaves the engine's
+        // history unknown, so the session closes and the client reopens with its own.
         turn.ended = true;
+        turn.cut = "applying";
         return yield* inSession(
           session,
           engine.interrupt({ replyId: message.replyId, heardChars: message.heardChars }),
+        ).pipe(
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.sync(() => {
+                  turn.cut = "applied";
+                })
+              : close(session, "engine-closed"),
+          ),
         );
       }
       case "standby":
