@@ -70,11 +70,12 @@ const decodeRow = Schema.decodeUnknownSync(
   ),
 );
 
-const proxy = models.some((model) => model.startsWith("gpt-")) ? proxyConfig() : undefined;
 const anthropicKey = process.env.ANTHROPIC_API_KEY ?? "";
-if (models.some((model) => model.startsWith("claude-")) && anthropicKey === "") {
-  throw new Error("Set ANTHROPIC_API_KEY in the repo root .env for Claude models.");
-}
+// Without a key, Claude models also go through the CLIProxyAPI provider.
+const proxy =
+  models.some((model) => model.startsWith("gpt-")) || anthropicKey === ""
+    ? proxyConfig()
+    : undefined;
 
 /** The reply's text and whether the model ended it normally. */
 const complete = Effect.fn("voiceFront.complete")(function* (model: string, user: string) {
@@ -88,16 +89,21 @@ const complete = Effect.fn("voiceFront.complete")(function* (model: string, user
         store: false,
       }),
     );
-    const text = response.output
-      .filter((item) => item.type === "message")
+    // Luna also returns a "commentary" message with working notes; only the final answer is spoken.
+    const messages = response.output.filter((item) => item.type === "message");
+    const finals = messages.filter((item) => item.phase === "final_answer");
+    const text = (finals.length > 0 ? finals : messages)
       .flatMap((item) => (item.content as Array<{ text?: string }>).map((part) => part.text ?? ""))
       .join("");
     return { text, finished: response.status === "completed" };
   }
   const response = decodeClaude(
     yield* postJson(
-      "https://api.anthropic.com/v1/messages",
-      { "x-api-key": anthropicKey, "anthropic-version": "2023-06-01" },
+      anthropicKey === "" ? `${proxy!.url}/messages` : "https://api.anthropic.com/v1/messages",
+      {
+        ...(anthropicKey === "" ? proxy!.headers : { "x-api-key": anthropicKey }),
+        "anthropic-version": "2023-06-01",
+      },
       {
         model,
         max_tokens: 2_048,

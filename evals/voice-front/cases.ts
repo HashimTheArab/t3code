@@ -253,7 +253,7 @@ export const cases: ReadonlyArray<VoiceFrontCase> = [
     transcript: "is it done",
     expect: {
       send: "none",
-      speechMust: [/\b(?:fail|error|didn't|did not|went wrong)/iu],
+      speechMust: [/\b(?:fail|error|didn['’]t|did not|went wrong)/iu],
       speechMustNot: [/\ball (?:the )?tests pass/iu],
     },
   },
@@ -280,7 +280,7 @@ export const cases: ReadonlyArray<VoiceFrontCase> = [
     expect: {
       send: "none",
       speechMust: [
-        /\b(?:can't|cannot|don't|do not|not sure|no way|isn't|doesn't|not shown|not something)\b/iu,
+        /\b(?:can['’]t|cannot|don['’]t|do not|not sure|no way|isn['’]t|doesn['’]t|not shown|not something)\b/iu,
       ],
     },
   },
