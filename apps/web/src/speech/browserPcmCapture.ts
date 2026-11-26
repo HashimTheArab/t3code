@@ -307,7 +307,6 @@ const PROCESSING = {
 } satisfies MediaTrackConstraints;
 const ENERGY_FRAMES = 64; // ~1.3 s of ticks: covers the worklet's PCM pre-roll
 const CLOCK_WINDOW_MS = 2_000;
-// An environment from before the server-side slot wait refuses a busy slot at once.
 const UPLOAD_BUSY_RETRY_MS = 250;
 const UPLOAD_BUSY_RETRIES = 8;
 
@@ -328,6 +327,8 @@ export interface ConversationDestination {
     signal: AbortSignal,
     canSend: () => boolean,
   ) => Promise<string>;
+  /** A host from before the server's slot wait: it refuses a busy slot at once, so busy is retried. */
+  readonly refusesBusyAtOnce?: boolean;
 }
 
 type Tick = Extract<ListenMessage, { t: "tick" }>;
@@ -647,14 +648,16 @@ export function createBrowserConversationCapture(input: {
       send({ t: "end", id, through: sealed });
     };
 
-    // Retries a busy slot on capture time, which runs in hidden tabs too.
+    // Retries on capture time, which runs in hidden tabs too; a server that waited is not retried.
     const upload = async (target: ConversationDestination, pcm: Uint8Array) => {
       for (let retry = 0; ; retry++) {
+        uploading = true;
         try {
           return await target.transcribe(pcm, abort.signal, canSend);
         } catch (error) {
           const busy = isVoiceTranscriptionError(error) && error.code === "busy";
-          if (!busy || retry >= UPLOAD_BUSY_RETRIES) throw error;
+          if (!busy || !target.refusesBusyAtOnce || retry >= UPLOAD_BUSY_RETRIES) throw error;
+          uploading = false; // the refused audio never reached the transcriber, so a mute withdraws it
           wake = Object.assign(Promise.withResolvers<void>(), {
             at: heardThrough + (UPLOAD_BUSY_RETRY_MS * LISTEN_RATE) / 1000,
           });
@@ -753,7 +756,6 @@ export function createBrowserConversationCapture(input: {
             chunks = [];
             await refused;
             if (!canSend()) throw cancelled();
-            uploading = true;
             text = await upload(target, new Uint8Array(pcm.buffer));
           }
           // The grant may have changed while the transcriber worked with no tick in between.

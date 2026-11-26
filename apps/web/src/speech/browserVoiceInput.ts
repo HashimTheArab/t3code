@@ -269,7 +269,7 @@ export type ConversationTranscriber =
   | {
       readonly kind: "environment";
       readonly prepared: PreparedConnection;
-      readonly streams: boolean; // the environment endpoints streams; otherwise one batch call
+      readonly streams: boolean; // a voice-era environment: it endpoints streams and waits for its slot
     }
   | {
       readonly kind: "cloud";
@@ -350,6 +350,7 @@ export function createConversationDestination(input: {
         }
       },
       ...(mode === "hands-free" && transcriber.streams ? { openStream: stream() } : {}),
+      ...(transcriber.streams ? {} : { refusesBusyAtOnce: true }),
     };
   };
 }
