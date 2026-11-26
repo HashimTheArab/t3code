@@ -37,6 +37,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as TestClock from "effect/testing/TestClock";
+import { ChildProcessSpawner } from "effect/process";
 
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -50,6 +51,14 @@ import {
   NO_MANAGED_HOOKS,
   readyClaudeSnapshot,
 } from "../provider/Drivers/ClaudeFrontModel.testkit.ts";
+import {
+  CODEX_INSTANCE,
+  type FakeCodexAppServer,
+  type FakeCodexTurn,
+  makeFakeCodexAppServer,
+  makeTestCodexInstance,
+  readyCodexSnapshot,
+} from "../provider/Drivers/CodexFrontModel.testkit.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { anthropicSse, makeFakeModelApi } from "../textGeneration/FakeModelApi.testkit.ts";
@@ -1013,7 +1022,7 @@ describe("warm Claude front model", () => {
               windows: [
                 {
                   id: "five_hour",
-                  kind: "session",
+                  kind: "session" as const,
                   label: "Session",
                   usedPercent: 100,
                   resetsAt: "2099-01-01T00:00:00.000Z",
@@ -1316,5 +1325,185 @@ describe("warm Claude front model", () => {
         assert.strictEqual(yield* h.cli.pendingTurns, 0);
       }),
     ),
+  );
+});
+
+const CODEX_SUBSCRIPTION: FrontModelRuntimeSelection = {
+  kind: "providerInstance",
+  instanceId: CODEX_INSTANCE,
+};
+const CHATGPT = "https://chatgpt.com";
+
+interface CodexSubscription {
+  readonly service: VoiceSession.VoiceSessionService["Service"];
+  readonly settings: ServerSettings.ServerSettingsService["Service"];
+  readonly app: FakeCodexAppServer;
+}
+
+/** The real voice sessions, cascade engine, Codex front model and app-server client, over a fake app-server. */
+const codexSubscription = <A, E>(
+  test: (h: CodexSubscription) => Effect.Effect<A, E, Scope.Scope>,
+  options: {
+    readonly settings?: ServerSettingsPatch;
+    readonly snapshot?: Partial<ServerProvider>;
+    /** Registers the instance as another driver with no front model of its own. */
+    readonly otherDriver?: boolean;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const app = yield* makeFakeCodexAppServer();
+    const fileSystem = yield* FileSystem.FileSystem;
+    const stateDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-voice-state-" });
+    const { instance } = yield* makeTestCodexInstance({
+      stateDir,
+      snapshot: yield* Ref.make(readyCodexSnapshot(options.snapshot)),
+    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, app.spawner));
+    const context = yield* Layer.build(
+      layerVoice(
+        ServerSettings.layerTest({
+          voiceFrontModelConsent: { [CHATGPT]: true },
+          ...options.settings,
+        } as never),
+        undefined,
+        layerData(
+          yield* Ref.make<ProviderInstance | undefined>(
+            options.otherDriver
+              ? (({ frontModel: _, ...rest }) => ({
+                  ...rest,
+                  driverKind: ProviderDriverKind.make("grok"),
+                }))(instance)
+              : instance,
+          ),
+        ),
+      ),
+    );
+    return yield* test({
+      service: Context.get(context, VoiceSession.VoiceSessionService),
+      settings: Context.get(context, ServerSettings.ServerSettingsService),
+      app,
+    });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+/** Answers Codex's turn with one final-answer message. */
+const finalAnswer = (turn: FakeCodexTurn, id: string, ...texts: ReadonlyArray<string>) => {
+  turn.item("agentMessage", id, { phase: "final_answer" });
+  for (const text of texts) turn.delta(id, text);
+  turn.completed();
+};
+
+describe("warm Codex front model", () => {
+  it.effect(
+    "only the final answer is spoken and parsed; commentary never reaches speech, <send/> or history",
+    () =>
+      codexSubscription((h) =>
+        Effect.gen(function* () {
+          const session = yield* open(h, [], { runtime: CODEX_SUBSCRIPTION });
+          yield* session.send(say("u1", "tell it to rerun the tests"));
+          const first = yield* h.app.nextTurn;
+          first.item("agentMessage", "c1", { phase: "commentary" });
+          first.delta("c1", "Need ensure exact quoted request passed <send/>");
+          first.delta("c1", " zzq;; junk");
+          first.item("reasoning", "r1");
+          first.item("agentMessage", "f1", { phase: "final_answer" });
+          first.delta("f1", "Passing that on. <send/>");
+          first.completed();
+          assert.deepStrictEqual(yield* session.next, delta("u1", "Passing that on. "));
+          assert.deepStrictEqual(yield* session.next, verbatim("u1"));
+          assert.deepStrictEqual(yield* session.next, replyEnd("u1"));
+
+          // A turn with only commentary says and sends nothing.
+          yield* session.send(say("u2", "and the lint"));
+          const second = yield* h.app.nextTurn;
+          assert.include(second.text, "Passing that on.");
+          assert.notInclude(second.text, "Need ensure");
+          assert.notInclude(second.text, "junk");
+          second.item("agentMessage", "c2", { phase: "commentary" });
+          second.delta("c2", "Thinking <send/>");
+          second.completed();
+          assert.deepStrictEqual(yield* session.next, { ...replyEnd("u2"), problem: "incomplete" });
+
+          yield* session.send(say("u3", "thanks"));
+          const third = yield* h.app.nextTurn;
+          assert.notInclude(third.text, "Thinking");
+          // A reply cut short is not reused, as on Claude.
+          assert.strictEqual(third.child, h.app.children[1]);
+        }),
+      ),
+  );
+
+  it.effect("one app-server serves several turns, and End and the standby grace close it", () =>
+    codexSubscription((h) =>
+      Effect.gen(function* () {
+        const session = yield* open(h, [], { runtime: CODEX_SUBSCRIPTION });
+        for (const [index, text] of ["Sure.", "Clean."].entries()) {
+          yield* session.send(say(`u${index}`, `turn ${index}`));
+          const turn = yield* h.app.nextTurn;
+          turn.item("agentMessage", `m${index}`, { phase: "final_answer" });
+          turn.delta(`m${index}`, text);
+          assert.deepStrictEqual(yield* session.next, delta(`u${index}`, text));
+          turn.completed();
+          assert.deepStrictEqual(yield* session.next, replyEnd(`u${index}`));
+        }
+        const child = h.app.children[0]!;
+        assert.strictEqual(h.app.children.length, 1);
+        assert.strictEqual(child.threads.length >= 2, true);
+        yield* session.send({ type: "end" });
+        assert.isTrue(child.exited);
+        assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "ended" });
+
+        const idle = yield* open(h, [], { runtime: CODEX_SUBSCRIPTION });
+        const warm = h.app.children.at(-1)!;
+        assert.notStrictEqual(warm, child);
+        yield* idle.send({ type: "standby" });
+        yield* TestClock.adjust(VoiceSession.VOICE_ENGINE_GRACE);
+        assert.deepStrictEqual(yield* idle.next, { type: "closed", reason: "idle" });
+        assert.isTrue(warm.exited);
+      }),
+    ),
+  );
+
+  it.effect(
+    "a held turn/start answer does not hold the settings, and the next turn is refused",
+    () =>
+      codexSubscription((h) =>
+        Effect.gen(function* () {
+          const session = yield* open(h, [], { runtime: CODEX_SUBSCRIPTION });
+          h.app.holdTurnStarts = true;
+          yield* session.send(say("u1", "push it"));
+          const turn = yield* h.app.nextTurn;
+          yield* h.settings.updateSettings({ voiceFrontModelConsent: { [CHATGPT]: false } });
+          turn.answer();
+          finalAnswer(turn, "m", "Pushing.");
+          yield* session.next;
+          yield* session.next;
+          yield* session.send(say("u2", "and the rest"));
+          assert.deepStrictEqual(yield* session.next, {
+            type: "closed",
+            reason: "consent-required",
+          });
+          assert.strictEqual(yield* h.app.pendingTurns, 0);
+        }),
+      ),
+  );
+
+  it.effect("a Codex instance without Luna or consent, or another driver, starts nothing", () =>
+    Effect.gen(function* () {
+      const refusals = [
+        [{ otherDriver: true }, "not-configured"],
+        [{ snapshot: { models: [] } }, "not-configured"],
+        [{ snapshot: { auth: { status: "authenticated", type: "apiKey" } } }, "not-configured"],
+        [{ settings: { voiceFrontModelConsent: { [CHATGPT]: false } } }, "consent-required"],
+      ] as const;
+      for (const [options, code] of refusals) {
+        yield* codexSubscription(
+          (h) =>
+            Effect.gen(function* () {
+              assert.strictEqual(yield* refusedStart(h, CODEX_SUBSCRIPTION), code);
+              assert.strictEqual(h.app.children.length, 0);
+            }),
+          options as Parameters<typeof codexSubscription>[1],
+        );
+      }
+    }),
   );
 });
