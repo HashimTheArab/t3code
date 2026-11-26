@@ -208,19 +208,17 @@ const make = Effect.gen(function* () {
         utteranceId: event.utteranceId,
       });
     }
-    const now = yield* Clock.currentTimeMillis;
+    // Updated before anything yields, so an interrupt in between sees this event applied.
     if (event.type === "delegate") {
       turn.delegated = true;
-    } else {
-      if (event.type === "reply.delta" && turn.replyId === null) {
-        yield* record(session, Metrics.voiceTurnEngineFirstDelta, now - turn.startedAt);
-      }
-      turn.replyId = event.replyId;
-      if (event.type === "reply.end") {
-        turn.phase = "ended";
-        yield* record(session, Metrics.voiceTurnEngineReply, now - turn.startedAt);
-      }
+      return yield* enqueue(session, event);
     }
+    const first = event.type === "reply.delta" && turn.replyId === null;
+    turn.replyId = event.replyId;
+    if (event.type === "reply.end") turn.phase = "ended";
+    const elapsed = (yield* Clock.currentTimeMillis) - turn.startedAt;
+    if (first) yield* record(session, Metrics.voiceTurnEngineFirstDelta, elapsed);
+    if (event.type === "reply.end") yield* record(session, Metrics.voiceTurnEngineReply, elapsed);
     yield* enqueue(session, event);
   });
 

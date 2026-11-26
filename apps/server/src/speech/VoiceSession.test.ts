@@ -6,6 +6,7 @@ import {
   type VoiceSessionClientMessage,
   type VoiceSessionEvent,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -85,10 +86,9 @@ const openSession = Effect.fn("test.openSession")(function* (
     next: Queue.take(events),
     send: (message: VoiceSessionClientMessage) => service.send(principal, sessionId, message),
     refused: (message: VoiceSessionClientMessage) =>
-      service.send(principal, sessionId, message).pipe(
-        Effect.flip,
-        Effect.map((error) => error.code),
-      ),
+      service
+        .send(principal, sessionId, message)
+        .pipe(Effect.match({ onFailure: (error) => error.code, onSuccess: () => "accepted" })),
   };
 });
 
@@ -307,11 +307,29 @@ it.effect("a cut keeps the turn busy until the engine applied it, and a lost cut
     const interruptGate = yield* Deferred.make<void>();
     const fake = yield* makeFakeVoiceEngine({ interruptGate });
     const service = yield* serviceWith(fake.engine);
-    const session = yield* openSession(service);
+    // The engine's events fiber stalls at its next clock read, so the cut lands mid reply.end.
+    const [clockRead, clockGo] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()];
+    const clock = yield* Clock.Clock;
+    let stall = false;
+    const stalling: Clock.Clock = {
+      ...clock,
+      currentTimeMillis: Effect.suspend(() => {
+        if (!stall) return clock.currentTimeMillis;
+        stall = false;
+        return Deferred.succeed(clockRead, undefined).pipe(
+          Effect.andThen(Deferred.await(clockGo)),
+          Effect.andThen(clock.currentTimeMillis),
+        );
+      }),
+    };
+    const session = yield* openSession(service).pipe(Effect.provideService(Clock.Clock, stalling));
     yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "status" });
-    yield* fake.emit(delta("r1", "u1", "Two tests fail."), end("r1", "u1"));
-    yield* takeN(session.events, 2);
-    // Cut after reply.end: the next turn waits for heardChars, so its history holds only heard words.
+    yield* fake.emit(delta("r1", "u1", "Two tests fail."));
+    yield* session.next;
+    stall = true;
+    yield* fake.emit(end("r1", "u1"));
+    yield* Deferred.await(clockRead);
+    // The next turn waits for heardChars, so its history holds only heard words.
     const cutting = yield* session
       .send({ type: "interrupt", replyId: "r1", heardChars: 4 })
       .pipe(Effect.forkScoped);
@@ -319,6 +337,8 @@ it.effect("a cut keeps the turn busy until the engine applied it, and a lost cut
       { type: "turn", utteranceId: "u1", transcript: "status" },
       { type: "interrupt", heardChars: 4 },
     ]);
+    yield* Deferred.succeed(clockGo, undefined);
+    assert.deepStrictEqual(yield* session.next, end("r1", "u1"));
     assert.strictEqual(
       yield* session.refused({ type: "utterance", utteranceId: "u2", transcript: "which ones" }),
       "turn-busy",
