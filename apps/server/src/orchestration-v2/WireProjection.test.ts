@@ -86,6 +86,40 @@ describe("orchestration V2 wire projection", () => {
     expect(item.summary).toBe("PRIVATE_HANDOFF_TRANSCRIPT");
   });
 
+  it("sends a spoken message to clients without what speech recognition heard", () => {
+    const message = {
+      id: MessageId.make("message:spoken"),
+      threadId: base.threadId,
+      runId: null,
+      nodeId: null,
+      role: "user" as const,
+      text: "Fix the first failing test",
+      context: { version: 1 as const, spoken: true, spokenHeard: "HEARD_WORDS", records: [] },
+      attachments: [],
+      streaming: false,
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+      createdAt: base.updatedAt,
+      updatedAt: base.updatedAt,
+    };
+    const event = {
+      id: EventId.make("message:spoken"),
+      type: "message.updated" as const,
+      threadId: base.threadId,
+      occurredAt: base.updatedAt,
+      payload: message,
+    };
+    const projected = projectDomainEventForWire(event);
+    expect(projected.type === "message.updated" && projected.payload.context).toEqual({
+      version: 1,
+      spoken: true,
+      records: [],
+    });
+    expect(message.context.spokenHeard).toBe("HEARD_WORDS");
+    const typed = { ...message, context: { version: 1 as const, records: [] } };
+    expect(projectDomainEventForWire({ ...event, payload: typed }).payload).toBe(typed);
+  });
+
   it("preserves image metadata through wire and JSON contracts while redacting output", () => {
     const item = {
       ...base,

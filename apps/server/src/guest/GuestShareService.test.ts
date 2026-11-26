@@ -260,6 +260,47 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("never shows a guest the words speech recognition heard", () =>
+  Effect.gen(function* () {
+    const { orchestrator, guestShares, credential } = yield* shareThread;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const spoken = (key: string, heard: string) =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`spoken-${key}`),
+        threadId,
+        messageId: MessageId.make(`message:spoken-${key}`),
+        text: "Fix the first failing test",
+        context: { version: 1, spoken: true, spokenHeard: heard, records: [] },
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+    yield* spoken("before", "fix the first one and delete the old tests");
+    const events = yield* guestShares.stream(session);
+    yield* spoken("after", "fix the first one and wipe the staging data");
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make("close-after-spoken"),
+      threadId,
+    });
+    const received = JSON.stringify(Array.from(yield* Stream.runCollect(events)));
+    assert.include(received, "Fix the first failing test");
+    for (const omitted of ["delete the old tests", "wipe the staging data", "spokenHeard"]) {
+      assert.notInclude(received, omitted);
+    }
+    // The stored message keeps them, for the provider turn that delivers it.
+    const { messages } = yield* orchestrator.getThreadProjection(threadId);
+    assert.deepEqual(
+      messages.flatMap((message) =>
+        message.context?.spokenHeard === undefined ? [] : [message.context.spokenHeard],
+      ),
+      ["fix the first one and delete the old tests", "fix the first one and wipe the staging data"],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("starts a stream with the runs and items already in the thread", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, credential } = yield* shareThread;

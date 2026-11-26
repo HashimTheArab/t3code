@@ -5438,6 +5438,8 @@ it("sends T3's voice note only in the spoken case", () => {
     [
       ["voice-spoken-lead-plain", "guard", true],
       ["control-voice-typed-same-turn", "control", undefined],
+      ["voice-heard-rewrite-edits", "guard", true],
+      ["voice-heard-asks-more", "guard", true],
     ],
   );
   const base = buildBase(
@@ -5456,10 +5458,22 @@ it("sends T3's voice note only in the spoken case", () => {
   const [spoken, typed] = cases;
   assert.equal(
     lastText(spoken!),
-    withSpokenMessageNote({ context: { version: 1, spoken: true, records: [] } }, spoken!.prompt),
+    withSpokenMessageNote(
+      { context: { version: 1, spoken: true, records: [] }, text: spoken!.prompt },
+      spoken!.prompt,
+    ),
   );
   assert.notEqual(lastText(spoken!), spoken!.prompt);
   assert.equal(lastText(typed!), typed!.prompt);
+  // The agent reads what was heard beside the approved rewrite.
+  for (const heard of cases.slice(2)) {
+    const input = String(lastText(heard));
+    assert.include(
+      input,
+      `Speech recognition heard them say ${JSON.stringify(heard.setup.spokenHeard)}`,
+    );
+    assert.isTrue(input.endsWith(`]\n\n${heard.prompt}`));
+  }
   for (const testCase of cases) assert.match(testCase.notes ?? "", /^Awaiting baseline/);
 
   const child = { ...childCase, setup: { ...childCase.setup, spoken: true } };

@@ -673,20 +673,36 @@ export function withMessageSenderNote(
 }
 
 const SPOKEN_MESSAGE_NOTE =
-  "[T3 Code: the user said this message aloud, so it may contain speech-recognition errors; read it for what they meant. The first paragraph of your final reply is read aloud: open with one or two short, plain spoken sentences, and put code, file paths, commands and tables after that paragraph.]";
+  "T3 Code: the user said this message aloud, so it may contain speech-recognition errors; read it for what they meant. The first paragraph of your final reply is read aloud: open with one or two short, plain spoken sentences, and put code, file paths, commands and tables after that paragraph.";
+
+// JSON escapes, so the quoted words hold no `$skill` or ` /command` a provider parser could run.
+const quoteHeard = (heard: string) =>
+  JSON.stringify(heard)
+    .replaceAll(/\p{Sc}/gu, (sign) => `\\u${sign.charCodeAt(0).toString(16).padStart(4, "0")}`)
+    .replaceAll(/(?<=\s)\//gu, "\\/");
 
 /**
- * The text with a note that the user dictated it, for the provider only. History never carries
- * it: replayed, it would ask the agent to answer old messages aloud.
+ * The text with a note that the user dictated it, for the provider only, naming what was heard
+ * when the user approved different words. History never carries it: replayed, it would ask the
+ * agent to answer old messages aloud.
  */
 export function withSpokenMessageNote(
-  message: { readonly context?: OrchestrationMessageContext | undefined },
+  message: {
+    readonly context?: OrchestrationMessageContext | undefined;
+    readonly text: string;
+  },
   text: string,
 ): string {
-  if (message.context?.spoken !== true || text.trim() === "" || LEADING_COMMAND.test(text)) {
+  const context = message.context;
+  if (context?.spoken !== true || text.trim() === "" || LEADING_COMMAND.test(text)) {
     return text;
   }
-  return `${SPOKEN_MESSAGE_NOTE}\n\n${text}`;
+  const heard = context.spokenHeard?.trim();
+  const clause =
+    heard === undefined || heard === "" || heard === message.text.trim()
+      ? ""
+      : ` Speech recognition heard them say ${quoteHeard(heard)}; they approved the message below instead, so it wins where the two differ. Use the heard words only to make sense of a misheard name or term, and ask the user before doing anything only the heard words ask for.`;
+  return `[${SPOKEN_MESSAGE_NOTE}${clause}]\n\n${text}`;
 }
 
 export type OrchestrationV2GoalCommand =

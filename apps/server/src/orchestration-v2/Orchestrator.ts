@@ -136,6 +136,7 @@ import {
   isActiveRun,
   isNativeMaintenanceCommand,
   isSpokenMessage,
+  timelineContext,
   providerSwitchWaitsForTurn,
   providerTurnCapabilities,
   resolveMessageDispatch,
@@ -3181,7 +3182,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageId: queuedMessage.id,
           text: queuedMessage.text,
           attachments: queuedMessage.attachments,
-          ...(queuedMessage.context ? { context: queuedMessage.context } : {}),
+          ...(queuedMessage.context ? { context: timelineContext(queuedMessage.context) } : {}),
           createdBy: queuedMessage.createdBy,
           creationSource: queuedMessage.creationSource,
           ...(queuedMessage.scheduledTaskId === undefined
@@ -6722,7 +6723,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : "steer",
           text: input.text,
           attachments: input.attachments,
-          ...(input.context ? { context: input.context } : {}),
+          ...(input.context ? { context: timelineContext(input.context) } : {}),
           ...(messageInput.modelSwitch === undefined
             ? {}
             : { modelSwitch: messageInput.modelSwitch }),
@@ -8870,7 +8871,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         messageId: command.messageId,
         inputIntent: "turn_start",
         text: dispatchText,
-        ...(command.context ? { context: command.context } : {}),
+        ...(command.context ? { context: timelineContext(command.context) } : {}),
         attachments: command.attachments,
         ...(freshContext ? { freshContext: true } : {}),
         ...(run.contextHandoffId === null ? modelSwitchSince(projection, modelSelection) : {}),
@@ -9691,7 +9692,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       messageId: command.messageId,
       inputIntent: "turn_start",
       text: dispatchText,
-      ...(command.context ? { context: command.context } : {}),
+      ...(command.context ? { context: timelineContext(command.context) } : {}),
       attachments: command.attachments,
       ...(run.contextHandoffId === null
         ? modelSwitchSince(
@@ -12706,11 +12707,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Edited words were typed, so only an edit that keeps the text stays spoken.
     const staysSpoken = isSpokenMessage(queuedMessage) && command.text === queuedMessage.text;
     const context = command.context ?? queuedMessage.context;
+    // What was heard belongs to the queued words, so only the stored message can supply it.
+    const heard = queuedMessage.context?.spokenHeard;
     const editedContext =
       context === undefined
         ? {}
         : {
-            context: staysSpoken ? { ...context, spoken: true } : Struct.omit(context, ["spoken"]),
+            context: staysSpoken
+              ? {
+                  ...Struct.omit(context, ["spokenHeard"]),
+                  spoken: true,
+                  ...(heard === undefined ? {} : { spokenHeard: heard }),
+                }
+              : Struct.omit(context, ["spoken", "spokenHeard"]),
           };
     const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
     yield* emitEvent({
@@ -12740,7 +12749,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...queuedTurnItem,
           text: command.text,
           ...editedAttachments,
-          ...editedContext,
+          ...(editedContext.context === undefined
+            ? {}
+            : { context: timelineContext(editedContext.context) }),
           updatedAt: now,
         }),
       });

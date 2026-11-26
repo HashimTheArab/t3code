@@ -392,3 +392,51 @@ export const SpeechStreamEvent = Schema.Union([
   }),
 ]);
 export type SpeechStreamEvent = typeof SpeechStreamEvent.Type;
+
+export const FRONT_MODEL_HISTORY_MAX_EXCHANGES = 20;
+const FRONT_MODEL_USER_MAX_CHARS = 2_000;
+const FRONT_MODEL_REPLY_MAX_CHARS = 1_000;
+const INTERRUPTED = "[interrupted]";
+
+/** One voice exchange as the user heard it. */
+export const FrontModelExchange = Schema.Struct({
+  user: Schema.String.check(Schema.isMaxLength(FRONT_MODEL_USER_MAX_CHARS)),
+  reply: Schema.String.check(Schema.isMaxLength(FRONT_MODEL_REPLY_MAX_CHARS)),
+});
+export type FrontModelExchange = typeof FrontModelExchange.Type;
+
+/** The voice conversation so far, oldest first. The client holds it; nothing persists it. */
+export const FrontModelHistory = Schema.Array(FrontModelExchange).check(
+  Schema.isMaxLength(FRONT_MODEL_HISTORY_MAX_EXCHANGES),
+);
+export type FrontModelHistory = typeof FrontModelHistory.Type;
+
+const cutUnits = (text: string, max: number) => {
+  if (text.length <= max) return text;
+  const code = text.charCodeAt(max - 1);
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? max - 1 : max);
+};
+
+/**
+ * `history` with one more exchange, the oldest dropped past the cap. `heardChars` is how much of
+ * `speech` played before a cut; without it the whole reply was heard.
+ */
+export function appendFrontModelExchange(
+  history: FrontModelHistory,
+  exchange: { readonly user: string; readonly speech: string; readonly heardChars?: number },
+): FrontModelHistory {
+  const whole = exchange.speech.trim();
+  const heard =
+    exchange.heardChars === undefined
+      ? whole
+      : cutUnits(exchange.speech, Math.max(0, exchange.heardChars)).trim();
+  const reply =
+    heard.length >= whole.length
+      ? cutUnits(whole, FRONT_MODEL_REPLY_MAX_CHARS)
+      : `${cutUnits(heard, FRONT_MODEL_REPLY_MAX_CHARS - INTERRUPTED.length - 1)} ${INTERRUPTED}`.trimStart();
+  const next = [
+    ...history,
+    { user: cutUnits(exchange.user.trim(), FRONT_MODEL_USER_MAX_CHARS), reply },
+  ];
+  return next.slice(-FRONT_MODEL_HISTORY_MAX_EXCHANGES);
+}

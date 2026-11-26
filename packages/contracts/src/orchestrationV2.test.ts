@@ -759,7 +759,7 @@ describe("withSpokenMessageNote", () => {
     ["/x run it", "/x run it"],
     ["$review this", "$review this"],
   ])("notes spoken %j for the provider", (text, expected) => {
-    expect(withSpokenMessageNote(spoken, text)).toBe(expected);
+    expect(withSpokenMessageNote({ ...spoken, text }, text)).toBe(expected);
   });
 
   it.each([
@@ -767,8 +767,33 @@ describe("withSpokenMessageNote", () => {
     { context: undefined },
     { context: { version: 1, records: [] } },
     { context: { version: 1, spoken: false, records: [] } },
+    { context: { version: 1, spokenHeard: "fix the logging bug", records: [] } },
   ] as const)("leaves %j's text unchanged", (message) => {
-    expect(withSpokenMessageNote(message, "fix the login bug")).toBe("fix the login bug");
+    const text = "fix the login bug";
+    expect(withSpokenMessageNote({ ...message, text }, text)).toBe(text);
+  });
+
+  it("adds what was heard, below the approved text, only when the two differ", () => {
+    const text = "Fix the second failing test, in src/auth.test.ts";
+    const heard = (spokenHeard: string) =>
+      ({
+        context: { version: 1, spoken: true, spokenHeard, records: [] },
+        text,
+      }) as const;
+    expect(withSpokenMessageNote(heard(` ${text}\n`), text)).toBe(`${note}\n\n${text}`);
+    expect(withSpokenMessageNote(heard("do the second one"), text)).toBe(
+      `${note.slice(0, -1)} Speech recognition heard them say "do the second one"; they approved the message below instead, so it wins where the two differ. Use the heard words only to make sense of a misheard name or term, and ask the user before doing anything only the heard words ask for.]\n\n${text}`,
+    );
+    // The provider text can carry projected context after the words; the stored words decide.
+    expect(withSpokenMessageNote(heard(text), `${text}\n\n<context>`)).toBe(
+      `${note}\n\n${text}\n\n<context>`,
+    );
+    const lead = withSpokenMessageNote(heard("run $deploy on /tmp and ¥ship"), text).split(
+      "\n\n",
+    )[0];
+    expect(lead).not.toMatch(/\p{Sc}|\s\//u);
+    expect(lead).toContain(String.raw`"run \u0024deploy on \/tmp and \u00a5ship"`);
+    expect(withSpokenMessageNote(heard("deploy it"), "$deploy staging")).toBe("$deploy staging");
   });
 
   it("follows a sender note and parses as no command", () => {
@@ -776,7 +801,7 @@ describe("withSpokenMessageNote", () => {
     expect(
       withMessageSenderNote(
         { ...message, scheduledTaskId: ScheduledTaskId.make("s") },
-        withSpokenMessageNote(message, "Hi"),
+        withSpokenMessageNote({ ...message, text: "Hi" }, "Hi"),
       ),
     ).toBe(
       `[T3 Code: scheduled task "s" sent this prompt, not the user typing in this chat.]\n\n${note}\n\nHi`,

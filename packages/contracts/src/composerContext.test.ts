@@ -6,6 +6,7 @@ import {
   COMPOSER_CONTEXT_KINDS,
   ComposerContextRecord,
   OrchestrationMessageContext,
+  SPOKEN_HEARD_MAX_CHARS,
 } from "./composerContext.ts";
 
 const decodeRecord = Schema.decodeUnknownOption(ComposerContextRecord);
@@ -232,6 +233,23 @@ describe("OrchestrationMessageContext", () => {
     expect(decodeContext(encode({ version: 1, records: [], spoken: true })).spoken).toBe(true);
     expect(decodeContext({ version: 1, records: [] }).spoken).toBeUndefined();
     expect(() => decodeContext({ version: 1, records: [], spoken: "yes" })).toThrow();
+  });
+
+  it("keeps what speech recognition heard beside the spoken flag, bounded", () => {
+    const encode = Schema.encodeUnknownSync(Schema.toCodecJson(OrchestrationMessageContext));
+    const heard = { version: 1, records: [], spoken: true, spokenHeard: "do the second one" };
+    expect(decodeContext(encode(heard))).toMatchObject({
+      spoken: true,
+      spokenHeard: heard.spokenHeard,
+    });
+    expect(
+      decodeContext({ ...heard, spokenHeard: "x".repeat(SPOKEN_HEARD_MAX_CHARS) }).spokenHeard,
+    ).toHaveLength(SPOKEN_HEARD_MAX_CHARS);
+    expect(() =>
+      decodeContext({ ...heard, spokenHeard: "x".repeat(SPOKEN_HEARD_MAX_CHARS + 1) }),
+    ).toThrow();
+    expect(() => decodeContext({ ...heard, spokenHeard: 3 })).toThrow();
+    expect(() => decodeContext({ ...heard, spoken: "do the second one" })).toThrow();
   });
 
   it("rejects oversized arrays before dropping malformed records", () => {

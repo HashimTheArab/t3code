@@ -6178,7 +6178,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath },
       });
       const text = withSpokenMessageNote(
-        { context: { version: 1, spoken: true, records: [] } },
+        { context: { version: 1, spoken: true, records: [] }, text: "Use $review on this change" },
         "Use $review on this change",
       );
       const note = text.split("\n\n")[0]!;
