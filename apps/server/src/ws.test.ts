@@ -60,6 +60,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -138,6 +139,9 @@ import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as ReviewService from "./review/ReviewService.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
+import * as VoiceSession from "./speech/VoiceSession.ts";
+import type * as VoiceEngine from "./speech/VoiceEngine.ts";
+import { layerEngines, makeFakeVoiceEngine } from "./speech/VoiceEngine.testkit.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
@@ -838,6 +842,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(TraceDiagnostics.TraceDiagnostics)({}),
   Layer.mock(TriageService.TriageService)({}),
   Layer.mock(TextGenerators.TextGenerators)({}),
+  Layer.mock(VoiceSession.VoiceSessionService)({}),
   Layer.mock(ProjectFaviconResolver.ProjectFaviconResolver)({}),
   Layer.mock(ProjectEnrichment.ProjectEnrichmentService)({}),
   Layer.mock(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator)({}),
@@ -942,6 +947,77 @@ const layerConfigSources = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+/** Serves the real `/ws` route on a loopback port for a session with `scopes`; returns its origin. */
+const serveWsRoute = Effect.fn("test.serveWsRoute")(function* (options: {
+  readonly subject: string;
+  readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
+  readonly invalidation?: Effect.Effect<void>;
+  readonly voiceSessions?: Layer.Layer<VoiceSession.VoiceSessionService>;
+}) {
+  const services = Layer.mergeAll(
+    layerUnusedConfigRpcServices,
+    Layer.mock(ServerBrowser.ServerBrowser)({
+      profileReporter: Effect.succeed(() => Effect.void),
+    }),
+    Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+      authenticateWebSocketUpgrade: () =>
+        Effect.succeed({
+          sessionId: AuthSessionId.make("compression-test"),
+          subject: options.subject,
+          method: "bearer-access-token",
+          scopes: [...(options.scopes ?? [])],
+        }),
+    }),
+    Layer.mock(SessionStore.SessionStore)({
+      cookieName: "compression-test",
+      legacyCookieName: undefined,
+      markConnected: () => Effect.void,
+      markDisconnected: () => Effect.void,
+      awaitInvalidation: () => options.invalidation ?? Effect.never,
+    }),
+    Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
+    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+      namedProjectsRoot: process.cwd(),
+    }),
+    Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+    Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+    Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+    Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+    Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+    Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+    Layer.mock(VcsProcess.VcsProcess)({
+      run: (input) =>
+        Effect.fail(
+          new VcsProcessSpawnError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            cause: "No VCS commands in the compression fixture",
+          }),
+        ),
+    }),
+    ProviderInstallationGate.layer,
+    FetchHttpClient.layer,
+    options.voiceSessions ?? Layer.empty,
+  );
+  const context = yield* Layer.build(
+    HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+      Layer.provideMerge(
+        NodeHttpServer.layer(NodeHttp.createServer, {
+          host: "127.0.0.1",
+          port: 0,
+          websocket: { perMessageDeflate: true },
+        }),
+      ),
+      Layer.provide(services),
+      Layer.provide(layerConfigSources),
+    ),
+  );
+  const server = Context.get(context, HttpServer.HttpServer);
+  return HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+});
+
 it.live.each([
   { subject: "desktop-bootstrap", extensions: "", framed: false },
   { subject: "desktop-bootstrap", extensions: "", framed: true },
@@ -951,67 +1027,7 @@ it.live.each([
   "negotiates compression for $subject sessions (framed=$framed)",
   ({ subject, extensions, framed }) =>
     Effect.gen(function* () {
-      const services = Layer.mergeAll(
-        layerUnusedConfigRpcServices,
-        Layer.mock(ServerBrowser.ServerBrowser)({
-          profileReporter: Effect.succeed(() => Effect.void),
-        }),
-        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-          authenticateWebSocketUpgrade: () =>
-            Effect.succeed({
-              sessionId: AuthSessionId.make("compression-test"),
-              subject,
-              method: "bearer-access-token",
-              scopes: [],
-            }),
-        }),
-        Layer.mock(SessionStore.SessionStore)({
-          cookieName: "compression-test",
-          legacyCookieName: undefined,
-          markConnected: () => Effect.void,
-          markDisconnected: () => Effect.void,
-          awaitInvalidation: () => Effect.never,
-        }),
-        Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
-        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-          namedProjectsRoot: process.cwd(),
-        }),
-        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
-        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-        Layer.mock(VcsProcess.VcsProcess)({
-          run: (input) =>
-            Effect.fail(
-              new VcsProcessSpawnError({
-                operation: input.operation,
-                command: input.command,
-                cwd: input.cwd,
-                cause: "No VCS commands in the compression fixture",
-              }),
-            ),
-        }),
-        ProviderInstallationGate.layer,
-        FetchHttpClient.layer,
-      );
-      const context = yield* Layer.build(
-        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
-          Layer.provideMerge(
-            NodeHttpServer.layer(NodeHttp.createServer, {
-              host: "127.0.0.1",
-              port: 0,
-              websocket: { perMessageDeflate: true },
-            }),
-          ),
-          Layer.provide(services),
-          Layer.provide(layerConfigSources),
-        ),
-      );
-      const server = Context.get(context, HttpServer.HttpServer);
-      const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+      const origin = yield* serveWsRoute({ subject });
       const socket = yield* Effect.acquireRelease(
         Effect.sync(
           () =>
@@ -3187,4 +3203,149 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
     );
     assert.deepEqual(calls, []);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+const voiceTags = [WS_METHODS.voiceSessionOpen, WS_METHODS.voiceSessionSend] as const;
+const voiceRpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      (typeof voiceTags)[number]
+    > => !(voiceTags as ReadonlyArray<string>).includes(tag),
+  ),
+);
+const layerVoiceSessions = (engine: VoiceEngine.VoiceEngine) =>
+  VoiceSession.layer.pipe(Layer.provide(layerEngines(engine)), Layer.provide(NodeCrypto.layer));
+const voiceStart = { threadId: ThreadId.make("voice-thread"), engine: "fake", history: [] };
+
+const makeVoiceClient = Effect.fn("test.makeVoiceClient")(function* (
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+  engine: VoiceEngine.VoiceEngine,
+) {
+  const services = Layer.mergeAll(
+    layerUnusedConfigRpcServices,
+    Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+    Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+    Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+    Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+    Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+    Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+    Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+    layerVoiceSessions(engine),
+  );
+  return yield* RpcTest.makeClient(voiceRpcs).pipe(
+    Effect.provide(
+      layerWsRpc(
+        {
+          sessionId: AuthSessionId.make("voice-test"),
+          subject: "voice-test",
+          method: "browser-session-cookie",
+          scopes: [...scopes],
+        },
+        {},
+        yield* ServerBrowser.ServerBrowser,
+        () => Effect.void,
+        { secretReferences: true },
+      ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+    ),
+  );
+});
+
+it.effect("a voice session needs operate scope, and leaving its stream closes the engine", () =>
+  Effect.gen(function* () {
+    const fake = yield* makeFakeVoiceEngine();
+    const reader = yield* makeVoiceClient([AuthOrchestrationReadScope], fake.engine);
+    const refused = yield* Effect.all([
+      reader[WS_METHODS.voiceSessionOpen](voiceStart).pipe(Stream.runHead, Effect.flip),
+      reader[WS_METHODS.voiceSessionSend]({ sessionId: "s", message: { type: "end" } }).pipe(
+        Effect.flip,
+      ),
+    ]);
+    assert.deepEqual(
+      refused.map((error) => error._tag),
+      ["EnvironmentAuthorizationError", "EnvironmentAuthorizationError"],
+    );
+    assert.strictEqual(yield* Queue.size(fake.calls), 0);
+
+    const operator = yield* makeVoiceClient(
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      fake.engine,
+    );
+    const first = yield* operator[WS_METHODS.voiceSessionOpen](voiceStart).pipe(Stream.runHead);
+    assert.strictEqual(Option.getOrUndefined(first)?.type, "ready");
+    assert.deepEqual(
+      [(yield* Queue.take(fake.calls)).type, (yield* Queue.take(fake.calls)).type],
+      ["open", "close"],
+    );
+  }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+it.live("a dropped socket and a revoked session each close their voice engine", () =>
+  Effect.gen(function* () {
+    const revoked = yield* Deferred.make<void>();
+    const fake = yield* makeFakeVoiceEngine();
+    const origin = yield* serveWsRoute({
+      subject: "one-time-token",
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      invalidation: Deferred.await(revoked),
+      voiceSessions: layerVoiceSessions(fake.engine),
+    });
+    const openVoiceOverSocket = Effect.fn("test.openVoiceOverSocket")(function* (thread: string) {
+      const frames = yield* Queue.unbounded<unknown>();
+      const socket = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const socket = new WebSocket(
+            `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+            { origin: "t3code://app" },
+          );
+          socket.on("message", (data) => {
+            const parsed: unknown = JSON.parse(String(data));
+            for (const frame of Array.isArray(parsed) ? parsed : [parsed]) {
+              Queue.offerUnsafe(frames, frame);
+            }
+          });
+          return socket;
+        }),
+        (socket) => Effect.sync(() => socket.terminate()),
+      );
+      yield* Effect.promise(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            socket.once("open", resolve);
+            socket.once("error", reject);
+          }),
+      );
+      socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: "1",
+          tag: WS_METHODS.voiceSessionOpen,
+          payload: { ...voiceStart, threadId: thread },
+          headers: [],
+        }),
+      );
+      while (true) {
+        const frame = (yield* Queue.take(frames)) as {
+          readonly _tag: string;
+          readonly values?: ReadonlyArray<{ readonly type: string }>;
+        };
+        if (frame._tag === "Chunk" && frame.values?.[0]?.type === "ready") return socket;
+        assert.notStrictEqual(frame._tag, "Exit");
+      }
+    });
+
+    const dropped = yield* openVoiceOverSocket("thread-a");
+    assert.strictEqual((yield* Queue.take(fake.calls)).type, "open");
+    dropped.terminate();
+    assert.strictEqual((yield* Queue.take(fake.calls)).type, "close");
+
+    yield* openVoiceOverSocket("thread-b");
+    assert.strictEqual((yield* Queue.take(fake.calls)).type, "open");
+    yield* Deferred.succeed(revoked, undefined);
+    assert.strictEqual((yield* Queue.take(fake.calls)).type, "close");
+  }).pipe(Effect.scoped),
 );
