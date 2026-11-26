@@ -83,10 +83,11 @@ export function createPcmPlayer(
           if (current === segment) current = null;
           if (error === undefined) return resolve();
           source.abort(error);
-          if (!ended) iterator?.return?.().catch(() => undefined);
+          if (!ended) close().catch(() => undefined); // the play rejects with `error` either way
           reject(error);
         };
         const abort = () => finish(signal.reason);
+        const close = async () => iterator?.return?.(); // turns a throwing return() into a rejection
 
         const schedule = (part: Part) => {
           const now = audio.currentTime;
@@ -120,7 +121,11 @@ export function createPcmPlayer(
             if (!paused) return;
             paused = false;
             nextAt = -Infinity;
-            for (const part of parts) schedule(part);
+            try {
+              for (const part of parts) schedule(part);
+            } catch (error) {
+              return finish(error);
+            }
             if (ended && parts.length === 0) finish();
           },
           playedMs,

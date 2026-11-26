@@ -73,7 +73,7 @@ class FakeAudio {
 }
 
 // A speech engine streaming chunks; `push` resolves once the player asks for the next one.
-function source() {
+function source({ returnThrows = false } = {}) {
   const waiting: Array<(result: IteratorResult<Int16Array>) => void> = [];
   const ready: IteratorResult<Int16Array>[] = [];
   let pulled = () => {};
@@ -95,9 +95,10 @@ function source() {
         if (result) return Promise.resolve(result);
         return new Promise((resolve) => waiting.push(resolve));
       },
-      return: async () => {
+      return: () => {
         state.returned = true;
-        return { done: true, value: undefined };
+        if (returnThrows) throw new Error("cleanup failed");
+        return Promise.resolve({ done: true, value: undefined });
       },
     }),
   };
@@ -183,6 +184,7 @@ describe("pcm player", () => {
     await t.played;
     expect(t.outcome()).toBe(reason);
     expect(t.chunks.state.returned).toBe(true);
+    expect(t.chunks.state.signal!.aborted).toBe(true);
     t.audio.advance(1);
     expect(t.player.playedMs()).toBeCloseTo(150, 6);
   });
@@ -258,6 +260,41 @@ describe("pcm player", () => {
     await expect(played).rejects.toBe(failure);
     expect(chunks.state.returned).toBe(true);
     expect(chunks.state.signal!.aborted).toBe(true);
+  });
+
+  it("still rejects with the playback failure when closing the source throws", async () => {
+    const audio = new FakeAudio();
+    const chunks = source({ returnThrows: true });
+    const failure = new Error("onStart threw");
+    const played = createPcmPlayer(() => audio as unknown as AudioContext).play(chunks.open, {
+      signal: new AbortController().signal,
+      onStart: () => {
+        throw failure;
+      },
+    });
+    void chunks.push(100);
+    await expect(played).rejects.toBe(failure);
+    expect(chunks.state.returned).toBe(true);
+  });
+
+  it("a failure starting playback on resume settles the segment and closes the source", async () => {
+    const audio = new FakeAudio();
+    const player = createPcmPlayer(() => audio as unknown as AudioContext);
+    const chunks = source();
+    const failure = new Error("onStart threw");
+    const played = player.play(chunks.open, {
+      signal: new AbortController().signal,
+      onStart: () => {
+        throw failure;
+      },
+    });
+    player.pause();
+    await chunks.push(100);
+    expect(() => player.resume()).not.toThrow();
+    await expect(played).rejects.toBe(failure);
+    expect(chunks.state.returned).toBe(true);
+    expect(chunks.state.signal!.aborted).toBe(true);
+    expect(audio.nodes[0]!.stoppedAt).toBe(0);
   });
 
   it("refuses to play before the start gesture primed the output", async () => {
