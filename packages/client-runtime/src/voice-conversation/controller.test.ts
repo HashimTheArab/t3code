@@ -2661,6 +2661,87 @@ describe("front model", () => {
     expect(link.sent.map((message) => message.type)).toEqual(["standby", "resume", "standby"]);
   });
 
+  it("a session ready during a held pause with the microphone open is never put on standby", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    h.controller.pause("transcription-lost");
+    link.ready();
+    await h.controller.resume();
+
+    expect(h.status()).toEqual({ kind: "listening" });
+    expect(link.sent.map((message) => message.type)).toEqual([]);
+  });
+
+  it("a send that fails while a later answer with no delegate still plays leaves that answer alone", async () => {
+    const { h, e, link } = await engaged();
+    h.controller.headphones(true);
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    await h.say("what is it doing");
+    await e.sent(link, "utterance", 2);
+    link.emit(delta("Running the tests.", "u2", "r2"));
+    link.emit(replyEnd("u2", undefined, "r2"));
+
+    await h.settle(0, { kind: "unsent", reason: { kind: "failed" } });
+    expect(h.sounds[0]!.signal.aborted).toBe(false);
+    expect(await h.drain()).toEqual(["Running the tests.", UNSENT]);
+    expect(e.ofType(link, "interrupt")).toEqual([]);
+    h.controller.frontModel.use(false);
+    h.controller.frontModel.use(true);
+    await link.release();
+    expect((await e.link(1)).history).toEqual([
+      { user: "run the tests", reply: "" },
+      { user: "what is it doing", reply: "Running the tests." },
+    ]);
+  });
+
+  it("a direct send that fails behind the front model's held delegate plays the correction", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const first = await e.link(0);
+    first.ready();
+    h.controller.frontModel.use(false);
+    h.controller.headphones(true);
+    await h.say("push main");
+    expect(h.texts()).toEqual(["push main"]);
+    h.controller.frontModel.use(true);
+    await first.release();
+    const link = await e.link(1);
+    link.ready();
+    await h.say("and tag it");
+    await e.sent(link, "utterance");
+    link.emit(delta("Tagging it.", "u1"));
+    link.emit(verbatim("u1"));
+    link.emit(replyEnd("u1"));
+
+    await h.settle(0, { kind: "unsent", reason: { kind: "failed" } });
+    expect(h.items()).toEqual([
+      ["push main", "unsent", "failed"],
+      ["and tag it", "unsent", "preceding-unsent"],
+    ]);
+    expect(await h.drain()).toEqual(["Tagging it.", UNSENT]);
+  });
+
+  it("a request opening over a waiting send and a held delegate plays one correction", async () => {
+    const { h, e, link } = await engaged({ shared: sharedLedger({ lane: true }) });
+    h.controller.headphones(true);
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    await h.say("and push main");
+    await e.sent(link, "utterance", 2);
+    link.emit(delta("Pushing main.", "u2", "r2"));
+    link.emit(verbatim("u2", "d2"));
+    link.emit(replyEnd("u2", undefined, "r2"));
+
+    h.request(true);
+    expect(h.items()).toEqual([
+      ["run the tests", "unsent", "request"],
+      ["and push main", "unsent", "request"],
+    ]);
+    expect(await h.drain()).toEqual(["Pushing main.", UNSENT]);
+  });
+
   it("an utterance whose session never becomes ready fails after 4 s and is offered back", async () => {
     const e = fakeEngine();
     const h = await harness({ engine: e });

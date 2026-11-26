@@ -720,12 +720,19 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     emit();
   }
 
+  // Unsent speech is offered back, with one correction for the waiting sends and the awaited turn.
+  function withdraw(
+    reason: Extract<SpokenRecoveryReason, { kind: "request" | "connection-lost" | "editing" }>,
+  ) {
+    const corrected = ledger.withdraw(threadId, reason);
+    frontModel?.abandon(reason, corrected);
+  }
+
   function setRequest(open: boolean) {
     if (open === requestOpen) return;
     requestOpen = open;
     if (open) {
-      frontModel?.abandon({ kind: "request" });
-      ledger.withdraw(threadId);
+      withdraw({ kind: "request" });
       if (current) current.withheld ??= { kind: "request" };
     }
     sync();
@@ -753,7 +760,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       if (settled.kind === "sent") speech.sent();
       else {
         if (current) current.withheld ??= { kind: "preceding-unsent" };
-        frontModel?.preceded();
+        frontModel?.preceded(settled.corrected);
       }
     }
     sync();
@@ -810,10 +817,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       if (phase.kind === "paused" && phase.reason === "connection-lost") return;
       phase = { kind: "paused", reason };
       dropCurrent();
-      if (reason === "connection-lost") {
-        frontModel?.abandon({ kind: "connection-lost" });
-        ledger.withdraw(threadId, { kind: "connection-lost" });
-      }
+      if (reason === "connection-lost") withdraw({ kind: "connection-lost" });
       sync();
     },
     suspend(reason, on) {
@@ -821,10 +825,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       if (on) {
         suspended.add(reason);
         dropCurrent();
-        if (reason === "editing") {
-          frontModel?.abandon({ kind: "editing" });
-          ledger.withdraw(threadId, { kind: "editing" });
-        }
+        if (reason === "editing") withdraw({ kind: "editing" });
       } else suspended.delete(reason);
       sync();
     },
