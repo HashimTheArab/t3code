@@ -922,9 +922,11 @@ export const make = Effect.gen(function* () {
       Effect.ignore,
     );
 
-  // Plain HTTP routes are unusable from an HTTPS page, which blocks mixed content.
-  const allowInsecureRoutes =
-    typeof globalThis.location === "undefined" || globalThis.location.protocol !== "https:";
+  // Plain HTTP routes are unusable from an HTTPS page, which blocks mixed content. Typed without
+  // the DOM library, which the evals package compiles this module without.
+  const pageLocation = (globalThis as { readonly location?: { readonly protocol: string } })
+    .location;
+  const allowInsecureRoutes = pageLocation === undefined || pageLocation.protocol !== "https:";
 
   /**
    * Learned routes reuse the active route's credential, so they do not revoke pull request routing
