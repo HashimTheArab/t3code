@@ -1,7 +1,8 @@
 import * as Schema from "effect/Schema";
-import { expect, it } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import {
+  appendFrontModelExchange,
   EnvironmentSpeechModel,
   EnvironmentSpeechStatus,
   FRONT_MODEL_HISTORY_MAX_EXCHANGES,
@@ -128,6 +129,49 @@ it("front model history round-trips through the client-held form and rejects an 
   expect(() => decodeHistory([{ user: "", reply: "x".repeat(1_001) }])).toThrow();
 });
 
+describe("front model history", () => {
+  const exchange = (user: string, speech: string, heardChars?: number) =>
+    appendFrontModelExchange([], {
+      user,
+      speech,
+      ...(heardChars === undefined ? {} : { heardChars }),
+    })[0];
+
+  it("stores a cut reply as what was heard plus a marker, even when all of it was heard", () => {
+    expect(exchange("fix it", "Let me pass that on. Then I can tell you more.", 20)).toEqual({
+      user: "fix it",
+      reply: "Let me pass that on. [interrupted]",
+    });
+    expect(exchange("fix it", "Let me pass that on.", 0)?.reply).toBe("[interrupted]");
+    expect(exchange("fix it", "🦊🦊 done", 3)?.reply).toBe("🦊 [interrupted]");
+    // Each side holds different reply text past what was heard, so a cut never reads as whole.
+    expect(exchange("fix it", "Let me pass that on.", 99)?.reply).toBe(
+      "Let me pass that on. [interrupted]",
+    );
+    expect(exchange(" fix it ", " Let me pass that on. ")).toEqual({
+      user: "fix it",
+      reply: "Let me pass that on.",
+    });
+  });
+
+  it("keeps the newest exchanges within the cap and every string within its bound", () => {
+    let history: FrontModelHistory = [];
+    for (let turn = 1; turn <= FRONT_MODEL_HISTORY_MAX_EXCHANGES + 5; turn += 1) {
+      history = appendFrontModelExchange(history, { user: `turn ${turn}`, speech: "Okay." });
+    }
+    expect(history).toHaveLength(FRONT_MODEL_HISTORY_MAX_EXCHANGES);
+    expect(history[0]?.user).toBe("turn 6");
+    expect(history.at(-1)?.user).toBe(`turn ${FRONT_MODEL_HISTORY_MAX_EXCHANGES + 5}`);
+    const long = appendFrontModelExchange([], {
+      user: "u".repeat(9_000),
+      speech: "r".repeat(9_000),
+      heardChars: 8_000,
+    });
+    expect(() => decodeHistory(long)).not.toThrow();
+    expect(long[0]?.reply.endsWith(" [interrupted]")).toBe(true);
+  });
+});
+
 const voiceClientMessages: ReadonlyArray<VoiceSessionClientMessage> = [
   { type: "context", stateBlock: "Thread state: running." },
   { type: "utterance", utteranceId: "u1", transcript: "run the tests" },
@@ -150,7 +194,9 @@ const voiceEvents: ReadonlyArray<VoiceSessionEvent> = [
   { type: "delegate", delegationId: "d1", utteranceId: "u1", mode: "verbatim" },
   { type: "delegate", delegationId: "d1", utteranceId: "u1", mode: "rewrite", text: "Fix it" },
   { type: "error", code: "turn-failed", utteranceId: "u1" },
+  { type: "error", code: "turn-failed", utteranceId: "u1", reason: "rejected-key" },
   { type: "closed", reason: "idle" },
+  { type: "closed", reason: "consent-required" },
 ];
 
 const decodeVoiceMessage = Schema.decodeUnknownSync(VoiceSessionClientMessage);
@@ -167,10 +213,19 @@ it("voice session messages round-trip and unknown or out-of-bounds ones are reje
   for (const event of voiceEvents) expect(decodeVoiceEvent(encodeVoiceEvent(event))).toEqual(event);
   const start = { threadId: "thread-1", engine: "fake", history: [{ user: "hi", reply: "hello" }] };
   expect(decodeVoiceStart(start)).toEqual(start);
-  expect(encodeVoiceError(new VoiceSessionError({ code: "session-limit" }))).toEqual({
-    _tag: "VoiceSessionError",
-    code: "session-limit",
-  });
+  const cascade = {
+    ...start,
+    engine: "cascade",
+    runtime: { kind: "textGenerator", instanceId: "router", model: "claude-haiku-5-5" },
+  };
+  expect(decodeVoiceStart(cascade)).toEqual(cascade);
+  expect(() => decodeVoiceStart({ ...cascade, runtime: { kind: "claude" } })).toThrow();
+  for (const code of ["session-limit", "policy-blocked"] as const) {
+    expect(encodeVoiceError(new VoiceSessionError({ code }))).toEqual({
+      _tag: "VoiceSessionError",
+      code,
+    });
+  }
 
   for (const invalid of [
     { type: "audio", utteranceId: "u1" },

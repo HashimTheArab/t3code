@@ -724,6 +724,22 @@ describe("serverSettings helpers", () => {
     expect(current.usagePriceOverrides["example-model"]?.cacheReadCostPerMillionTokens).toBe(0.5);
   });
 
+  it("records voice front-model consent per destination, so revoking one keeps the others", () => {
+    const granted = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      voiceFrontModelConsent: { "https://api.anthropic.com": true },
+    });
+    const both = applyServerSettingsPatch(granted, {
+      voiceFrontModelConsent: { "https://openrouter.ai": true },
+    });
+    const revoked = applyServerSettingsPatch(both, {
+      voiceFrontModelConsent: { "https://api.anthropic.com": false },
+    });
+    expect(revoked.voiceFrontModelConsent).toEqual({
+      "https://api.anthropic.com": false,
+      "https://openrouter.ai": true,
+    });
+  });
+
   it("stores background activity profiles as a versioned object and syncs legacy aliases", () => {
     const next = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       backgroundActivity: {
