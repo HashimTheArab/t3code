@@ -457,6 +457,12 @@ import {
   ScheduledTaskMutationResult,
 } from "./scheduledTask.ts";
 import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
+import {
+  VoiceSessionError,
+  VoiceSessionEvent,
+  VoiceSessionSend,
+  VoiceSessionStart,
+} from "./speech.ts";
 import { AgentFeedbackAnswerInput, AgentFeedbackRequestError } from "./agentFeedback.ts";
 import {
   ProjectCloneActionInput,
@@ -742,7 +748,24 @@ export const WS_METHODS = {
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
   subscribeResourceTelemetry: "subscribeResourceTelemetry",
+
+  voiceSessionOpen: "voice.session.open",
+  voiceSessionSend: "voice.session.send",
 } as const;
+
+const WsVoiceSessionOpenRpc = Rpc.make(WS_METHODS.voiceSessionOpen, {
+  payload: VoiceSessionStart,
+  success: VoiceSessionEvent,
+  error: Schema.Union([VoiceSessionError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+/** Resolves once the session accepted the message, not when the engine answered. */
+const WsVoiceSessionSendRpc = Rpc.make(WS_METHODS.voiceSessionSend, {
+  payload: VoiceSessionSend,
+  success: Schema.Void,
+  error: Schema.Union([VoiceSessionError, EnvironmentAuthorizationError]),
+});
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
   payload: ServerUpsertKeybindingInput,
@@ -2712,6 +2735,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeServerLifecycleRpc,
   WsSubscribeAuthAccessRpc,
   WsSubscribeResourceTelemetryRpc,
+  WsVoiceSessionOpenRpc,
+  WsVoiceSessionSendRpc,
   WsOrchestrationV2DispatchCommandRpc,
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2GetNativeChildWorkRpc,

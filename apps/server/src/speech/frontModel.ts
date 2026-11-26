@@ -1,4 +1,8 @@
-import { type FrontModelHistory, leadsWithCommand } from "@t3tools/contracts";
+import {
+  type FrontModelHistory,
+  type FrontModelProblem,
+  leadsWithCommand,
+} from "@t3tools/contracts";
 
 /** The voice front's system prompt; every runtime sends it unchanged. */
 export const FRONT_MODEL_PROMPT = `You are the voice front for the user's coding agent in T3 Code. The user talks to you while the agent works in their thread. You never do the work and never decide it: you answer briefly, and you pass the user's requests on to the agent.
@@ -49,9 +53,6 @@ export function frontModelTurn(input: {
 export type FrontModelSend =
   | { readonly mode: "verbatim" }
   | { readonly mode: "rewrite"; readonly text: string };
-
-/** Why a reply sends nothing although it may have meant to; the client shows the unsent row. */
-export type FrontModelProblem = "incomplete" | "malformed" | "empty-speech";
 
 export interface FrontModelReply {
   readonly speech: string;

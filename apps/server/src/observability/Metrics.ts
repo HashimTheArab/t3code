@@ -131,6 +131,31 @@ export const secretRefsConsumedTotal = Metric.counter("t3_secret_refs_consumed_t
   description: "Secret refs tools tried to use, by result.",
 });
 
+// Per voice turn, from the client's trace (ms after its endpoint) and the server's engine stages.
+export const voiceTurnTranscript = Metric.timer("t3_voice_turn_transcript", {
+  description: "Voice turn: endpoint to final transcript, as the client measured it.",
+});
+
+export const voiceTurnFirstDelta = Metric.timer("t3_voice_turn_first_delta", {
+  description: "Voice turn: endpoint to the first reply text on the client.",
+});
+
+export const voiceTurnFirstClause = Metric.timer("t3_voice_turn_first_clause", {
+  description: "Voice turn: endpoint to the first speakable clause on the client.",
+});
+
+export const voiceTurnFirstAudio = Metric.timer("t3_voice_turn_first_audio", {
+  description: "Voice turn: endpoint to the first reply audio, including output latency.",
+});
+
+export const voiceTurnEngineFirstDelta = Metric.timer("t3_voice_turn_engine_first_delta", {
+  description: "Voice turn: engine turn start to its first reply delta on the server.",
+});
+
+export const voiceTurnEngineReply = Metric.timer("t3_voice_turn_engine_reply", {
+  description: "Voice turn: engine turn start to the end of its reply on the server.",
+});
+
 export const metricAttributes = (
   attributes: Readonly<Record<string, unknown>>,
 ): ReadonlyArray<[string, string]> => Object.entries(compactMetricAttributes(attributes));

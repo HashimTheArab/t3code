@@ -6,6 +6,11 @@ import {
   EnvironmentSpeechStatus,
   FRONT_MODEL_HISTORY_MAX_EXCHANGES,
   FrontModelHistory,
+  STATE_BLOCK_MAX_CHARS,
+  VoiceSessionClientMessage,
+  VoiceSessionError,
+  VoiceSessionEvent,
+  VoiceSessionStart,
 } from "./speech.ts";
 
 const decodeStatus = Schema.decodeUnknownSync(EnvironmentSpeechStatus);
@@ -118,4 +123,68 @@ it("front model history round-trips through the client-held form and rejects an 
   ).toThrow();
   expect(() => decodeHistory([{ user: "x".repeat(2_001), reply: "" }])).toThrow();
   expect(() => decodeHistory([{ user: "", reply: "x".repeat(1_001) }])).toThrow();
+});
+
+const voiceClientMessages: ReadonlyArray<VoiceSessionClientMessage> = [
+  { type: "context", stateBlock: "Thread state: running." },
+  { type: "utterance", utteranceId: "u1", transcript: "run the tests" },
+  { type: "interrupt", replyId: "r1", heardChars: 12 },
+  { type: "standby" },
+  { type: "resume" },
+  { type: "trace", utteranceId: "u1", transcriptMs: 120.5, firstAudioMs: 700 },
+  { type: "end" },
+];
+const voiceEvents: ReadonlyArray<VoiceSessionEvent> = [
+  {
+    type: "ready",
+    sessionId: "s1",
+    capabilities: { input: "transcript", output: "text", bargeIn: "client" },
+  },
+  { type: "reply.delta", replyId: "r1", utteranceId: "u1", text: "Sure." },
+  { type: "reply.end", replyId: "r1", utteranceId: "u1" },
+  { type: "reply.end", replyId: "r1", utteranceId: "u1", problem: "malformed" },
+  { type: "delegate", delegationId: "d1", utteranceId: "u1", mode: "verbatim" },
+  { type: "delegate", delegationId: "d1", utteranceId: "u1", mode: "rewrite", text: "Fix it" },
+  { type: "error", code: "turn-failed", utteranceId: "u1" },
+  { type: "closed", reason: "idle" },
+];
+
+const decodeVoiceMessage = Schema.decodeUnknownSync(VoiceSessionClientMessage);
+const encodeVoiceMessage = Schema.encodeSync(VoiceSessionClientMessage);
+const decodeVoiceEvent = Schema.decodeUnknownSync(VoiceSessionEvent);
+const encodeVoiceEvent = Schema.encodeSync(VoiceSessionEvent);
+const decodeVoiceStart = Schema.decodeUnknownSync(VoiceSessionStart);
+const encodeVoiceError = Schema.encodeSync(VoiceSessionError);
+
+it("voice session messages round-trip and unknown or out-of-bounds ones are rejected", () => {
+  for (const message of voiceClientMessages) {
+    expect(decodeVoiceMessage(encodeVoiceMessage(message))).toEqual(message);
+  }
+  for (const event of voiceEvents) expect(decodeVoiceEvent(encodeVoiceEvent(event))).toEqual(event);
+  const start = { threadId: "thread-1", engine: "fake", history: [{ user: "hi", reply: "hello" }] };
+  expect(decodeVoiceStart(start)).toEqual(start);
+  expect(encodeVoiceError(new VoiceSessionError({ code: "session-limit" }))).toEqual({
+    _tag: "VoiceSessionError",
+    code: "session-limit",
+  });
+
+  for (const invalid of [
+    { type: "audio", utteranceId: "u1" },
+    { type: "played", replyId: "r1" },
+    { type: "utterance", utteranceId: "u1" },
+    { type: "context", stateBlock: "x".repeat(STATE_BLOCK_MAX_CHARS + 1) },
+    { type: "utterance", utteranceId: "u1", transcript: "x".repeat(4_001) },
+    { type: "utterance", utteranceId: "x".repeat(129), transcript: "hi" },
+    { type: "interrupt", replyId: "r1", heardChars: -1 },
+    { type: "trace", utteranceId: "u1", firstDeltaMs: 120_001 },
+  ]) {
+    expect(() => decodeVoiceMessage(invalid)).toThrow();
+  }
+  for (const invalid of [
+    { type: "reply.cancelled", replyId: "r1" },
+    { type: "delegate", delegationId: "d1", utteranceId: "u1", mode: "rewrite" },
+    { type: "closed", reason: "revoked" },
+  ]) {
+    expect(() => decodeVoiceEvent(invalid)).toThrow();
+  }
 });

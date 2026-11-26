@@ -5,6 +5,7 @@ import {
   type FrontModelHistory,
   type OrchestrationV2PendingRuntimeRequestSummary,
   type OrchestrationV2ThreadProjection,
+  STATE_BLOCK_MAX_CHARS,
 } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { isOrchestrationV2HeldRun } from "@t3tools/shared/orchestrationV2Timeline";
@@ -24,9 +25,6 @@ import * as DateTime from "effect/DateTime";
 
 import { getUserQueuedThreadRuns, resolveActiveThreadRun } from "../state/threadWorkflows.ts";
 import { type PendingRequestKinds, requestAnnouncement, runAnswerItems } from "./events.ts";
-
-/** UTF-16 units; the reserved parts fit in about 5,200, so activity always keeps room. */
-export const STATE_BLOCK_MAX_CHARS = 8_000;
 
 export interface ThreadStateInput {
   readonly projection: OrchestrationV2ThreadProjection;

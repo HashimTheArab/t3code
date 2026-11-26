@@ -60,6 +60,5 @@ export {
 export {
   appendFrontModelExchange,
   buildThreadStateBlock,
-  STATE_BLOCK_MAX_CHARS,
   type ThreadStateInput,
 } from "./stateBlock.ts";
