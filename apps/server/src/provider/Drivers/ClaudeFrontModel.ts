@@ -47,7 +47,11 @@ import type { ClaudeModelCatalog } from "../ClaudeModelCatalog.ts";
 import type { ClaudeCapabilitiesProbe } from "../ClaudeProvider.ts";
 import { resolveClaudeSdkExecutablePath } from "./ClaudeExecutable.ts";
 import { hasClaudeManagedMcpConfig, makeClaudeEnvironment } from "./ClaudeHome.ts";
-import { customClaudeApiEndpointHost, readClaudeSettingsEnv } from "./ClaudeSkills.ts";
+import {
+  customClaudeApiEndpointHost,
+  readClaudeSettingsEnv,
+  readClaudeUserSettings,
+} from "./ClaudeSkills.ts";
 
 /** The first CLI recorded answering `/clear` with no API request; above `client_composed`'s 2.1.248. */
 const CLAUDE_FRONT_MODEL_MIN_VERSION = "2.1.304";
@@ -127,11 +131,13 @@ export const resolveClaudeFrontModelRoute = Effect.fn("resolveClaudeFrontModelRo
   processEnv: NodeJS.ProcessEnv,
 ) {
   const env = yield* makeClaudeEnvironment(config, processEnv);
-  const settingsEnv: Readonly<Record<string, unknown>> = yield* readClaudeSettingsEnv(
-    config,
-    undefined,
-    env,
-  );
+  // Credentials come from the user's settings; the base URL also from managed settings. The CLI
+  // applies managed settings itself, and the snapshot check refuses a route they would change.
+  const userEnv = (yield* readClaudeUserSettings(config, undefined, env))?.env;
+  const settingsEnv: Readonly<Record<string, unknown>> = {
+    ...(typeof userEnv === "object" && userEnv !== null ? userEnv : {}),
+    ...(yield* readClaudeSettingsEnv(config, undefined, env)),
+  };
   const read = (name: string) => {
     const value = settingsEnv[name] ?? env[name];
     return typeof value === "string"
