@@ -49,8 +49,11 @@ export interface SpeechDeps {
 export interface SpeechClause {
   readonly text: string;
   audio(latencyMs?: number): void;
-  /** Once, however it leaves the queue: `played` only when its sound ended on its own. */
-  done(played: boolean): void;
+  /**
+   * Once, however it leaves the queue. `reached`: its sound ended on its own, or Voice off turned
+   * replies into captions only, so the user reads it instead.
+   */
+  done(reached: boolean): void;
 }
 
 type Item =
@@ -122,11 +125,11 @@ export function createSpeechQueue(
   }
 
   // Every way out of the queue reports a clause, so its owner never waits on it.
-  function drop(removed: (item: Item) => boolean) {
+  function drop(removed: (item: Item) => boolean, reached = false) {
     const gone = queue.filter(removed);
     queue = queue.filter((item) => !removed(item));
-    if (playing !== null && removed(playing.item)) playing.settle(false);
-    for (const item of gone) if (item.kind === "clause") item.clause.done(false);
+    if (playing !== null && removed(playing.item)) playing.settle(reached);
+    for (const item of gone) if (item.kind === "clause") item.clause.done(reached);
   }
 
   // Returns whether a sound started.
@@ -227,7 +230,7 @@ export function createSpeechQueue(
       queue.push({ kind: "cue", cue: "sent" });
       pump();
     },
-    /** False, queueing nothing, under Voice off. */
+    /** False, queueing nothing, under Voice off or once ended. */
     clause(clause: SpeechClause): boolean {
       if (voiceOff || ended) return false;
       queue.push({ kind: "clause", clause });
@@ -250,7 +253,7 @@ export function createSpeechQueue(
     /** Cues keep playing; agent text and announcements stop until it is turned back on. */
     voiceOff(off: boolean) {
       voiceOff = off;
-      if (off) drop((item) => item.kind !== "cue");
+      if (off) drop((item) => item.kind !== "cue", true);
     },
     end() {
       ended = true;

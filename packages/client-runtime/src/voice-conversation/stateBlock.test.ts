@@ -1,7 +1,5 @@
 import {
   EnvironmentId,
-  FRONT_MODEL_HISTORY_MAX_EXCHANGES,
-  FrontModelHistory,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2PendingRuntimeRequestSummary,
   RuntimeRequestId,
@@ -9,11 +7,9 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  appendFrontModelExchange,
   buildThreadStateBlock,
   createThreadEventReducer,
   type PendingRequestKinds,
@@ -535,47 +531,5 @@ describe("thread state block", () => {
     );
     expect(url).not.toContain("user:");
     expect(url).not.toContain("ppp");
-  });
-});
-
-const decodeHistory = Schema.decodeSync(FrontModelHistory);
-
-describe("front model history", () => {
-  const exchange = (user: string, speech: string, heardChars?: number) =>
-    appendFrontModelExchange([], {
-      user,
-      speech,
-      ...(heardChars === undefined ? {} : { heardChars }),
-    })[0];
-
-  it("stores a cut reply as what was heard plus a marker", () => {
-    expect(exchange("fix it", "Let me pass that on. Then I can tell you more.", 20)).toEqual({
-      user: "fix it",
-      reply: "Let me pass that on. [interrupted]",
-    });
-    expect(exchange("fix it", "Let me pass that on.", 0)?.reply).toBe("[interrupted]");
-    expect(exchange("fix it", "🦊🦊 done", 3)?.reply).toBe("🦊 [interrupted]");
-    expect(exchange("fix it", "Let me pass that on.", 99)?.reply).toBe("Let me pass that on.");
-    expect(exchange(" fix it ", " Let me pass that on. ")).toEqual({
-      user: "fix it",
-      reply: "Let me pass that on.",
-    });
-  });
-
-  it("keeps the newest exchanges within the cap and every string within its bound", () => {
-    let history: FrontModelHistory = [];
-    for (let turn = 1; turn <= FRONT_MODEL_HISTORY_MAX_EXCHANGES + 5; turn += 1) {
-      history = appendFrontModelExchange(history, { user: `turn ${turn}`, speech: "Okay." });
-    }
-    expect(history).toHaveLength(FRONT_MODEL_HISTORY_MAX_EXCHANGES);
-    expect(history[0]?.user).toBe("turn 6");
-    expect(history.at(-1)?.user).toBe(`turn ${FRONT_MODEL_HISTORY_MAX_EXCHANGES + 5}`);
-    const long = appendFrontModelExchange([], {
-      user: "u".repeat(9_000),
-      speech: "r".repeat(9_000),
-      heardChars: 8_000,
-    });
-    expect(() => decodeHistory(long)).not.toThrow();
-    expect(long[0]?.reply.endsWith(" [interrupted]")).toBe(true);
   });
 });

@@ -109,7 +109,8 @@ const end = (replyId: string, utteranceId: string) =>
   ({ type: "reply.end", replyId, utteranceId }) as const;
 const verbatim = (delegationId: string, utteranceId: string) =>
   ({ type: "delegate", delegationId, utteranceId, mode: "verbatim" }) as const;
-const cancelled = (call: "context" | "interrupt") => ({ type: "cancelled", call }) as const;
+const cancelled = (call: "context" | "interrupt" | "turn") =>
+  ({ type: "cancelled", call }) as const;
 const english = { transcript: "en", ui: "en" };
 const admit = (
   service: Service,
@@ -378,6 +379,30 @@ it.effect("a turn that fails while its cut is applying stays busy until the cut 
     yield* Fiber.join(cutting);
     assert.strictEqual(yield* admit(service, session.sessionId, "u2", "the second"), "started");
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "a cut cancels the engine's reply before the next turn may start, and that is no failed turn",
+  () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeVoiceEngine({ turnGate: yield* Deferred.make<void>() });
+      const service = yield* serviceWith(fake.engine);
+      const session = yield* openSession(service);
+      yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "read it" });
+      yield* fake.emit(delta("r1", "u1", "The first"));
+      yield* session.next;
+      // A turn already woke the engine.
+      yield* service.onset(alice, session.sessionId, 0);
+      yield* session.send({ type: "interrupt", replyId: "r1", heardChars: 3 });
+      assert.deepStrictEqual((yield* takeCalls(fake.calls, 4)).slice(1), [
+        { type: "turn", utteranceId: "u1", transcript: "read it" },
+        { type: "interrupt", replyId: "r1", heardChars: 3 },
+        cancelled("turn"),
+      ]);
+      yield* session.send({ type: "utterance", utteranceId: "u2", transcript: "the second" });
+      yield* fake.emit(delta("r2", "u2", "Sure."));
+      assert.deepStrictEqual(yield* session.next, delta("r2", "u2", "Sure."));
+    }).pipe(Effect.scoped),
 );
 
 // Every op yields, and one side starts `lag` yields after the other, so the calls interleave at each step.

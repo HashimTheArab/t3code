@@ -73,5 +73,9 @@ describe("voice-front dry run", () => {
       cases.find((entry) => entry.id === "interrupted-reply-then-correction")!,
     );
     expect(interrupted.user).toContain('"you":"Let me pass that on [interrupted]"');
+    const fullyHeard = caseInput(
+      cases.find((entry) => entry.id === "fully-heard-cut-then-follow-up")!,
+    );
+    expect(fullyHeard.user).toContain('"you":"Two auth tests fail. [interrupted]"');
   });
 });

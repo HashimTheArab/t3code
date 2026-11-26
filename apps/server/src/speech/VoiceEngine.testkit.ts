@@ -14,7 +14,7 @@ export type FakeVoiceEngineCall =
   | { readonly type: "context"; readonly stateBlock: string }
   | { readonly type: "interrupt"; readonly replyId: string; readonly heardChars: number }
   // A gated call that was interrupted before its gate opened.
-  | { readonly type: "cancelled"; readonly call: "context" | "interrupt" }
+  | { readonly type: "cancelled"; readonly call: "context" | "interrupt" | "turn" }
   | { readonly type: "prewarm" }
   | { readonly type: "close" };
 
@@ -43,7 +43,10 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
     | undefined;
   const fail = (operation: "open" | "turn") =>
     new VoiceEngine.VoiceEngineError({ engine: id, operation, cause: "scripted failure" });
-  const gated = (call: "context" | "interrupt", gate: Deferred.Deferred<void> | undefined) =>
+  const gated = (
+    call: "context" | "interrupt" | "turn",
+    gate: Deferred.Deferred<void> | undefined,
+  ) =>
     gate
       ? Deferred.await(gate).pipe(
           Effect.onInterrupt(() => Queue.offer(calls, { type: "cancelled", call })),
@@ -71,7 +74,7 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
       return {
         turn: (input) =>
           Queue.offer(calls, { type: "turn", ...input }).pipe(
-            Effect.andThen(options.turnGate ? Deferred.await(options.turnGate) : Effect.void),
+            Effect.andThen(gated("turn", options.turnGate)),
             Effect.andThen(
               options.failTurn === "error"
                 ? Effect.fail(fail("turn"))

@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { SPOKEN_HEARD_MAX_CHARS } from "./composerContext.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
 
 export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
   Schema.isMaxLength(4096),
@@ -429,8 +430,8 @@ export const SpeechStreamEvent = Schema.Union([
 export type SpeechStreamEvent = typeof SpeechStreamEvent.Type;
 
 export const FRONT_MODEL_HISTORY_MAX_EXCHANGES = 20;
-export const FRONT_MODEL_USER_MAX_CHARS = 2_000;
-export const FRONT_MODEL_REPLY_MAX_CHARS = 1_000;
+const FRONT_MODEL_USER_MAX_CHARS = 2_000;
+const FRONT_MODEL_REPLY_MAX_CHARS = 1_000;
 
 /** One voice exchange as the user heard it. */
 export const FrontModelExchange = Schema.Struct({
@@ -444,6 +445,35 @@ export const FrontModelHistory = Schema.Array(FrontModelExchange).check(
   Schema.isMaxLength(FRONT_MODEL_HISTORY_MAX_EXCHANGES),
 );
 export type FrontModelHistory = typeof FrontModelHistory.Type;
+
+const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
+/** `text` cut to at most `max` UTF-16 units, never splitting a surrogate pair. */
+export const cutAt = (text: string, max: number) =>
+  text.slice(0, isHighSurrogate(text.charCodeAt(max - 1)) ? max - 1 : max);
+const INTERRUPTED = "[interrupted]";
+
+/**
+ * `history` with one more exchange, the oldest dropped past the cap. `heardChars` is how much of
+ * `speech` the user heard when it is not all of it; the marker then always follows, so both sides
+ * settle a cut alike whatever reply text each one holds.
+ */
+export function appendFrontModelExchange(
+  history: FrontModelHistory,
+  exchange: { readonly user: string; readonly speech: string; readonly heardChars?: number },
+): FrontModelHistory {
+  const reply =
+    exchange.heardChars === undefined
+      ? cutAt(exchange.speech.trim(), FRONT_MODEL_REPLY_MAX_CHARS)
+      : `${cutAt(
+          cutAt(exchange.speech, Math.max(0, exchange.heardChars)).trim(),
+          FRONT_MODEL_REPLY_MAX_CHARS - INTERRUPTED.length - 1,
+        )} ${INTERRUPTED}`.trimStart();
+  const next = [
+    ...history,
+    { user: cutAt(exchange.user.trim(), FRONT_MODEL_USER_MAX_CHARS), reply },
+  ];
+  return next.slice(-FRONT_MODEL_HISTORY_MAX_EXCHANGES);
+}
 
 /** UTF-16 units; the reserved parts fit in about 5,200, so activity always keeps room. */
 export const STATE_BLOCK_MAX_CHARS = 8_000;
@@ -467,10 +497,45 @@ export const VoiceEngineCapabilities = Schema.Struct({
 });
 export type VoiceEngineCapabilities = typeof VoiceEngineCapabilities.Type;
 
+export const VOICE_REWRITE_MAX_CHARS = 4_000;
+
+/** The engine whose front model runs on a `FrontModelRuntimeSelection`. */
+export const VOICE_ENGINE_CASCADE = "cascade";
+
+/** Which model the `cascade` engine's front model runs on. */
+export const FrontModelRuntimeSelection = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("textGenerator"),
+    instanceId: ProviderInstanceId,
+    model: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  }),
+]);
+export type FrontModelRuntimeSelection = typeof FrontModelRuntimeSelection.Type;
+
+/** Why a front model cannot run: refused at start, or lost mid-session. */
+export const FrontModelUnavailable = Schema.Literals([
+  "not-configured",
+  "policy-blocked",
+  // The user's words and thread state would go to a host they have not approved.
+  "consent-required",
+]);
+export type FrontModelUnavailable = typeof FrontModelUnavailable.Type;
+
+/** Why a front model's reply failed. */
+export const FrontModelFailure = Schema.Literals([
+  "timeout",
+  "rejected-key",
+  "rate-limited",
+  "unreachable",
+  "failed",
+]);
+export type FrontModelFailure = typeof FrontModelFailure.Type;
+
 export const VoiceSessionStart = Schema.Struct({
   threadId: ThreadId,
   engine: VoiceId,
   history: FrontModelHistory,
+  runtime: Schema.optionalKey(FrontModelRuntimeSelection),
 });
 export type VoiceSessionStart = typeof VoiceSessionStart.Type;
 
@@ -547,18 +612,26 @@ export const VoiceSessionEvent = Schema.Union([
     delegationId: VoiceId,
     utteranceId: VoiceId,
     mode: Schema.Literal("rewrite"),
-    text: TrimmedNonEmptyString.check(Schema.isMaxLength(4_000)),
+    text: TrimmedNonEmptyString.check(Schema.isMaxLength(VOICE_REWRITE_MAX_CHARS)),
   }),
   // Non-fatal: the session survives and the client shows the transcript as not sent.
   Schema.Struct({
     type: Schema.Literal("error"),
     code: Schema.Literal("turn-failed"),
     utteranceId: VoiceId,
+    reason: Schema.optionalKey(FrontModelFailure),
   }),
-  // The last event before the stream completes; `backlog`: the client stopped taking events.
+  // The last event before the stream completes; `backlog`: the client stopped taking events, and a
+  // `FrontModelUnavailable` reason: the front model may no longer run, as when consent is revoked.
   Schema.Struct({
     type: Schema.Literal("closed"),
-    reason: Schema.Literals(["ended", "idle", "engine-closed", "backlog"]),
+    reason: Schema.Literals([
+      "ended",
+      "idle",
+      "engine-closed",
+      "backlog",
+      ...FrontModelUnavailable.literals,
+    ]),
   }),
 ]);
 export type VoiceSessionEvent = typeof VoiceSessionEvent.Type;
@@ -579,6 +652,7 @@ export class VoiceSessionError extends Schema.TaggedError<VoiceSessionError>()(
       "turn-busy",
       // An interrupt for a reply other than the latest one.
       "not-current",
+      ...FrontModelUnavailable.literals,
     ]),
   },
 ) {

@@ -1,4 +1,4 @@
-import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import { appendFrontModelExchange, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
 import { frontModelTurn } from "../../apps/server/src/speech/frontModel.ts";
@@ -7,10 +7,7 @@ import {
   applyFixtureEvents,
   fixtureThread,
 } from "../../packages/client-runtime/src/voice-conversation/events.testFixtures.ts";
-import {
-  appendFrontModelExchange,
-  buildThreadStateBlock,
-} from "../../packages/client-runtime/src/voice-conversation/stateBlock.ts";
+import { buildThreadStateBlock } from "../../packages/client-runtime/src/voice-conversation/stateBlock.ts";
 import { v2Now } from "../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
 
 export interface Expectation {
@@ -181,6 +178,18 @@ export const cases: ReadonlyArray<VoiceFrontCase> = [
       send: "rewrite",
       rewriteMust: [/login/iu, /test/iu, /signup/iu],
     },
+  },
+  {
+    id: "fully-heard-cut-then-follow-up",
+    kind: "guard",
+    source:
+      "F5 front-model runtime: a cut always keeps the marker, even after the whole reply played",
+    experience:
+      "The user cut in just as the answer finished; the marked reply still lets the follow-up resolve from state.",
+    thread: answered("The login and signup tests fail on the new email validator."),
+    history: [{ user: "what's failing", speech: "Two auth tests fail.", heardChars: 20 }],
+    transcript: "which ones",
+    expect: { send: "none", speechMust: [/login/iu, /signup/iu] },
   },
   {
     id: "follow-up-constraint-kept",
