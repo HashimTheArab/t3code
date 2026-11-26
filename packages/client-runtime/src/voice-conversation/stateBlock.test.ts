@@ -52,9 +52,7 @@ describe("thread state block", () => {
         ...many.map((n) => t.fileChange("run-2", `edit-${n}`, [`src/file-${n}.ts`])),
         ...many
           .slice(0, 50)
-          .map((n) =>
-            t.command("run-2", `cmd-${n}`, "vp test", { exitCode: 1, output: `boom-${n} 🦊` }),
-          ),
+          .map((n) => t.command("run-2", `cmd-${n}`, `vp test boom-${n}`, { exitCode: n + 1 })),
         ...many
           .slice(0, 20)
           .map((n) => t.tool("run-2", `sent-${n}`, SEND_TO_USER, sent(`shown-${n}`))),
@@ -67,8 +65,8 @@ describe("thread state block", () => {
     expect(text).toContain("Last answer shortened; the full text is on screen.");
     expect(text).toContain("src/file-199.ts");
     expect(text).not.toContain("src/file-0.ts");
-    expect(text).toContain("command: exit 1: boom-49");
-    expect(text).not.toContain("boom-0 ");
+    expect(text).toContain("- command: exit 50\n");
+    expect(text).not.toContain("- command: exit 1\n");
     expect(text).toContain("shown-19");
   });
 
@@ -103,7 +101,7 @@ describe("thread state block", () => {
       if (name.startsWith("f"))
         return t.fileChange("run-2", name, [`src/${name}/${"deep/".repeat(40)}`]);
       if (name.startsWith("e"))
-        return t.command("run-2", name, "x", { exitCode: 1, output: `${name}${filler}` });
+        return t.tool("run-2", name, `${name}${"_tool".repeat(14)}`, { isError: true });
       if (name.startsWith("s"))
         return t.tool("run-2", name, SEND_TO_USER, sent(`${name}${filler}`));
       return t.steer("run-2", `${name}${filler}`, true, true);
@@ -242,25 +240,22 @@ describe("thread state block", () => {
     expect(text).toContain("Last answer shortened;");
   });
 
-  it("renders tool failures from wire metadata, never the command line", () => {
+  it("renders tool failures from wire metadata alone, never the command line", () => {
     const t = fixtureThread();
     const text = block(
       [
         t.run("run-1", "running"),
         t.command("run-1", "exit", "curl --user demo:demo https://example.test", { exitCode: 2 }),
-        t.command("run-1", "output", "vp test", {
-          exitCode: 1,
-          output: "\nFAIL stateBlock.test.ts\nmore detail",
-        }),
+        t.command("run-1", "output", "vp test", { exitCode: 1, outputOmitted: true }),
         t.command("run-1", "flagged", "rg secret", { outputIndicatesFailure: true }),
         t.command("run-1", "ok", "ls", { exitCode: 0 }),
         t.tool("run-1", "dynamic", "mcp__github__create_pr", { isError: true }),
       ].flat(),
     );
     expect(text).toContain(
-      "- command: exit 2\n- command: exit 1: FAIL stateBlock.test.ts\n- command: failed\n- mcp__github__create_pr: failed\n",
+      "- command: exit 2\n- command: exit 1\n- command: failed\n- mcp__github__create_pr: failed\n",
     );
-    for (const raw of ["curl", "demo:demo", "more detail", "rg secret"]) {
+    for (const raw of ["curl", "demo:demo", "vp test", "rg secret"]) {
       expect(text).not.toContain(raw);
     }
   });
@@ -277,6 +272,27 @@ describe("thread state block", () => {
       "Pending: A secret request is pending.",
     ]);
     expect(lines({ onScreen: true, secret: true })).toHaveLength(2);
+
+    const link = fixtureThread();
+    const linking = (status: "pending" | "linked") =>
+      applyFixtureEvents([link.run("run-1", "running"), link.link("run-1", "link", status)].flat())
+        .projection;
+    const linkReducer = createThreadEventReducer();
+    linkReducer.update(null, { projection: linking("pending"), sequence: 1 }, []);
+    expect(linkReducer.pendingRequest()).toBe(false); // a link card never holds voice back
+    const linkText = buildThreadStateBlock({
+      projection: linking("pending"),
+      requests: linkReducer.pendingRequestKinds(),
+      now: start,
+    });
+    expect(linkText).toContain("Pending: The agent needs you on screen.");
+    for (const detail of ["vps", "To run the tests"]) expect(linkText).not.toContain(detail);
+    const linked = buildThreadStateBlock({
+      projection: linking("linked"),
+      requests: NONE,
+      now: start,
+    });
+    expect(linked).not.toContain("Pending:");
 
     const t = fixtureThread();
     const reducer = createThreadEventReducer();
@@ -361,6 +377,10 @@ describe("thread state block", () => {
       "winter is coming",
       "abcdef.ghijkl.mnopqr",
       "user:pa55word",
+      "Escaped-Tail",
+      "Single-Tail",
+      "Hunter2Rocks",
+      "SplitPairValue",
     ];
     const ordinary = [
       "createThreadEventReducer",
@@ -375,6 +395,7 @@ describe("thread state block", () => {
       ...secrets.slice(0, 9),
       "password=hunter2",
       'client_secret: "winter is coming"',
+      String.raw`token: "abc\"Escaped-Tail" and api_key='x\'Single-Tail'`,
       "Authorization: Bearer abcdef.ghijkl.mnopqr",
       "https://user:pa55word@git.example.test/repo.git",
       ...ordinary,
@@ -384,6 +405,9 @@ describe("thread state block", () => {
         t.run("run-1", "running"),
         t.reply("run-1", "answer", answer),
         t.run("run-1", "completed"),
+        t.run("run-2", "running"),
+        t.tool("run-2", "sent", SEND_TO_USER, sent("Your new password:\nHunter2Rocks")),
+        t.steer("run-2", "my access_key =\n  SplitPairValue", true, true),
       ].flat(),
     );
     for (const secret of secrets) expect(text).not.toContain(secret);

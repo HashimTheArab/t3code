@@ -35,7 +35,7 @@ const TERMS_MAX = 600;
 // oxlint-disable t3code/no-untranslated-copy -- the front model reads these; they are never shown
 const SECTIONS = {
   files: { count: 20, chars: 200, label: "Changed files in this run:", tag: "changed-files" },
-  errors: { count: 5, chars: 240, label: "Tool errors in this run:", tag: "tool-errors" },
+  errors: { count: 5, label: "Tool errors in this run:", tag: "tool-errors" },
   screens: {
     count: 3,
     chars: 600,
@@ -59,10 +59,10 @@ const SEND_MARKER = /<\s*\/?\s*send\s*\/?\s*>?/giu;
 // What a cut can leave of a marker; the next text could complete it.
 const PARTIAL_MARKER = /<\s*\/?\s*(?:s(?:e(?:n)?)?)?\s*$/iu;
 const HEX_RUN = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/giu;
-// A value after a credential-looking key: quoted (to the end of the text when the quote never
-// closes), else up to whitespace. `=>` and `==` are code, not assignments.
+// A value after a credential-looking key: quoted, past escaped quotes and to the end of the text
+// when the quote never closes, else up to whitespace. `=>` and `==` are code, not assignments.
 const SECRET_PAIR = new RegExp(
-  String.raw`(?<=(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)["']?[ \t]*(?:[:=](?![=>])))[ \t]*(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s"'\x60,;]+)`,
+  String.raw`(?<=(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)["']?[ \t]*(?:[:=](?![=>])))[ \t]*(?:"(?:[^"\\]|\\[\s\S])*\\?(?:"|$)|'(?:[^'\\]|\\[\s\S])*\\?(?:'|$)|[^\s"'\x60,;]+)`,
   "giu",
 );
 const BEARER = /(?<=\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/giu;
@@ -115,8 +115,10 @@ function untrusted(text: string, max: number, flat: boolean): { text: string; cu
     const kept = cutAt(clean, window);
     clean = /\s/u.test(clean[kept.length]!) ? kept : kept.replace(/\S*$/u, "");
   }
-  clean = redact(stripMarkers(clean));
+  clean = stripMarkers(clean);
+  // Flattened first, so a key and its value on separate lines still read as a pair.
   if (flat) clean = clean.replace(/\s+/gu, " ").trim();
+  clean = redact(clean);
   if (clean.length > max) {
     cut = true;
     clean = cutAt(clean, max);
@@ -125,9 +127,6 @@ function untrusted(text: string, max: number, flat: boolean): { text: string; cu
 }
 
 const flatFact = (text: string, max: number) => untrusted(text, max, true).text;
-
-// An unclosed quote redacts to the end, so a secret crossing the line break still goes.
-const firstLine = (text: string, max: number) => flatFact(text.trimStart().split("\n", 1)[0]!, max);
 
 type Run = OrchestrationV2ThreadProjection["runs"][number];
 type Row = OrchestrationV2ThreadProjection["visibleTurnItems"][number];
@@ -199,22 +198,17 @@ interface Fact {
   readonly text: string;
 }
 
+// The wire drops command output and compacts tool output, so no error text reaches the client.
 function toolError(item: Item): string | null {
-  const max = SECTIONS.errors.chars;
   if (item.type === "command_execution") {
     if (item.status !== "failed" && !commandIndicatesFailure(item)) return null;
-    // The command line can carry credentials, so only the fixed label and failure metadata go in.
-    const head = item.exitCode === undefined ? "command: failed" : `command: exit ${item.exitCode}`;
-    const line = item.output === undefined ? "" : firstLine(item.output, max);
-    return line === "" ? head : `${head}: ${line}`;
+    // The command line can carry credentials, so only the fixed label and exit code go in.
+    return item.exitCode === undefined ? "command: failed" : `command: exit ${item.exitCode}`;
   }
   if (item.type === "dynamic_tool") {
     const failed =
       item.status === "failed" || compactDynamicToolOutput(item.output)?.isError === true;
-    if (!failed) return null;
-    const head = `${flatFact(item.toolName ?? "tool", TERM_MAX) || "tool"}: failed`;
-    const line = typeof item.output === "string" ? firstLine(item.output, max) : "";
-    return line === "" ? head : `${head}: ${line}`;
+    return failed ? `${flatFact(item.toolName ?? "tool", TERM_MAX) || "tool"}: failed` : null;
   }
   return null;
 }
@@ -283,7 +277,11 @@ export function buildThreadStateBlock(input: ThreadStateInput): string {
   ];
   const queued = getUserQueuedThreadRuns(projection).length;
   if (queued > 0) head.push(`Queued messages: ${queued}.`);
-  if (requests.onScreen) head.push(`Pending: ${requestAnnouncement(null)}`);
+  // A link card waits on the user but not the agent, so it is outside the voice request gate.
+  const linkPending = projection.turnItems.some(
+    (item) => item.type === "link_request" && item.linkStatus === "pending",
+  );
+  if (requests.onScreen || linkPending) head.push(`Pending: ${requestAnnouncement(null)}`);
   if (requests.secret) head.push("Pending: A secret request is pending.");
 
   const answer = lastAnswer(projection);

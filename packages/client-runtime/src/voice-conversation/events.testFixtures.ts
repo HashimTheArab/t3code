@@ -245,14 +245,14 @@ export function fixtureThread() {
         }),
       ];
     },
-    /** A command as the wire carries it: output only when `fields` gives it. */
+    /** A command as the wire carries it: never its output, only `outputOmitted`. */
     command(
       runId: string,
       key: string,
       input: string,
       fields: Pick<
         TurnItemOf<"command_execution">,
-        "exitCode" | "output" | "outputIndicatesFailure"
+        "exitCode" | "outputOmitted" | "outputIndicatesFailure"
       > & { readonly status?: "completed" | "failed" } = {},
     ) {
       const { status = "completed", ...rest } = fields;
@@ -265,6 +265,21 @@ export function fixtureThread() {
           type: "command_execution",
           input,
           ...rest,
+        }),
+      ];
+    },
+    link(runId: string, key: string, linkStatus: TurnItemOf<"link_request">["linkStatus"]) {
+      const item = base(key, runId);
+      const pending = linkStatus === "pending";
+      return [
+        event("turn-item.updated", {
+          ...item,
+          status: pending ? "waiting" : "completed",
+          completedAt: pending ? null : item.updatedAt,
+          type: "link_request",
+          url: "https://vps.example.test",
+          reason: "To run the tests on the vps",
+          linkStatus,
         }),
       ];
     },
