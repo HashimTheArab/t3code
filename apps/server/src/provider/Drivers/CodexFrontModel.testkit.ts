@@ -324,7 +324,6 @@ export const makeTestCodexInstance = Effect.fn("test.makeTestCodexInstance")(fun
       }),
   };
   const frontModel = yield* makeCodexFrontModel({
-    displayName: "Codex",
     binaryPath: "/opt/codex/bin/codex",
     homePath: input.homePath ?? "",
     processEnv: input.processEnv ?? { PATH: "/usr/bin" },

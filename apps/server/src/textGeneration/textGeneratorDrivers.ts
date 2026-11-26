@@ -1,7 +1,10 @@
 import type { TextGeneratorKind, TextGeneratorModel } from "@t3tools/contracts";
-import { FrontModelError } from "@t3tools/provider-core/server/frontModel";
+import { FrontModelError, type FrontModelGuard } from "@t3tools/provider-core/server/frontModel";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Sse from "effect/encoding/Sse";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -31,7 +34,7 @@ export class TextGeneratorRequestError extends Schema.TaggedError<TextGeneratorR
 export interface FrontModelRequest {
   readonly model: string;
   readonly system: string;
-  readonly recheck: Effect.Effect<void, FrontModelError>; // before each retry; stops it when sending is no longer allowed
+  readonly guard: FrontModelGuard; // every POST is dispatched under it
 }
 
 export interface TextGeneratorDriver {
@@ -153,8 +156,7 @@ export const FRONT_MODEL_TURN_DEADLINE = Duration.seconds(30);
 export const FRONT_MODEL_TURN_BYTES = 256 * 1024;
 const ERROR_BODY_BYTES = 8 * 1024;
 
-const frontModelError = (reason: FrontModelError["reason"], status?: number) =>
-  new FrontModelError({ reason, ...(status === undefined ? {} : { status }) });
+const frontModelError = (reason: FrontModelError["reason"]) => new FrontModelError({ reason });
 
 const parseJson = (text: string): unknown => {
   try {
@@ -192,31 +194,45 @@ const statusReason = (status: number): FrontModelError["reason"] =>
       : "failed";
 
 /**
- * Sends one request on a client bound to the caller's scope, so closing it aborts the fetch and
- * the body, and returns a 2xx response unread. A 400 whose head `reject` turns into an error fails
- * with that error.
+ * A 2xx response unread, or the error a 400 head `reject`s with; closing the caller's scope aborts
+ * it. `guard` is held until fetch is called, not while the host answers.
  */
 const send = Effect.fnUntraced(function* <E = never>(
+  guard: FrontModelGuard,
   request: HttpClientRequest.HttpClientRequest,
   reject?: (body: unknown) => E | undefined,
 ) {
   const http = HttpClient.withScope(yield* HttpClient.HttpClient);
-  const response = yield* execute(http, request).pipe(
+  const scope = yield* Effect.scope;
+  const fetch = yield* FetchHttpClient.Fetch;
+  const called = yield* Deferred.make<void>();
+  const pending = yield* guard(
+    execute(http, request).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, (input, init) => {
+        Deferred.doneUnsafe(called, Exit.void);
+        return fetch(input, init);
+      }),
+      Effect.forkIn(scope, { startImmediately: true }),
+      Effect.tap((fiber) => Effect.raceFirst(Deferred.await(called), Fiber.await(fiber))),
+    ),
+  );
+  const response = yield* Fiber.join(pending).pipe(
     Effect.mapError(() => frontModelError("unreachable")),
   );
   if (response.status >= 200 && response.status < 300) return response;
   const rejected =
     response.status === 400 && reject !== undefined ? reject(yield* readHead(response)) : undefined;
   if (rejected !== undefined) return yield* Effect.fail(rejected);
-  return yield* frontModelError(statusReason(response.status), response.status);
+  return yield* frontModelError(statusReason(response.status));
 });
 
 /** `send`, reading the reply as SSE events within the byte budget. */
 const open = <E = never>(
+  guard: FrontModelGuard,
   request: HttpClientRequest.HttpClientRequest,
   reject?: (body: unknown) => E | undefined,
 ) =>
-  send(request, reject).pipe(
+  send(guard, request, reject).pipe(
     Effect.map((response) => {
       let bytes = 0;
       return response.stream.pipe(
@@ -364,7 +380,10 @@ const openAICompatible: TextGeneratorDriver = {
     );
     return withDeadline(
       replyText(
-        open(connection.apiKey ? HttpClientRequest.bearerToken(sent, connection.apiKey) : sent),
+        open(
+          request.guard,
+          connection.apiKey ? HttpClientRequest.bearerToken(sent, connection.apiKey) : sent,
+        ),
         openAIReader(),
       ),
     );
@@ -485,7 +504,7 @@ const withShapeLadder = <A>(
     attempt(at, at < ANTHROPIC_SHAPES.length - 1 ? rejectsShape : undefined).pipe(
       Stream.catchTag("NextShape", () => {
         if ((knownShapes.get(key) ?? 0) === at) knownShapes.set(key, at + 1);
-        return Stream.unwrap(request.recheck.pipe(Effect.as(run(knownShapes.get(key) ?? 0))));
+        return run(knownShapes.get(key) ?? 0);
       }),
     );
   return withDeadline(Stream.suspend(() => run(knownShapes.get(key) ?? 0)));
@@ -568,6 +587,7 @@ const anthropic: TextGeneratorDriver = {
     withShapeLadder(connection, request, (at, reject) =>
       replyText(
         open(
+          request.guard,
           anthropicFrontModelRequest(connection, request, at, {
             max_tokens: FRONT_MODEL_MAX_TOKENS,
             stream: true,
@@ -587,6 +607,7 @@ const anthropic: TextGeneratorDriver = {
       return withShapeLadder(connection, request, (at, reject) =>
         Stream.unwrap(
           send(
+            request.guard,
             anthropicFrontModelRequest(connection, request, at, {
               max_tokens: 0,
               message: "warmup",

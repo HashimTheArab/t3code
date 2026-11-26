@@ -355,7 +355,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
 
     const frontModel = yield* makeClaudeFrontModel({
       instanceId,
-      displayName,
       config: effectiveConfig,
       processEnv,
       stateDir,

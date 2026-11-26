@@ -327,7 +327,6 @@ export const CodexDriver: ProviderDriver<
       snapshot.getSnapshot.pipe(Effect.map((value) => value.models)),
     );
     const frontModel = yield* makeCodexFrontModel({
-      displayName,
       binaryPath: effectiveConfig.binaryPath,
       homePath: effectiveConfig.homePath,
       processEnv,

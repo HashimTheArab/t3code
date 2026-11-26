@@ -599,10 +599,7 @@ describe("Codex front model eligibility", () => {
               Effect.gen(function* () {
                 const route = yield* frontModel.authorize();
                 assert.strictEqual("open" in route ? "ok" : route.unavailable, outcome);
-                if ("open" in route) {
-                  assert.strictEqual(route.destination, "https://chatgpt.com");
-                  assert.strictEqual(route.label, "Codex (chatgpt.com)");
-                }
+                if ("open" in route) assert.strictEqual(route.destination, "https://chatgpt.com");
                 assert.strictEqual(app.children.length, 0);
               }),
             { snapshot },

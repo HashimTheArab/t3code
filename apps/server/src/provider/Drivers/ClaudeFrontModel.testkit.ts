@@ -66,6 +66,7 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
   const turns = yield* Queue.unbounded<FakeClaudeUserFrame>();
   const clears: Array<FakeClaudeChild> = [];
   const unanswered = yield* Queue.unbounded<FakeClaudeChild>();
+  const exits = yield* Queue.unbounded<FakeClaudeChild>();
   let holding = false;
   const held: Array<() => void> = [];
   const spawn = (options: SpawnOptions): SpawnedProcess => {
@@ -100,6 +101,7 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
     cli.onSpawn?.(child);
     const exit = (code: number | null, signal: NodeJS.Signals | null) => {
       if (child.exited) return;
+      Queue.offerUnsafe(exits, child);
       const run = () => {
         if (child.exited) return;
         child.exited = true;
@@ -175,6 +177,8 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
     /** The next turn the CLI received. */
     nextTurn: Queue.take(turns),
     pendingTurns: Queue.size(turns),
+    /** The next CLI asked to exit, even while exits are held. */
+    nextExit: Queue.take(exits),
     /** From now, exits wait for `releaseExits`. */
     holdExits: () => {
       holding = true;
@@ -334,7 +338,6 @@ export const makeTestClaudeInstance = Effect.fn("test.makeTestClaudeInstance")(f
   };
   const frontModel = yield* makeClaudeFrontModel({
     instanceId: CLAUDE_INSTANCE,
-    displayName: "Claude",
     config: { binaryPath: "/opt/claude/cli.js", homePath: input.homePath },
     processEnv: input.processEnv ?? { PATH: "/usr/bin" },
     stateDir: input.stateDir,

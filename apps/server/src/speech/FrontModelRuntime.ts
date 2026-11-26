@@ -9,7 +9,11 @@ import {
   VOICE_ENGINE_CASCADE,
   VOICE_REWRITE_MAX_CHARS,
 } from "@t3tools/contracts";
-import { FrontModelError, type FrontModelRoute } from "@t3tools/provider-core/server/frontModel";
+import {
+  FrontModelError,
+  type FrontModelGuard,
+  type FrontModelRoute,
+} from "@t3tools/provider-core/server/frontModel";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -33,7 +37,6 @@ import * as VoiceEngine from "./VoiceEngine.ts";
 /** What one settings snapshot lets a runtime dispatch to. */
 export interface FrontModelGrant {
   readonly destination: string; // where the user's words go; consent is recorded per destination
-  readonly label: string;
   readonly launch?: string; // what a live runtime was started with; another one reopens it
 }
 
@@ -52,15 +55,10 @@ export interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGra
     selection: FrontModelRuntimeSelection,
     context: { readonly threadId: ThreadId; readonly start: boolean },
   ): Effect.Effect<Grant | { readonly unavailable: FrontModelUnavailable }>;
-  /**
-   * Closing the scope ends the runtime and anything it holds open. `recheck(grant, send)` runs
-   * before any request a call retries, and `send` with it, under one settings snapshot; it stops
-   * the call once `grant` no longer holds.
-   */
+  /** Closing the scope ends the runtime; `recheck(grant)` guards every send of the user's words. */
   open(
     grant: Grant,
-    system: string,
-    recheck: (grant: Grant, send?: Effect.Effect<void>) => Effect.Effect<void, FrontModelError>,
+    recheck: (grant: Grant) => FrontModelGuard,
     threadId: ThreadId,
   ): Effect.Effect<FrontModelRuntimeSession<Grant>, FrontModelError, Scope.Scope>;
 }
@@ -87,7 +85,7 @@ const textGeneratorRuntime = (
     selection.kind === "textGenerator"
       ? generators.frontModel(settings, selection.instanceId, selection.model)
       : Effect.succeed({ unavailable: "not-configured" }),
-  open: (_grant, system, recheck) =>
+  open: (_grant, recheck) =>
     Effect.sync(() => {
       // Only a request that went out keeps the cache warm, so only one moves the window.
       let dispatched = Number.NEGATIVE_INFINITY;
@@ -102,7 +100,11 @@ const textGeneratorRuntime = (
       return {
         turn: (grant, message) =>
           Stream.unwrap(
-            stamp.pipe(Effect.as(grant.stream({ system, message, recheck: recheck(grant) }))),
+            stamp.pipe(
+              Effect.as(
+                grant.stream({ system: FRONT_MODEL_PROMPT, message, guard: recheck(grant) }),
+              ),
+            ),
           ),
         prewarm: (grant) =>
           recent.pipe(
@@ -110,7 +112,7 @@ const textGeneratorRuntime = (
               skip
                 ? Effect.void
                 : grant
-                    .prewarm({ system, recheck: recheck(grant) })
+                    .prewarm({ system: FRONT_MODEL_PROMPT, guard: recheck(grant) })
                     .pipe(Effect.flatMap((sent) => (sent ? stamp : Effect.void))),
             ),
           ),
@@ -166,13 +168,13 @@ const providerInstanceRuntime = (
       ? ({ unavailable: "usage-limit" } as const)
       : route;
   }),
-  open: (grant, system, recheck, threadId) =>
-    grant.open({ threadId, system }).pipe(
+  open: (grant, recheck, threadId) =>
+    grant.open({ threadId, system: FRONT_MODEL_PROMPT }).pipe(
       Effect.map((session) => ({
         turn: (turnGrant, message) =>
-          session.turn({ message, guard: (send) => recheck(turnGrant, send) }).pipe(withDeadline),
+          session.turn({ message, guard: recheck(turnGrant) }).pipe(withDeadline),
         // A live process is the warm state; the check closes one a revocation during its start left.
-        prewarm: (warmGrant) => recheck(warmGrant),
+        prewarm: (warmGrant) => recheck(warmGrant)(Effect.void),
         reusable: session.reusable,
       })),
     ),
@@ -183,18 +185,13 @@ const isAccountLoss = (
 ): reason is "usage-limit" | "auth-failed" | "policy-blocked" =>
   reason === "usage-limit" || reason === "auth-failed" || reason === "policy-blocked";
 
-type Exchange = {
-  readonly user: string;
-  readonly replyId: string;
-  speech: string;
-  heardChars?: number;
-};
+type Exchange = { readonly user: string; speech: string; heardChars?: number };
 
 /**
  * The `cascade` engine: the front model's prompt and parser over one runtime. Every dispatch
  * re-checks a fresh settings snapshot, so nothing goes to a host after its consent is revoked.
  */
-export const makeCascadeEngine = (
+const makeCascadeEngine = (
   runtimes: ReadonlyArray<FrontModelRuntime>,
   settings: ServerSettings.ServerSettingsService["Service"],
 ): VoiceEngine.VoiceEngine => ({
@@ -251,32 +248,24 @@ export const makeCascadeEngine = (
       Queue.fail(events, error("events", { unavailable: code })).pipe(Effect.asVoid);
     // Under one snapshot, so a revocation lands either before the check or after `send`. A new
     // launch (a rotated sign-in) fails only this turn; the next one reopens on it.
-    const recheck = (grant: FrontModelGrant, send: Effect.Effect<void> = Effect.void) =>
-      settings
-        .withSettingsSnapshot((snapshot) =>
-          check(snapshot).pipe(
-            Effect.flatMap((now) => {
-              if (typeof now === "string" || now.destination !== grant.destination) {
-                return lose(typeof now === "string" ? now : "consent-required").pipe(
-                  Effect.as("lost" as const),
-                );
-              }
-              return now.launch === grant.launch
-                ? send.pipe(Effect.as("sent" as const))
-                : Effect.succeed("relaunch" as const);
-            }),
-          ),
-        )
-        .pipe(
-          Effect.mapError(() => new FrontModelError({ reason: "failed" })),
-          Effect.flatMap((outcome) =>
-            outcome === "sent"
-              ? Effect.void
-              : outcome === "lost"
-                ? Effect.interrupt
-                : Effect.fail(new FrontModelError({ reason: "failed" })),
-          ),
-        );
+    const recheck =
+      (grant: FrontModelGrant): FrontModelGuard =>
+      (send) =>
+        settings
+          .withSettingsSnapshot((snapshot) =>
+            check(snapshot).pipe(
+              Effect.flatMap((now) =>
+                typeof now === "string" || now.destination !== grant.destination
+                  ? lose(typeof now === "string" ? now : "consent-required").pipe(
+                      Effect.andThen(Effect.interrupt),
+                    )
+                  : now.launch === grant.launch
+                    ? send
+                    : Effect.fail(new FrontModelError({ reason: "failed" })),
+              ),
+            ),
+          )
+          .pipe(Effect.mapError(() => new FrontModelError({ reason: "failed" })));
 
     let live: {
       readonly session: FrontModelRuntimeSession;
@@ -305,9 +294,7 @@ export const makeCascadeEngine = (
               Effect.gen(function* () {
                 const scope = yield* Scope.fork(engineScope);
                 const session = yield* restore(
-                  runtime
-                    .open(grant, FRONT_MODEL_PROMPT, recheck, threadId)
-                    .pipe(Scope.provide(scope)),
+                  runtime.open(grant, recheck, threadId).pipe(Scope.provide(scope)),
                 ).pipe(
                   Effect.onExit((exit) =>
                     Exit.isSuccess(exit) ? Effect.void : Scope.close(scope, Exit.void),
@@ -347,7 +334,7 @@ export const makeCascadeEngine = (
     const reply = Effect.fnUntraced(function* (utteranceId: string, transcript: string) {
       // The cut, if any, landed before this turn, so `last` already holds what was heard.
       if (last !== null) committed = appendFrontModelExchange(committed, last);
-      const exchange: Exchange = { user: transcript, replyId: utteranceId, speech: "" };
+      const exchange: Exchange = { user: transcript, speech: "" };
       last = exchange;
       const grant = yield* fresh("turn");
       if (typeof grant === "string") return yield* lose(grant).pipe(Effect.as(null));
@@ -414,9 +401,10 @@ export const makeCascadeEngine = (
         Effect.sync(() => {
           stateBlock = block;
         }),
-      interrupt: ({ replyId, heardChars }) =>
+      // The session lets through only a cut of the current reply, which `last` holds.
+      interrupt: ({ heardChars }) =>
         Effect.sync(() => {
-          if (last?.replyId === replyId) last.heardChars = heardChars;
+          if (last !== null) last.heardChars = heardChars;
         }),
       prewarm: Effect.gen(function* () {
         const grant = yield* fresh("turn");
