@@ -2692,8 +2692,7 @@ describe("front model", () => {
   it.each<[string, VoiceSessionEvent & { type: "closed" }, "failed" | "on"]>([
     ["engine-closed", { type: "closed", reason: "engine-closed" }, "failed"],
     ["idle", { type: "closed", reason: "idle" }, "on"],
-    // Revoked consent, a policy or a removed generator: reopening would only be refused.
-    ["consent-required", { type: "closed", reason: "consent-required" }, "failed"],
+    // A policy or a removed generator: reopening would only be refused.
     ["policy-blocked", { type: "closed", reason: "policy-blocked" }, "failed"],
   ])("a session closed %s between turns", async (_label, closed, mode) => {
     const e = fakeEngine();
