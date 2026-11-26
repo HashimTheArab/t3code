@@ -29,8 +29,9 @@ function toBuffer(audio: AudioContext, pcm: Int16Array) {
 export function createPcmPlayer(
   context: () => AudioContext | undefined = notificationAudioContext,
 ): PcmPlayer {
-  let current: (Pick<PcmPlayer, "playedMs"> & { stop(reason: unknown): void }) | null = null;
-  let lastMs = 0;
+  // The segment playing, or the last one; stopping a settled segment does nothing.
+  let segment: (Pick<PcmPlayer, "playedMs" | "heard"> & { stop(reason: unknown): void }) | null =
+    null;
   let ducked = false;
   let volume: { readonly audio: AudioContext; readonly gain: GainNode } | null = null;
 
@@ -47,8 +48,8 @@ export function createPcmPlayer(
 
   return {
     play(open, { signal, onStart }) {
-      current?.stop(new Error("Another segment started"));
-      lastMs = 0;
+      segment?.stop(new Error("Another segment started"));
+      segment = null;
       const audio = context();
       if (audio?.state !== "running") {
         return Promise.reject(new Error("Rendered speech needs the audio output primed at start"));
@@ -58,6 +59,7 @@ export function createPcmPlayer(
         let iterator: AsyncIterator<Int16Array> | null = null;
         const source = new AbortController(); // also cut by a replacing segment
         let played = 0; // seconds played by parts that left `parts`
+        let length = 0; // seconds scheduled
         let nextAt = -Infinity; // where the scheduled audio ends
         let ended = false; // the source has no more chunks
         let settled = false;
@@ -68,6 +70,12 @@ export function createPcmPlayer(
         const playedMs = () => {
           const now = audio.currentTime;
           return (played + parts.reduce((sum, part) => sum + playing(part, now), 0)) * 1000;
+        };
+        // Audio still in the output pipeline has played but not yet been heard.
+        const heard = () => {
+          if (!ended || length === 0) return undefined;
+          const heardMs = playedMs() - (audio.outputLatency || 0) * 1000;
+          return Math.min(1, Math.max(0, heardMs / (length * 1000)));
         };
 
         // Stops every scheduled node, keeping what each played.
@@ -86,8 +94,6 @@ export function createPcmPlayer(
           halt();
           settled = true;
           signal.removeEventListener("abort", abort);
-          lastMs = played * 1000;
-          if (current === segment) current = null;
           if (error === undefined) return resolve();
           source.abort(error);
           if (!ended) close().catch(() => undefined); // the play rejects with `error` either way
@@ -112,13 +118,13 @@ export function createPcmPlayer(
           node.start(at);
           parts.push(part);
           nextAt = at + buffer.duration;
+          length += buffer.duration;
           if (started) return;
           started = true;
           onStart?.((at - now + (audio.outputLatency || 0)) * 1000);
         };
 
-        const segment = { stop: finish, playedMs };
-        current = segment;
+        segment = { stop: finish, playedMs, heard };
         signal.addEventListener("abort", abort, { once: true });
         if (signal.aborted) return abort();
 
@@ -142,15 +148,14 @@ export function createPcmPlayer(
     },
     duck(on) {
       ducked = on;
-      const audio = volume?.audio;
-      if (!audio) return;
-      volume!.gain.gain.setTargetAtTime(
+      if (!volume) return;
+      volume.gain.gain.setTargetAtTime(
         on ? DUCKED_GAIN : 1,
-        audio.currentTime,
+        volume.audio.currentTime,
         on ? DUCK_SECONDS : RESTORE_SECONDS,
       );
     },
-    playedMs: () => current?.playedMs() ?? lastMs,
-    latencyMs: () => (context()?.outputLatency || 0) * 1000,
+    playedMs: () => segment?.playedMs() ?? 0,
+    heard: () => segment?.heard(),
   };
 }

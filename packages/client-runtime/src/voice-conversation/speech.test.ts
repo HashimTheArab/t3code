@@ -4,7 +4,6 @@ import {
   createFallbackSpeechOutput,
   createRenderedSpeechOutput,
   createSpeechQueue,
-  PCM_SAMPLE_RATE,
   type PcmPlayer,
   type SpeechOutput,
   type SpeechVoice,
@@ -13,34 +12,26 @@ import {
 const ENGLISH: SpeechVoice = { id: null, language: "en-US" };
 
 // The page player as rendered speech sees it: the test decides when audio starts, is heard and fails.
+// Every segment is a second long.
 function fakePlayer() {
   let heard = 0;
-  const plays: Array<{
-    fail(error: unknown): void;
-    hear(ms: number): void;
-    start(): void;
-    readonly synthesized: Promise<void>; // the source gave all its audio
-  }> = [];
+  const plays: Array<{ fail(error: unknown): void; hear(ms: number): void; start(): void }> = [];
   const player: PcmPlayer = {
-    play: (open, { signal, onStart }) =>
+    play: (_open, { signal, onStart }) =>
       new Promise<void>((_resolve, reject) => {
         heard = 0;
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-        const synthesized = (async () => {
-          for await (const _chunk of open(signal));
-        })();
         plays.push({
           fail: reject,
           hear: (ms) => {
             heard += ms;
           },
           start: () => onStart?.(30),
-          synthesized,
         });
       }),
     duck() {},
     playedMs: () => heard,
-    latencyMs: () => 0,
+    heard: () => heard / 1000,
   };
   return { player, plays };
 }
@@ -70,11 +61,7 @@ function setup({ deviceStarts = true } = {}) {
   const fallbacks: unknown[] = [];
   const output = createFallbackSpeechOutput({
     rendered: createRenderedSpeechOutput({
-      source: {
-        async *stream() {
-          yield new Int16Array(PCM_SAMPLE_RATE); // a second of audio
-        },
-      },
+      source: { stream: async function* () {} },
       player,
       cue: async () => {},
     }),
@@ -107,7 +94,7 @@ describe("createFallbackSpeechOutput", () => {
     expect(h.device.spoken.map(({ text }) => text)).toEqual(["Hello."]);
     expect(h.fallbacks).toEqual([crash]);
     expect(starts).toEqual([30]);
-    expect(h.output.playedMs()).toBeUndefined();
+    expect(h.output.heard()).toBeUndefined();
 
     const later = h.device.next();
     const next = h.output.speak("Next.", { voice: ENGLISH, rate: 1, signal: live() });
@@ -217,7 +204,6 @@ describe("speech queue with a rendered voice", () => {
     });
     queue.clause(clause("Sure,"));
     queue.clause(clause("let me look."));
-    await h.plays[0]!.synthesized;
     h.plays[0]!.start();
     h.plays[0]!.hear(120);
     const next = h.device.next();

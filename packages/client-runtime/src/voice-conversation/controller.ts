@@ -466,7 +466,11 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     if (session) capture.cut();
   }
 
-  function close(entry: Current, cancel: boolean, notice: boolean | "transcription-busy" = false) {
+  function close(
+    entry: Current,
+    cancel: boolean,
+    notice: boolean | "transcription-busy" | "too-short" = false,
+  ) {
     if (current !== entry) return;
     current = null;
     if (cancel) entry.utterance?.cancel();
@@ -480,13 +484,11 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
 
   // Stops the audio the utterance came over; a duck it began is lifted for what plays next.
   function interrupt(entry: Current) {
-    const ducked = entry.ducking;
-    entry.ducking = false;
     // First: dropping a playing first clause would otherwise release its held delegate.
     frontModel?.barge();
     entry.bargeIn?.();
     entry.bargeIn = null;
-    if (ducked) speech.duck(false);
+    restore(entry);
   }
 
   function restore(entry: Current) {
@@ -618,8 +620,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
           entry.heard = true;
           return finish(entry, { sample: endSample });
         }
-        if (!entry.ducking) show("too-short");
-        close(entry, true);
+        close(entry, true, "too-short");
       },
       noSpeech() {
         if (current !== entry || mode === "held" || entry.stage !== "hearing") return;

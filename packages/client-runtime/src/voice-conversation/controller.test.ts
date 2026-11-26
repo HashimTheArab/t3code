@@ -117,11 +117,10 @@ function recordSounds(sounds: FakeSound[], gateOpen: () => boolean): Play {
 
 // The audio device behind a rendered voice: what it has played and its ducks, set and read by tests.
 interface FakeAudio {
-  playedMs: number; // of the segment playing or last cut
-  latencyMs: number;
+  heard: number; // share of the segment playing or last cut
   readonly ducks: boolean[];
 }
-const fakeAudio = (): FakeAudio => ({ playedMs: 0, latencyMs: 0, ducks: [] });
+const fakeAudio = (): FakeAudio => ({ heard: 0, ducks: [] });
 
 // A rendered voice fakes its engine and audio device: each segment is one second of audio, synthesized
 // at once, and it plays until the test ends the sound.
@@ -150,7 +149,7 @@ function fakeOutput(
     },
     player: {
       async play(open, { signal, onStart }) {
-        audio.playedMs = 0;
+        audio.heard = 0;
         const iterator = open(signal)[Symbol.asyncIterator]();
         const aborted = new Promise<never>((_resolve, reject) => {
           signal.addEventListener("abort", () => reject(signal.reason), { once: true });
@@ -160,8 +159,8 @@ function fakeOutput(
         await Promise.race([sounding, aborted]);
       },
       duck: (on) => audio.ducks.push(on),
-      playedMs: () => audio.playedMs,
-      latencyMs: () => audio.latencyMs,
+      playedMs: () => 0,
+      heard: () => audio.heard,
     },
     cue,
   });
@@ -2123,7 +2122,7 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     expect(h.sounds[6]!.voice).toEqual({ id: null, language: "en" });
   });
 
-  it("a clause cut mid-sound reports the share heard, net of output latency, where the output can tell", async () => {
+  it("a clause cut mid-sound reports the share heard where the output can tell", async () => {
     const sounds: FakeSound[] = [];
     const audio = fakeAudio();
     const queue = createSpeechQueue({
@@ -2148,8 +2147,7 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     };
     queue.clause(clause);
     if (output === "rendered") await audible.promise; // its whole second reached the player
-    audio.playedMs = 450;
-    audio.latencyMs = 50; // still in the output, not yet heard
+    audio.heard = 0.4;
 
     queue.cut(new Set([clause]));
     expect(sounds[0]!.signal.aborted).toBe(true);
@@ -2305,7 +2303,7 @@ it("a rendered source that fails to open rejects, and the queue moves on", async
       },
       duck() {},
       playedMs: () => 0,
-      latencyMs: () => 0,
+      heard: () => undefined,
     },
     cue: async () => {},
   });
@@ -2466,8 +2464,7 @@ describe("front model", () => {
     onset.events.speechStart("server");
     h.pass(1_500); // the delegate's cap passes while the talk-over is undecided
     expect(h.submits).toEqual([]);
-    h.audio.playedMs = 550;
-    h.audio.latencyMs = 50; // half of the clause's second was heard
+    h.audio.heard = 0.5;
     onset.events.voiced(600);
 
     expect(h.sounds[0]!.signal.aborted).toBe(true);

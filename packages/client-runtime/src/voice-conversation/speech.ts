@@ -33,11 +33,8 @@ export type SpeechOutput =
   | RenderedSpeechOutput;
 
 /** A voice synthesized to PCM and played in the page, inside the browser's echo reference. */
-export interface RenderedSpeechOutput extends SpeechOutputBase, Pick<PcmPlayer, "duck"> {
+export interface RenderedSpeechOutput extends SpeechOutputBase, Pick<PcmPlayer, "duck" | "heard"> {
   readonly kind: "rendered";
-  playedMs(): number | undefined; // undefined: the last sound did not render
-  /** Share of the last rendered sound heard so far, 0 to 1; undefined until its length is known. */
-  heard(): number | undefined;
   rendersNext(voice: SpeechVoice): boolean; // false: the sound goes to a device voice
 }
 
@@ -64,7 +61,8 @@ export interface PcmPlayer {
   /** Lowers or restores the volume of what plays now and later, without a gap. */
   duck(on: boolean): void;
   playedMs(): number; // the current or last segment's audio that reached the output so far
-  latencyMs(): number; // how long the output holds audio before it is heard; 0 where unreported
+  /** Share of the current or last segment heard so far, 0 to 1; undefined until its length is known. */
+  heard(): number | undefined;
 }
 
 /** Returns a rendered voice: `source` synthesizes each segment and `player` plays it. */
@@ -72,36 +70,19 @@ export function createRenderedSpeechOutput(deps: {
   readonly source: PcmSource;
   readonly player: PcmPlayer;
   readonly cue: SpeechOutputBase["cue"];
-}): RenderedSpeechOutput {
+}): RenderedSpeechOutput & Pick<PcmPlayer, "playedMs"> {
   const { source, player } = deps;
-  let last = { samples: 0, ended: false }; // the last segment's source
-  async function* counted(chunks: AsyncIterable<Int16Array>, into: typeof last) {
-    for await (const chunk of chunks) {
-      into.samples += chunk.length;
-      yield chunk;
-    }
-    into.ended = true;
-  }
   return {
     kind: "rendered",
-    speak(segment, { voice, rate, signal, onStart }) {
-      const into = { samples: 0, ended: false };
-      last = into;
-      return player.play(
-        (sourceSignal) =>
-          counted(source.stream(segment, { voice, rate, signal: sourceSignal }), into),
-        { signal, ...(onStart ? { onStart } : {}) },
-      );
-    },
+    speak: (segment, { voice, rate, signal, onStart }) =>
+      player.play((sourceSignal) => source.stream(segment, { voice, rate, signal: sourceSignal }), {
+        signal,
+        ...(onStart ? { onStart } : {}),
+      }),
     cue: deps.cue,
     duck: (on) => player.duck(on),
     playedMs: () => player.playedMs(),
-    // Audio still in the output pipeline has played but not yet been heard.
-    heard() {
-      if (!last.ended || last.samples === 0) return undefined;
-      const heardMs = player.playedMs() - player.latencyMs();
-      return Math.min(1, Math.max(0, heardMs / ((last.samples * 1000) / PCM_SAMPLE_RATE)));
-    },
+    heard: () => player.heard(),
     rendersNext: () => true,
   };
 }
@@ -112,7 +93,7 @@ export function createRenderedSpeechOutput(deps: {
  * otherwise the failure stands, so the queue keeps the rendered cut and nothing is repeated.
  */
 export function createFallbackSpeechOutput(deps: {
-  readonly rendered: RenderedSpeechOutput;
+  readonly rendered: ReturnType<typeof createRenderedSpeechOutput>;
   readonly device: SpeechOutput;
   /** Whether `rendered` takes this sound; the rest go to `device` without falling back. */
   renders(voice: SpeechVoice): boolean;
@@ -145,14 +126,13 @@ export function createFallbackSpeechOutput(deps: {
         if (options.signal.aborted) throw error;
         fallen = true;
         deps.onFallback(error);
-        if ((deps.rendered.playedMs() ?? 0) > 0) throw error;
+        if (deps.rendered.playedMs() > 0) throw error;
         last = "device";
         return deps.device.speak(segment, once);
       }
     },
     cue: (kind, options) => deps.device.cue(kind, options),
     duck: (on) => deps.rendered.duck(on),
-    playedMs: () => (last === "rendered" ? deps.rendered.playedMs() : undefined),
     heard: () => (last === "rendered" ? deps.rendered.heard() : undefined),
     rendersNext,
   };

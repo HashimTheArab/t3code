@@ -200,6 +200,7 @@ describe("pcm player", () => {
     expect(t.chunks.state.signal!.aborted).toBe(true);
     t.audio.advance(1);
     expect(t.player.playedMs()).toBeCloseTo(150, 6);
+    expect(t.player.heard()).toBeUndefined(); // cut before its length was known
   });
 
   it("abort while waiting for the first chunk settles with nothing played", async () => {
@@ -241,12 +242,18 @@ describe("pcm player", () => {
     expect(gain!.targets.at(-1)![0]).toBe(0.25);
   });
 
-  it("reports the output's latency, and none where the browser does not", () => {
-    const audio = new FakeAudio();
-    const player = createPcmPlayer(() => audio as unknown as AudioContext);
-    expect(player.latencyMs()).toBeCloseTo(20, 9);
-    audio.outputLatency = undefined;
-    expect(player.latencyMs()).toBe(0);
+  it("reports the share heard once the length is known, net of the output's latency where the browser reports one", async () => {
+    const t = setup();
+    await t.chunks.push(100);
+    await t.chunks.push(100);
+    t.audio.advance(LEAD + 0.15);
+    expect(t.player.heard()).toBeUndefined();
+    t.chunks.end();
+    t.audio.advance(1);
+    await t.played;
+    expect(t.player.heard()).toBeCloseTo(0.9, 9); // 20 ms of 200 still in the output
+    t.audio.outputLatency = undefined;
+    expect(t.player.heard()).toBe(1);
   });
 
   it("a new segment stops the one playing and cancels its synthesis", async () => {
