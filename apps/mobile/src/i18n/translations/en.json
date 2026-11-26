@@ -5706,6 +5706,8 @@
   "c5ea7c0cb943581b": "That didn't send.",
   "21839e5bb9f083c1": "Not sure that sent; check the screen.",
   "d93343280de32920": "Voice replies stopped working. Check the screen.",
+  "8c321bd01dfccb9f": "Voice replies hit a usage limit. What you say now goes straight to the agent.",
+  "220dfd929ae76b03": "Voice replies could not sign in. What you say now goes straight to the agent.",
   "d7c8d37cef6b9293": "Code is on screen.",
   "ff8917290f67e8f9": "a hash",
   "e55efee368fac7f6": "Live transcription is busy with another recording. Try again in a moment.",

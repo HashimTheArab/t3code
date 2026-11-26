@@ -127,6 +127,43 @@ describe("new thread model fallback", () => {
     ).toBeDefined();
   });
   it.each([
+    ["another model's weekly allowance", [["seven_day_sonnet", 100]], "claude-haiku-5-5", false],
+    ["its own weekly allowance", [["seven_day_sonnet", 100]], "claude-sonnet-5", true],
+    [
+      "the spend cap beside open plan windows",
+      [
+        ["five_hour", 20],
+        ["monthly_spend", 100],
+      ],
+      "claude-haiku-5-5",
+      false,
+    ],
+    ["the spend cap with no plan windows", [["monthly_spend", 100]], "claude-haiku-5-5", true],
+    [
+      "a spent plan window while extra usage serves",
+      [
+        ["five_hour", 100],
+        ["monthly_spend", 40],
+      ],
+      "claude-haiku-5-5",
+      true,
+    ],
+  ] as const)("Claude: %s blocks %s: %s", (_name, windows, model, blocks) => {
+    expect(
+      exhaustedUsageWindow(
+        provider({
+          driver: ProviderDriverKind.make("claudeAgent"),
+          usageLimits: {
+            checkedAt: limited.checkedAt,
+            windows: windows.map(([id, usedPercent]) => ({ ...window, id, usedPercent })),
+          },
+        }),
+        now,
+        model,
+      ) !== undefined,
+    ).toBe(blocks);
+  });
+  it.each([
     ["cursor", ["autoPercentUsed"], "claude-opus-5-5", false, undefined, undefined],
     ["cursor", ["autoPercentUsed"], "composer-2.5", false, undefined, undefined],
     ["cursor", ["autoPercentUsed", "apiPercentUsed"], "composer-2.5", true, undefined, undefined],

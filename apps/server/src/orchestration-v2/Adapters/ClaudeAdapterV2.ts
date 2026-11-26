@@ -218,7 +218,9 @@ import {
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
+  claudeOverageAllowed,
   claudeRateLimitEventToUpdate,
+  isClaudeBlockedAssistantRateLimit,
   type ClaudeScopedLimitNames,
 } from "../../provider/claudeUsageLimits.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
@@ -401,6 +403,9 @@ const CLAUDE_STOP_CONFIRM_TIMEOUT_MS = 10_000;
 const CLAUDE_STDERR_TAIL_LENGTH = 2_048;
 // The process group is killed on exit, so its stderr closes promptly.
 const CLAUDE_STDERR_DRAIN_TIMEOUT = Duration.seconds(1);
+const CLAUDE_EXIT_TIMEOUT = Duration.seconds(10);
+// Counts from spawn, so it bounds boot too: a voice front model slower to start is of no use.
+const CLAUDE_HOOKS_LISTING_TIMEOUT = Duration.seconds(10);
 // How often a working CLI's process tree is recorded when no agent scope will stop what it leaves.
 const CLAUDE_DESCENDANT_POLL = "1 second";
 // Claude Code's refusal of bypassPermissions as root, which it explains only on stderr.
@@ -776,6 +781,13 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
   /** Reports the step the CLI is on before the turn can start, such as `mcp`; `undefined` ends it. */
   readonly onStartupPhase?: (phase: string | undefined) => Effect.Effect<void>;
+  /**
+   * Frames and stderr may hold the user's words: neither reaches a log, and the open fails with
+   * `ClaudeManagedHooksError` unless the CLI reports that no managed hook can run.
+   */
+  readonly privatePayloads?: true;
+  /** `close` returns once the CLI exited, killing it after 10 s. */
+  readonly awaitExit?: true;
 }
 
 export interface ClaudeAgentSdkQuerySession {
@@ -880,6 +892,28 @@ export class ClaudeCodeStartupExitError extends Schema.TaggedError<ClaudeCodeSta
     return `${this.status} before it started. ${this.guidance}`;
   }
 }
+
+/** Managed settings carry hooks that `disableAllHooks` outside them cannot stop, or are unreadable. */
+export class ClaudeManagedHooksError extends Schema.TaggedError<ClaudeManagedHooksError>()(
+  "ClaudeManagedHooksError",
+  {},
+) {}
+
+// Managed hooks are counted, not listed; a listed one runs unless it says it is held off.
+const ClaudeHooksListing = Schema.Struct({
+  hooks: Schema.Array(Schema.Struct({ disabled: Schema.optional(Schema.Boolean) })),
+  policy: Schema.Struct({
+    disabledByPolicy: Schema.Boolean,
+    policyHookCount: Schema.Number,
+    policyUnreadable: Schema.optional(Schema.Boolean),
+  }),
+});
+const decodeClaudeHooksListing = Schema.decodeUnknownEffect(ClaudeHooksListing);
+const claudeHooksCannotRun = ({ hooks, policy }: typeof ClaudeHooksListing.Type) =>
+  policy.disabledByPolicy ||
+  (policy.policyHookCount === 0 &&
+    policy.policyUnreadable !== true &&
+    hooks.every((hook) => hook.disabled === true));
 
 class ClaudeMcpRegistrationTimeoutError extends Schema.TaggedError<ClaudeMcpRegistrationTimeoutError>()(
   "ClaudeMcpRegistrationTimeoutError",
@@ -1041,7 +1075,8 @@ async function sendClaudeControlRequest(
       | "list_permission_rules"
       | "rename_session"
       | "mcp_authenticate"
-      | "mcp_oauth_callback_url";
+      | "mcp_oauth_callback_url"
+      | "get_hooks_listing";
     readonly [key: string]: unknown;
   },
 ): Promise<unknown> {
@@ -1683,11 +1718,13 @@ export const layerQueryRunner: Layer.Layer<
 
     // The open span below is the tracing boundary for both attempts.
     const openQuery = Effect.fnUntraced(function* (input: ClaudeAgentSdkQueryOpenInput) {
-      const protocolLogger = makeClaudeAgentSdkProtocolLogger({
-        nativeEventLogger,
-        threadId: input.threadId,
-        providerSessionId: input.providerSessionId,
-      });
+      const protocolLogger = input.privatePayloads
+        ? undefined
+        : makeClaudeAgentSdkProtocolLogger({
+            nativeEventLogger,
+            threadId: input.threadId,
+            providerSessionId: input.providerSessionId,
+          });
       const logProtocolEvent = (event: ClaudeAgentSdkProtocolLogEvent) =>
         protocolLogger === undefined ? Effect.void : protocolLogger(event);
       // A failed open shuts down its queue before retrying, so the old CLI cannot take the prompt.
@@ -1814,12 +1851,18 @@ export const layerQueryRunner: Layer.Layer<
         child.on("error", releaseAgent);
         processExited = child.exitCode !== null || child.signalCode != null;
         processExit = new Promise<void>((resolve) => {
+          const exited = () => {
+            processExited = true;
+            resolve();
+          };
           if (processExited) resolve();
-          else
-            child.once("exit", () => {
-              processExited = true;
-              resolve();
+          else {
+            child.once("exit", exited);
+            // A child that never started reports only "error", and has no pid.
+            child.on("error", () => {
+              if (Reflect.get(child, "pid") === undefined) exited();
             });
+          }
         });
         return child;
       };
@@ -1883,6 +1926,31 @@ export const layerQueryRunner: Layer.Layer<
                     });
                   }
                 }
+                if (input.privatePayloads) {
+                  const listing = yield* Effect.tryPromise({
+                    try: () =>
+                      sendClaudeControlRequest(queryRuntime, { subtype: "get_hooks_listing" }),
+                    catch: (cause) => queryRunnerError(cause, "hooksListing"),
+                  }).pipe(
+                    Effect.timeoutOrElse({
+                      duration: CLAUDE_HOOKS_LISTING_TIMEOUT,
+                      orElse: () =>
+                        Effect.fail(
+                          queryRunnerError(
+                            new Error("get_hooks_listing timed out"),
+                            "hooksListing",
+                          ),
+                        ),
+                    }),
+                  );
+                  const isolated = yield* decodeClaudeHooksListing(listing).pipe(
+                    Effect.map(claudeHooksCannotRun),
+                    Effect.orElseSucceed(() => false),
+                  );
+                  if (!isolated) {
+                    return yield* queryRunnerError(new ClaudeManagedHooksError(), "hooksListing");
+                  }
+                }
                 yield* logProtocolEvent({
                   direction: "outgoing",
                   stage: "decoded",
@@ -1941,7 +2009,7 @@ export const layerQueryRunner: Layer.Layer<
                   yield* Effect.logWarning("orchestration-v2.claude-startup-exit", {
                     threadId: input.threadId,
                     status: startupExit.status,
-                    stderr: stderrTail,
+                    ...(input.privatePayloads ? {} : { stderr: stderrTail }),
                   });
                 }
                 return yield* queryRunnerError(
@@ -2196,6 +2264,23 @@ export const layerQueryRunner: Layer.Layer<
         ).pipe(
           Effect.andThen(Queue.shutdown(promptQueue)),
           Effect.andThen(closeClaudeQuery(queryRuntime)),
+          Effect.andThen(
+            Effect.suspend(() => {
+              const exit = processExit;
+              if (input.awaitExit !== true || exit === undefined) return Effect.void;
+              return Effect.promise(() => exit).pipe(
+                Effect.timeoutOption(CLAUDE_EXIT_TIMEOUT),
+                Effect.flatMap((exited) =>
+                  Option.isSome(exited)
+                    ? Effect.void
+                    : Effect.sync(() => spawnedProcess?.kill("SIGKILL")).pipe(
+                        Effect.andThen(Effect.promise(() => exit)),
+                        Effect.timeoutOption(CLAUDE_EXIT_TIMEOUT),
+                      ),
+                ),
+              );
+            }),
+          ),
           Effect.tap(() =>
             logProtocolEvent({
               direction: "outgoing",
@@ -5080,23 +5165,6 @@ function isClaudeEmptyTaskNotificationSuccess(message: SDKMessage): boolean {
     terminalStatusFromResult(message) === "completed"
   );
 }
-
-// The CLI throttles unchanged rate_limit_event frames, but repeats this
-// undeclared payload on each blocked assistant response.
-const isClaudeBlockedAssistantRateLimit = Schema.is(
-  Schema.Struct({
-    api_error_params: Schema.Struct({
-      rate_limit_info: Schema.Struct({
-        status: Schema.Literal("rejected"),
-        rateLimitType: Schema.optionalKey(Schema.Unknown),
-        resetsAt: Schema.optionalKey(Schema.Unknown),
-        overageStatus: Schema.optionalKey(Schema.String),
-        isUsingOverage: Schema.optionalKey(Schema.Boolean),
-        overageInUse: Schema.optionalKey(Schema.Boolean),
-      }),
-    }),
-  }),
-);
 
 function claudeUsageLimitResetAt(resetsAt: unknown): string | null {
   const resetMs = typeof resetsAt === "number" ? resetsAt * 1000 : NaN;
@@ -11160,11 +11228,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               });
               return;
             }
-            const overageAllowed =
-              rateLimitInfo.overageStatus === "allowed" ||
-              rateLimitInfo.overageStatus === "allowed_warning" ||
-              rateLimitInfo.isUsingOverage === true ||
-              rateLimitInfo.overageInUse === true;
+            const overageAllowed = claudeOverageAllowed(rateLimitInfo);
             const blocked = rateLimitInfo.status === "rejected" && !overageAllowed;
             const limitType = rateLimitInfo.rateLimitType ?? "unknown";
             if (blocked) {
@@ -11558,12 +11622,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 message.error === "rate_limit" ? { type: null, resetAt: null } : null;
               if (message.error === "rate_limit" && isClaudeBlockedAssistantRateLimit(message)) {
                 const info = message.api_error_params.rate_limit_info;
-                const overageAllowed =
-                  info.overageStatus === "allowed" ||
-                  info.overageStatus === "allowed_warning" ||
-                  info.isUsingOverage === true ||
-                  info.overageInUse === true;
-                if (!overageAllowed) {
+                if (!claudeOverageAllowed(info)) {
                   context.latestAssistantRateLimit = {
                     type: typeof info.rateLimitType === "string" ? info.rateLimitType : "unknown",
                     resetAt: claudeUsageLimitResetAt(info.resetsAt),

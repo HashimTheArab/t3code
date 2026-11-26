@@ -79,6 +79,8 @@ export const anthropicSse = {
       { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking } },
       "content_block_delta",
     ),
+  start: (usage: Record<string, number>) =>
+    frame({ type: "message_start", message: { usage } }, "message_start"),
   ping: frame({ type: "ping" }, "ping"),
   stop: (stopReason = "end_turn") =>
     frame({ type: "message_delta", delta: { stop_reason: stopReason } }, "message_delta") +
