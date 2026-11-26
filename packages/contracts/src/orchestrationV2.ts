@@ -642,6 +642,9 @@ export function isCompactionCommandMessage(message: CompactionMessageFields): bo
 
 const LEADING_COMMAND = /^\s*(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u;
 
+/** Text a provider reads as a slash command or `$skill`; it carries none of T3's notes. */
+export const leadsWithCommand = (text: string) => LEADING_COMMAND.test(text);
+
 /**
  * Who sent a message, in a line the model reads before its text, or the text unchanged when a
  * person typed it. Providers parse slash commands and skill mentions such as `$deploy` from the
