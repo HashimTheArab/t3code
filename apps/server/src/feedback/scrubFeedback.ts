@@ -1,13 +1,15 @@
-const FEEDBACK_TEXT_MAX_CHARS = 300;
+import {
+  CREDENTIAL_URL,
+  JWT,
+  REDACTED,
+  redactAll,
+  TOKEN_PREFIX,
+} from "@t3tools/shared/secretShapes";
 
-const REDACTED = "[redacted]";
+const FEEDBACK_TEXT_MAX_CHARS = 300;
 
 const escapeRegExp = (value: string) => value.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
-const TOKEN_PREFIX =
-  /\b(?:sk-|sk_live_|pk_live_|rk_live_|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|xapp-|npm_|hf_|AIza|AKIA|ASIA)[A-Za-z0-9_-]{8,}/gu;
-const JWT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/gu;
-const CREDENTIAL_URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@]+@\S+/giu;
 const EMAIL = /[A-Za-z0-9.!#$%&'*+=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gu;
 // Where an absolute path starts: `/a/`, `~/`, `file://`, a drive, UNC, or a redacted known prefix.
 const pathStart = (outside: string) =>
@@ -49,26 +51,6 @@ const entropy = (value: string) => {
 // Long identifiers such as tool names have few digits; keys, hashes and ids have many.
 const looksRandom = (value: string) =>
   (value.match(/\d/gu)?.length ?? 0) >= 2 && /[A-Za-z]/u.test(value) && entropy(value) >= 3.5;
-
-/** Replaces the union of what the patterns and values match, so overlaps redact whole. */
-const redactAll = (text: string, patterns: ReadonlyArray<RegExp>) => {
-  const spans = patterns
-    .flatMap((pattern) =>
-      Array.from(text.matchAll(pattern), (match) => [match.index, match.index + match[0].length]),
-    )
-    .sort(([a = 0], [b = 0]) => a - b);
-  let result = "";
-  let at = 0;
-  for (const [start = 0, end = 0] of spans) {
-    if (start < at) {
-      at = Math.max(at, end);
-      continue;
-    }
-    result += `${text.slice(at, start)}${REDACTED}`;
-    at = end;
-  }
-  return result + text.slice(at);
-};
 
 /**
  * Removes anything shaped like a secret, email address, or URL with credentials,

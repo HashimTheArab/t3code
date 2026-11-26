@@ -45,6 +45,13 @@ export interface ThreadEventReducer {
   requestSummary(key: string): string | null | undefined;
   /** The request gate: a request of the thread or one of its children is open. */
   pendingRequest(): boolean;
+  pendingRequestKinds(): PendingRequestKinds;
+}
+
+/** `secret` is a pending secret request; `onScreen` is any other request, the children's too. */
+export interface PendingRequestKinds {
+  readonly onScreen: boolean;
+  readonly secret: boolean;
 }
 
 type Run = ThreadStructure["runs"][number];
@@ -256,5 +263,10 @@ export function createThreadEventReducer(): ThreadEventReducer {
     },
     requestSummary: (key) => announced.get(key),
     pendingRequest: () => announced.size > 0,
+    pendingRequestKinds: () => {
+      const keys = [...announced.keys()];
+      const secret = keys.filter((key) => key.startsWith("secret:")).length;
+      return { onScreen: keys.length > secret, secret: secret > 0 };
+    },
   };
 }

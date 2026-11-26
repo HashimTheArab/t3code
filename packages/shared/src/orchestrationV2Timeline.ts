@@ -41,7 +41,7 @@ function isOrchestrationV2SupersededInterrupt(input: {
 }
 
 // A run that started received its queued input, even if recovery cancelled it later.
-function isHeldRun(run: TimelineRun): boolean {
+export function isOrchestrationV2HeldRun(run: TimelineRun): boolean {
   return run.status === "queued" || (run.status === "cancelled" && run.startedAt == null);
 }
 
@@ -65,7 +65,7 @@ export function isOrchestrationV2TurnItemVisible(input: {
     item.type === "user_message" &&
     item.inputIntent === "queued_turn" &&
     item.runId !== null &&
-    input.runs.some((run) => run.id === item.runId && isHeldRun(run))
+    input.runs.some((run) => run.id === item.runId && isOrchestrationV2HeldRun(run))
   ) {
     return false;
   }
@@ -84,7 +84,8 @@ export function createOrchestrationV2TurnItemVisibility(input: {
 }): (item: TimelineTurnItem) => boolean {
   const statuses = new Map<TimelineRun["id"], TimelineRun["status"]>();
   for (const run of input.runs) {
-    if (run.status === "rolled_back" || isHeldRun(run)) statuses.set(run.id, run.status);
+    if (run.status === "rolled_back" || isOrchestrationV2HeldRun(run))
+      statuses.set(run.id, run.status);
     else statuses.delete(run.id);
   }
   const supersededRoots = new Map<

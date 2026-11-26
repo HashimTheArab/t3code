@@ -75,6 +75,7 @@ export function fixtureThread() {
     text: string,
     inputIntent: TurnItemOf<"user_message">["inputIntent"],
     read = true,
+    spoken = false,
   ): OrchestrationV2DomainEvent => {
     const item = base(`${runId}:user:${text}`, runId);
     const message: TurnItemOf<"user_message"> = {
@@ -87,6 +88,7 @@ export function fixtureThread() {
       messageId: MessageId.make(`${runId}:user:${text}`),
       inputIntent,
       text,
+      ...(spoken ? { context: { version: 1 as const, spoken: true, records: [] } } : {}),
       attachments: [],
     };
     userItems.set(message.id, message);
@@ -139,8 +141,8 @@ export function fixtureThread() {
       return start === undefined ? [update] : [update, start()];
     },
     /** A steer; the provider marks one it read completed. */
-    steer(runId: string, text: string, read = true): OrchestrationV2DomainEvent[] {
-      return [userMessage(runId, text, "steer", read)];
+    steer(runId: string, text: string, read = true, spoken = false): OrchestrationV2DomainEvent[] {
+      return [userMessage(runId, text, "steer", read, spoken)];
     },
     /** The server's requeue of a steer still unread when its run ended: a queued run takes it. */
     requeueSteer(fromRunId: string, text: string, toRunId: string): OrchestrationV2DomainEvent[] {
@@ -221,6 +223,63 @@ export function fixtureThread() {
           toolName,
           input: {},
           output,
+        }),
+      ];
+    },
+    /** A Codex-shaped edit: `fileName` is the first path, `changes` holds every one. */
+    fileChange(
+      runId: string,
+      key: string,
+      paths: ReadonlyArray<string>,
+      status: "completed" | "failed" = "completed",
+    ) {
+      const item = base(key, runId);
+      return [
+        event("turn-item.updated", {
+          ...item,
+          status,
+          completedAt: item.updatedAt,
+          type: "file_change",
+          fileName: paths[0]!,
+          changes: paths.map((path) => ({ operation: "update", path })),
+        }),
+      ];
+    },
+    /** A command as the wire carries it: never its output, only `outputOmitted`. */
+    command(
+      runId: string,
+      key: string,
+      input: string,
+      fields: Pick<
+        TurnItemOf<"command_execution">,
+        "exitCode" | "outputOmitted" | "outputIndicatesFailure"
+      > & { readonly status?: "completed" | "failed" } = {},
+    ) {
+      const { status = "completed", ...rest } = fields;
+      const item = base(key, runId);
+      return [
+        event("turn-item.updated", {
+          ...item,
+          status,
+          completedAt: item.updatedAt,
+          type: "command_execution",
+          input,
+          ...rest,
+        }),
+      ];
+    },
+    link(runId: string, key: string, linkStatus: TurnItemOf<"link_request">["linkStatus"]) {
+      const item = base(key, runId);
+      const pending = linkStatus === "pending";
+      return [
+        event("turn-item.updated", {
+          ...item,
+          status: pending ? "waiting" : "completed",
+          completedAt: pending ? null : item.updatedAt,
+          type: "link_request",
+          url: "https://vps.example.test",
+          reason: "To run the tests on the vps",
+          linkStatus,
         }),
       ];
     },

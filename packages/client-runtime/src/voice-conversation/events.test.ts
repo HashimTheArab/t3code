@@ -282,6 +282,7 @@ describe("thread events for voice", () => {
       ...t.secret("run-1", "secret", "pending"),
     ]);
     expect(live.announced).toEqual([{ kind: "request", key: "secret:secret" }]);
+    expect(live.reducer.pendingRequestKinds()).toEqual({ onScreen: false, secret: true });
   });
 
   it("orders one update's cue, request and reply: screen, then the request, then the answer", () => {

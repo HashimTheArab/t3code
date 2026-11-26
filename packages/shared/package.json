@@ -55,6 +55,10 @@
       "types": "./src/readAloud.ts",
       "import": "./src/readAloud.ts"
     },
+    "./secretShapes": {
+      "types": "./src/secretShapes.ts",
+      "import": "./src/secretShapes.ts"
+    },
     "./projectFavicon": {
       "types": "./src/projectFavicon.ts",
       "import": "./src/projectFavicon.ts"
