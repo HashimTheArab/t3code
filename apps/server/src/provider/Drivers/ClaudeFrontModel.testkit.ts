@@ -24,6 +24,7 @@ import * as Ref from "effect/Ref";
 import * as ClaudeAdapterV2 from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../ClaudeModelCatalog.ts";
+import type { ClaudeScopedLimitNames } from "../claudeUsageLimits.ts";
 import { makeClaudeFrontModel } from "./ClaudeFrontModel.ts";
 
 export interface FakeClaudeChild {
@@ -285,7 +286,7 @@ export const makeTestClaudeInstance = Effect.fn("test.makeTestClaudeInstance")(f
     probedModels: Effect.succeed(
       "probedModels" in input ? (input.probedModels as never) : (HAIKU_REPORTED as never),
     ),
-    scopedLimitNames: yield* Ref.make({ overageIncluded: undefined }),
+    scopedLimitNames: yield* Ref.make<ClaudeScopedLimitNames>({ overageIncluded: undefined }),
   });
   const driverKind = ProviderDriverKind.make("claudeAgent");
   return {

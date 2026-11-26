@@ -221,8 +221,9 @@ export const makeCascadeEngine = (
       });
     // Outside a reply, a cut-short answer is just a failure.
     const failed = (operation: "open" | "turn", reason: FrontModelError["reason"]) => {
-      const lost = accountLoss(reason);
-      if (lost !== undefined) return error(operation, { unavailable: lost });
+      if (reason === "usage-limit" || reason === "auth-failed") {
+        return error(operation, { unavailable: reason });
+      }
       return error(operation, { failure: reason === "incomplete" ? "failed" : reason });
     };
     const runtime =

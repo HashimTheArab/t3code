@@ -20,6 +20,7 @@ import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import type { ClaudeAgentSdkQueryRunner } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { mergeClaudeProcessEnvironment } from "./ClaudeHome.ts";
 import { resolveClaudeFrontModelRoute } from "./ClaudeFrontModel.ts";
 import {
@@ -41,7 +42,13 @@ interface Setup {
 }
 
 const withCli = <A, E>(
-  test: (setup: Setup) => Effect.Effect<A, E, Scope.Scope | FileSystem.FileSystem | Path.Path>,
+  test: (
+    setup: Setup,
+  ) => Effect.Effect<
+    A,
+    E,
+    Scope.Scope | FileSystem.FileSystem | Path.Path | ClaudeAgentSdkQueryRunner
+  >,
   native?: EventNdjsonLogger,
 ) =>
   Effect.gen(function* () {

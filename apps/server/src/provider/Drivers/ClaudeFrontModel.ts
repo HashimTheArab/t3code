@@ -158,7 +158,7 @@ export const resolveClaudeFrontModelRoute = Effect.fn("resolveClaudeFrontModelRo
   const token = read("ANTHROPIC_AUTH_TOKEN");
   if (baseUrl !== undefined && customClaudeApiEndpointHost(baseUrl) !== undefined) {
     const headers = read("ANTHROPIC_CUSTOM_HEADERS");
-    return {
+    const gateway: ClaudeFrontModelRouteEnv = {
       kind: "gateway",
       destination: new URL(baseUrl).origin,
       env: {
@@ -167,15 +167,17 @@ export const resolveClaudeFrontModelRoute = Effect.fn("resolveClaudeFrontModelRo
         ...(isSet(token) ? { ANTHROPIC_AUTH_TOKEN: token } : {}),
         ...(isSet(headers) ? { ANTHROPIC_CUSTOM_HEADERS: headers } : {}),
       },
-    } satisfies ClaudeFrontModelRouteEnv;
+    };
+    return gateway;
   }
   if (isSet(token)) return undefined;
   const oauth = read("CLAUDE_CODE_OAUTH_TOKEN");
-  return {
+  const subscription: ClaudeFrontModelRouteEnv = {
     kind: "subscription",
     destination: ANTHROPIC_ORIGIN,
     env: { ...base, ...(isSet(oauth) ? { CLAUDE_CODE_OAUTH_TOKEN: oauth } : {}) },
-  } satisfies ClaudeFrontModelRouteEnv;
+  };
+  return subscription;
 });
 
 /** The isolated query: no setting sources, tools, MCP servers, hooks, memory or persistence. */

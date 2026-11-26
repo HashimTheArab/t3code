@@ -147,7 +147,7 @@ const layerVoice = <E>(
   engines?: Layer.Layer<VoiceEngine.VoiceEngines, never, ServerSettings.ServerSettingsService>,
   data: Layer.Layer<
     ProviderInstanceRegistry.ProviderInstanceRegistry | ProjectionStore.ProjectionStoreV2
-  > = layerData(Ref.makeUnsafe(undefined)),
+  > = layerData(Ref.makeUnsafe<ProviderInstance | undefined>(undefined)),
 ) =>
   VoiceSession.layer.pipe(
     Layer.provide(
