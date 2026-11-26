@@ -48,9 +48,11 @@ import {
   installVoiceDevices,
   type VoiceDevices,
 } from "../../test/fakeVoiceDevices";
-import { render } from "../../test/render";
+import { render, stubGlobal } from "../../test/render";
 import { devVoiceConversation, useVoiceConversationActive } from "./useVoiceConversation";
 import { chooseAudioDestination } from "./voiceConsent";
+import { PHONON_VOICE } from "@t3tools/shared/speech";
+import { phonon } from "./phononVoice";
 
 // The socket and the devices are the only fake layers; see test/appScenarios.renders.tsx.
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
@@ -120,6 +122,8 @@ const THREADS = {
   catchup: threadWithHistory("catchup", 1),
   dequeue: withQueuedRun(threadWithHistory("dequeue", 1)),
   stopped: threadWithHistory("stopped", 1),
+  phonon: threadWithHistory("phonon", 1),
+  french: threadWithHistory("french", 1),
 } satisfies Record<string, FakeThread>;
 
 /** A run that starts, answers and completes, as its events. */
@@ -882,4 +886,61 @@ it("choosing or leaving Captions only in Settings applies to the open conversati
   await vi.waitFor(() => expect(voice()?.state?.speech.voiceOff).toBe(true));
   await updateClientSettings({ voiceConversationVoice: "" });
   await vi.waitFor(() => expect(voice()?.state?.speech.voiceOff).toBe(false));
+});
+
+// A device copy of Phonon as Cache Storage holds it; its bytes are never the release's.
+async function storePhonon(resources: DisposableStack) {
+  const cache = await caches.open("t3code-voice-files-v1");
+  for (const file of PHONON_VOICE.files) {
+    await cache.put(`https://t3code-voice.invalid/${file.sha256}`, new Response("stand-in"));
+  }
+  resources.defer(() => void caches.delete("t3code-voice-files-v1").then(phonon.refresh));
+  await phonon.refresh(); // as Settings or the page's load would
+  const workers: unknown[] = [];
+  resources.use(
+    stubGlobal(
+      "Worker",
+      class {
+        constructor(url: unknown) {
+          workers.push(url);
+        }
+        terminate() {}
+      },
+    ),
+  );
+  return workers;
+}
+
+it("a downloaded Phonon leaves a French conversation to device voices, says why, and never loads", async () => {
+  using resources = new DisposableStack();
+  const workers = await storePhonon(resources);
+  await using _app = await openApp(THREADS.french, {}, { speechLanguage: "fr" });
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  voice()!.start();
+  await vi.waitFor(() =>
+    expect(voice()?.voiceNotice).toBe(
+      "Phonon speaks English only, so replies use a device voice. No on-device voice speaks the conversation's language, so replies show as captions. Add one in your system's speech settings to hear them.",
+    ),
+  );
+  expect(workers).toEqual([]);
+});
+
+it("an English conversation whose Phonon copy fails to load says why and replies with the device voice", async () => {
+  using resources = new DisposableStack();
+  const workers = await storePhonon(resources);
+  const thread = THREADS.phonon;
+  await using app = await openApp(thread, {}, { speechLanguage: "en" });
+  await startListening(app.devices);
+  await vi.waitFor(() =>
+    expect(voice()?.voiceNotice).toBe(
+      "The Phonon copy on this device is damaged, so replies use a device voice. Download it again in Settings.",
+    ),
+  );
+  for (const event of answeredRun(thread, "phonon", 2, "All tests pass.")) {
+    await emitThreadEvent(thread.id, event);
+  }
+  await vi.waitFor(() =>
+    expect(app.devices.spoken.map((segment) => segment.text)).toContain("All tests pass."),
+  );
+  expect(workers).toEqual([]); // the copy is checked before any worker starts
 });

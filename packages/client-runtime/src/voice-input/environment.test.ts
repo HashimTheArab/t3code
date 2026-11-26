@@ -4,7 +4,11 @@ import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { BearerConnectionTarget, type PreparedConnection } from "../connection/model.ts";
-import { installEnvironmentSpeechModel } from "./environment.ts";
+import {
+  getEnvironmentVoiceFile,
+  speechVoiceDownloadInstalled,
+  installEnvironmentSpeechModel,
+} from "./environment.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 const PREPARED: PreparedConnection = {
@@ -101,4 +105,76 @@ describe("installEnvironmentSpeechModel", () => {
       expect(models).toEqual([downloaded]);
     }),
   );
+});
+
+describe("getEnvironmentVoiceFile", () => {
+  const SHA = "a".repeat(64);
+  const serve = (chunks: ReadonlyArray<Uint8Array>, paths: string[]) =>
+    HttpClient.make((request) => {
+      paths.push(new URL(request.url).pathname);
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      });
+      return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(body)));
+    });
+
+  it.effect("reads the content-addressed route's whole body and reports its progress", () =>
+    Effect.gen(function* () {
+      const paths: string[] = [];
+      const progress: number[] = [];
+      const bytes = yield* getEnvironmentVoiceFile(PREPARED, SHA, 5, (received) =>
+        progress.push(received),
+      ).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          serve([new Uint8Array([1, 2]), new Uint8Array([3, 4, 5])], paths),
+        ),
+      );
+      expect(paths).toEqual([`/api/voice/models/files/${SHA}`]);
+      expect([...bytes!]).toEqual([1, 2, 3, 4, 5]);
+      expect(progress).toEqual([2, 5]);
+    }),
+  );
+
+  it.effect("stops reading once the body passes the release's size", () =>
+    Effect.gen(function* () {
+      const progress: number[] = [];
+      const bytes = yield* getEnvironmentVoiceFile(PREPARED, SHA, 3, (received) =>
+        progress.push(received),
+      ).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          serve([new Uint8Array([1, 2]), new Uint8Array([3, 4]), new Uint8Array([5])], []),
+        ),
+      );
+      expect(bytes).toBeNull();
+      expect(progress).toEqual([2]);
+    }),
+  );
+});
+
+describe("speechVoiceDownloadInstalled", () => {
+  const voice = (state: "installed" | "downloadable") => ({
+    id: "gradium/phonon-31m-en",
+    name: "Phonon English",
+    description: "",
+    languages: ["en"],
+    license: "Apache-2.0",
+    state,
+    files: [],
+  });
+  it.each([
+    { download: { models: [], voices: [voice("installed")] }, installed: true },
+    {
+      download: { models: [], voices: [voice("installed")], cancelled: true },
+      installed: false,
+    },
+    { download: { models: [], voices: [voice("downloadable")] }, installed: false },
+    { download: { models: [] }, installed: false },
+  ] as const)("$installed for $download", ({ download, installed }) => {
+    expect(speechVoiceDownloadInstalled(download, "gradium/phonon-31m-en")).toBe(installed);
+  });
 });

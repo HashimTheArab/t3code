@@ -18,7 +18,7 @@ const synthesis = () => (typeof speechSynthesis === "undefined" ? null : speechS
 const installedVoices = (voices: ReadonlyArray<SpeechSynthesisVoice>) =>
   voices.filter((voice) => voice.localService);
 
-const normalizeLanguage = (language: string) => language.replace(/_/g, "-").toLowerCase();
+export const normalizeLanguage = (language: string) => language.replace(/_/g, "-").toLowerCase();
 
 // Exact tag over the same primary language; an empty language matches every voice.
 function languageScore(voice: SpeechSynthesisVoice, language: string) {

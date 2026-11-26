@@ -34,8 +34,10 @@ export type SpeechOutput =
 
 /** A voice synthesized to PCM and played in the page, inside the browser's echo reference. */
 export interface RenderedSpeechOutput
-  extends SpeechOutputBase, Pick<PcmPlayer, "pause" | "resume" | "playedMs"> {
+  extends SpeechOutputBase, Pick<PcmPlayer, "pause" | "resume"> {
   readonly kind: "rendered";
+  playedMs(): number | undefined; // undefined: the last sound did not render
+  rendersNext(voice: SpeechVoice): boolean; // false: the sound goes to a device voice
 }
 
 export const PCM_SAMPLE_RATE = 24_000; // rendered voices deliver mono PCM16 at this rate
@@ -81,6 +83,59 @@ export function createRenderedSpeechOutput(deps: {
     pause: () => player.pause(),
     resume: () => player.resume(),
     playedMs: () => player.playedMs(),
+    rendersNext: () => true,
+  };
+}
+
+/**
+ * Speaks through `rendered` until its first failure, then through `device` for good, reporting the
+ * failure once. A segment that failed before any of it was heard is spoken again by `device`;
+ * otherwise the failure stands, so the queue keeps the rendered cut and nothing is repeated.
+ */
+export function createFallbackSpeechOutput(deps: {
+  readonly rendered: RenderedSpeechOutput;
+  readonly device: SpeechOutput;
+  /** Whether `rendered` takes this sound; the rest go to `device` without falling back. */
+  renders(voice: SpeechVoice): boolean;
+  onFallback(error: unknown): void;
+}): RenderedSpeechOutput {
+  let fallen = false;
+  let last: "rendered" | "device" = "device";
+  const rendersNext = (voice: SpeechVoice) => !fallen && deps.renders(voice);
+  return {
+    kind: "rendered",
+    async speak(segment, options) {
+      const { onStart } = options;
+      let started = false; // a replay after a scheduled but unheard frame must not start twice
+      const once = {
+        ...options,
+        onStart: (latencyMs?: number) => {
+          if (started) return;
+          started = true;
+          onStart?.(latencyMs);
+        },
+      };
+      if (!rendersNext(options.voice)) {
+        last = "device";
+        return deps.device.speak(segment, once);
+      }
+      last = "rendered";
+      try {
+        return await deps.rendered.speak(segment, once);
+      } catch (error) {
+        if (options.signal.aborted) throw error;
+        fallen = true;
+        deps.onFallback(error);
+        if ((deps.rendered.playedMs() ?? 0) > 0) throw error;
+        last = "device";
+        return deps.device.speak(segment, once);
+      }
+    },
+    cue: (kind, options) => deps.device.cue(kind, options),
+    pause: () => deps.rendered.pause(),
+    resume: () => deps.rendered.resume(),
+    playedMs: () => (last === "rendered" ? deps.rendered.playedMs() : undefined),
+    rendersNext,
   };
 }
 
@@ -122,6 +177,9 @@ type Item =
 // allows CJK voices, which speak about four code points a second at rate 1.
 const WATCHDOG_MS = 5_000;
 const WATCHDOG_MS_PER_CODE_POINT = 400;
+// A rendered voice may still be loading its model when the first sound waits on it; it bounds
+// that wait itself, and the watchdog restarts once the audio begins.
+const RENDERED_START_MS = 45_000;
 
 // A pending request's cue or announcement, or a fixed phrase, which Repeat and Read more keep.
 const isAlert = (item: Item) =>
@@ -158,9 +216,10 @@ export function createSpeechQueue(
       ? []
       : splitReadAloudText(text).map((chunk) => ({ kind: "text", text: chunk }));
 
-  function sound(item: Item, signal: AbortSignal) {
+  function sound(item: Item, signal: AbortSignal, watch: (ms: number) => void) {
     if (item.kind === "cue") {
-      return { promise: deps.output.cue(item.cue, { signal }), ms: WATCHDOG_MS };
+      watch(WATCHDOG_MS);
+      return deps.output.cue(item.cue, { signal });
     }
     const agent = deps.voice();
     const text =
@@ -172,11 +231,19 @@ export function createSpeechQueue(
     const voice = isAgentText(item)
       ? { id: agent.id, language: agent.language }
       : { id: null, language: deps.uiLocale() };
-    const onStart = item.kind === "clause" ? { onStart: item.clause.audio } : {};
-    return {
-      promise: deps.output.speak(text, { voice, rate: agent.rate, signal, ...onStart }),
-      ms: WATCHDOG_MS + (Array.from(text).length * WATCHDOG_MS_PER_CODE_POINT) / agent.rate,
-    };
+    const ms = WATCHDOG_MS + (Array.from(text).length * WATCHDOG_MS_PER_CODE_POINT) / agent.rate;
+    const rendered = deps.output.kind === "rendered" && deps.output.rendersNext(voice);
+    watch(rendered ? RENDERED_START_MS + ms : ms);
+    const onStart =
+      item.kind === "clause" || rendered
+        ? {
+            onStart: (latencyMs?: number) => {
+              if (rendered) watch(ms);
+              if (item.kind === "clause") item.clause.audio(latencyMs);
+            },
+          }
+        : {};
+    return deps.output.speak(text, { voice, rate: agent.rate, signal, ...onStart });
   }
 
   // Every way out of the queue reports a clause, so its owner never waits on it.
@@ -208,9 +275,12 @@ export function createSpeechQueue(
     };
     playing = entry;
     deps.onChange(); // a half-duplex microphone closes before the sound starts
-    const started = sound(item, abort.signal);
-    unwatch = deps.timer(started.ms, () => entry.settle(false));
-    started.promise.then(
+    const watch = (ms: number) => {
+      if (playing !== entry) return;
+      unwatch();
+      unwatch = deps.timer(ms, () => entry.settle(false));
+    };
+    sound(item, abort.signal, watch).then(
       () => entry.settle(true),
       () => entry.settle(false),
     );

@@ -221,6 +221,7 @@ export const EnvironmentSpeechVoice = Schema.Struct({
   /** SPDX id of the weights. */
   license: Schema.String,
   state: EnvironmentSpeechModelState,
+  /** Bytes on the environment: the transfer's progress, or files a stopped download kept. */
   downloaded: Schema.optionalKey(Schema.Finite),
   files: Schema.Array(EnvironmentSpeechVoiceFile),
 });

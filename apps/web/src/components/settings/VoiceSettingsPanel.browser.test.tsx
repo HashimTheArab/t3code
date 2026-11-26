@@ -10,8 +10,11 @@ import {
   type EnvironmentSpeechModel,
   type EnvironmentSpeechStatus,
 } from "@t3tools/contracts";
-import { expect, it, vi } from "vite-plus/test";
+import { PHONON_VOICE } from "@t3tools/shared/speech";
+import * as Option from "effect/Option";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
+import { useSyncExternalStore } from "react";
 import { act, render, stubGlobal } from "../../../test/render";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { readBrowserClientSettings } from "../../clientPersistenceStorage";
@@ -20,8 +23,9 @@ import {
   useEnvironmentSpeechInput,
   useVoiceTranscriptionDestination,
 } from "../../speech/useEnvironmentSpeechInput";
+import { useVoiceConversationActive } from "../../speech/useVoiceConversation";
 import { chooseAudioDestination, chooseTranscriptCleanup } from "../../speech/voiceConsent";
-import { useEnvironmentScope } from "../../state/session";
+import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
 import { AppRouteModal } from "../AppRouteModal";
 import { toastManager } from "../ui/toast";
 import { SettingsScopeProvider } from "./SettingsScopeContext";
@@ -30,6 +34,7 @@ import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
 
 vi.mock(import("../../speech/useEnvironmentSpeechInput"), { spy: true });
 vi.mock(import("../../state/session"), { spy: true });
+vi.mock(import("../../speech/useVoiceConversation"), { spy: true });
 
 // The real connection runtime authorizes relay requests with a signed-in cloud session.
 vi.mock("../../connection/runtime", async () => {
@@ -947,4 +952,303 @@ it("saves the conversation listening mode, an installed voice and the rate, and 
   await userEvent.click(screen.getByRole("button", { name: "Test voice" }));
   await vi.waitFor(() => expect(spoken).toHaveLength(1));
   expect(spoken[0]).toMatchObject({ voice: installed, rate: 1.5 });
+});
+
+it("a conversation that starts stops a running Test voice and refuses another", async () => {
+  const previous = getClientSettings();
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => __setClientSettingsForTests(previous));
+  __setClientSettingsForTests({ ...previous, speechLanguage: "en", voiceConversationVoice: "" });
+  const installed = { localService: true, lang: "en-GB", name: "Daniel", voiceURI: "daniel" };
+  let cancelled = 0;
+  cleanup.use(
+    stubGlobal(
+      "SpeechSynthesisUtterance",
+      class {
+        voice: unknown = null;
+        lang = "";
+        rate = 1;
+        constructor(readonly text: string) {}
+      },
+    ),
+  );
+  cleanup.use(
+    stubGlobal(
+      "speechSynthesis",
+      Object.assign(new EventTarget(), {
+        paused: false,
+        getVoices: () => [installed],
+        cancel: () => void cancelled++,
+        resume() {},
+        speak() {}, // the sample never ends on its own
+      }),
+    ),
+  );
+  let active = false;
+  const listeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => void listeners.delete(listener);
+  };
+  cleanup.use(
+    vi
+      .mocked(useVoiceConversationActive)
+      .mockImplementation(() => useSyncExternalStore(subscribe, () => active)),
+  );
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <VoiceSettingsPanel />
+    </SettingsScopeProvider>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Test voice" }));
+  await expect.element(screen.getByRole("button", { name: "Stop test voice" })).toBeVisible();
+  await act(() => {
+    active = true;
+    for (const listener of listeners) listener();
+  });
+  await expect.element(screen.getByRole("button", { name: "Test voice" })).toBeVisible();
+  expect(cancelled).toBe(1);
+  await expect
+    .element(screen.getByText("A voice conversation is using the speaker"))
+    .toBeInTheDocument();
+});
+
+describe("Phonon", () => {
+  const prepared: PreparedConnection = {
+    environmentId: EnvironmentId.make("phonon-source"),
+    label: "Studio",
+    httpBaseUrl: window.location.origin,
+    socketUrl: "ws://localhost/ws",
+    httpAuthorization: { _tag: "Bearer", token: "token" },
+    target: new BearerConnectionTarget({
+      environmentId: EnvironmentId.make("phonon-source"),
+      label: "Studio",
+      connectionId: "phonon",
+    }),
+  };
+  const listing = (state: "downloadable" | "installed", downloaded?: number) => ({
+    id: PHONON_VOICE.id,
+    name: PHONON_VOICE.name,
+    description: PHONON_VOICE.description,
+    languages: ["en"],
+    license: "Apache-2.0",
+    state,
+    ...(downloaded === undefined ? {} : { downloaded }),
+    files: PHONON_VOICE.files.map(({ path, size, sha256 }) => ({ name: path, size, sha256 })),
+  });
+  // A host without native speech still downloads and serves the voice.
+  const status = {
+    supported: false,
+    reason: "No native speech on this host",
+  } satisfies EnvironmentSpeechStatus;
+
+  // The source environment's voice routes; the test settles its download and serves its files.
+  function source(options: { voices?: boolean; installs?: boolean; held?: number } = {}) {
+    let state: "downloadable" | "installed" = "downloadable";
+    let held = options.held;
+    const download = deferred<void>();
+    const requests: Array<{ path: string; body?: unknown }> = [];
+    const fetch = globalThis.fetch;
+    const network = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input, window.location.href);
+      const body =
+        input instanceof Request
+          ? await input.clone().text()
+          : await new Response(init?.body).text();
+      requests.push({ path: url.pathname, ...(body ? { body: JSON.parse(body) } : {}) });
+      if (url.pathname === "/api/voice/status") return Response.json(status);
+      if (url.pathname === "/api/voice/models/remove") held = undefined;
+      const voices = options.voices === false ? {} : { voices: [listing(state, held)] };
+      if (url.pathname === "/api/voice/models") return Response.json({ models: [], ...voices });
+      if (url.pathname === "/api/voice/models/download") {
+        await download.promise;
+        if (options.installs !== false) state = "installed";
+        return Response.json({ models: [], voices: [listing(state)], cancelled: false });
+      }
+      if (
+        url.pathname === "/api/voice/models/cancel" ||
+        url.pathname === "/api/voice/models/remove"
+      )
+        return Response.json({ models: [], ...voices });
+      if (url.pathname.startsWith("/api/voice/models/files/")) {
+        return new Response(new ReadableStream({ start() {} })); // a transfer that never ends
+      }
+      return fetch(input, init);
+    });
+    return {
+      requests,
+      paths: () => requests.map(({ path }) => path),
+      install: () => download.resolve(),
+      [Symbol.dispose]: () => network.mockRestore(),
+    };
+  }
+
+  // The transcription destination, which is also Phonon's source; `switchTo` changes it live.
+  async function renderPanel(resources: DisposableStack, connections = [prepared]) {
+    let current = connections[0]!;
+    const listeners = new Set<() => void>();
+    const subscribe = (listener: () => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    };
+    const destination = () => current;
+    const options = new Map(connections.map((c) => [c.environmentId, Option.some(c)]));
+    resources.use(vi.mocked(useEnvironmentScope).mockReturnValue(true));
+    resources.use(
+      vi
+        .mocked(usePreparedConnection)
+        .mockImplementation((environmentId) => options.get(environmentId!) ?? Option.none()),
+    );
+    const destinations = new Map(
+      connections.map((c) => [
+        c,
+        { environmentId: c.environmentId, label: c.label, grantId: "test", prepared: c },
+      ]),
+    );
+    resources.use(
+      vi
+        .mocked(useVoiceTranscriptionDestination)
+        .mockImplementation(() => destinations.get(useSyncExternalStore(subscribe, destination))!),
+    );
+    resources.defer(() => void caches.delete("t3code-voice-files-v1"));
+    const screen = await render(
+      <SettingsScopeProvider search={{}} onChange={() => {}}>
+        <VoiceSettingsPanel />
+      </SettingsScopeProvider>,
+    );
+    const switchTo = (next: PreparedConnection) =>
+      act(() => {
+        current = next;
+        for (const listener of listeners) listener();
+      });
+    return Object.assign(screen, { switchTo });
+  }
+
+  it.each([true, false])(
+    "is listed only where the page can run it (workers: %s)",
+    async (workers) => {
+      using resources = new DisposableStack();
+      using _source = source();
+      if (!workers) resources.use(stubGlobal("Worker", undefined));
+      await using screen = await renderPanel(resources);
+      await expect.element(screen.getByText("Speaking rate")).toBeVisible();
+      if (workers) await expect.element(screen.getByText("Phonon (local, English)")).toBeVisible();
+      else
+        await expect.element(screen.getByText("Phonon (local, English)")).not.toBeInTheDocument();
+    },
+  );
+
+  it("downloads to Studio, then copies to this device, and Cancel stops the copy", async () => {
+    using resources = new DisposableStack();
+    using network = source();
+    await using screen = await renderPanel(resources);
+    await userEvent.click(screen.getByRole("button", { name: "Download", exact: true }));
+    await expect.element(screen.getByText("Downloading to Studio… 0%")).toBeVisible();
+    network.install();
+    await expect.element(screen.getByText("Copying from Studio to this device… 0%")).toBeVisible();
+    expect(network.requests).toContainEqual({
+      path: "/api/voice/models/download",
+      body: { modelId: PHONON_VOICE.id },
+    });
+    expect(network.paths()).toContain(`/api/voice/models/files/${PHONON_VOICE.files[0]!.sha256}`);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel", exact: true }));
+    await expect
+      .element(screen.getByText("62 MB. Copies from Studio to this device."))
+      .toBeVisible();
+    expect(await (await caches.open("t3code-voice-files-v1")).keys()).toEqual([]);
+  });
+
+  it("Cancel while Studio downloads reaches it and never starts the copy", async () => {
+    using resources = new DisposableStack();
+    using network = source();
+    await using screen = await renderPanel(resources);
+    await userEvent.click(screen.getByRole("button", { name: "Download", exact: true }));
+    await expect.element(screen.getByText("Downloading to Studio… 0%")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Cancel", exact: true }));
+    await vi.waitFor(() =>
+      expect(network.requests).toContainEqual({
+        path: "/api/voice/models/cancel",
+        body: { modelId: PHONON_VOICE.id },
+      }),
+    );
+    network.install(); // the download had already reserved its slot and ran to the end
+    await expect
+      .element(screen.getByText("62 MB. Copies from Studio to this device."))
+      .toBeVisible();
+    expect(network.paths().some((path) => path.startsWith("/api/voice/models/files/"))).toBe(false);
+  });
+
+  it("a download whose source changed before it finished never starts copying", async () => {
+    using resources = new DisposableStack();
+    using network = source();
+    const lab: PreparedConnection = {
+      ...prepared,
+      environmentId: EnvironmentId.make("phonon-lab"),
+      label: "Lab",
+      httpBaseUrl: "https://lab.invalid",
+    };
+    await using screen = await renderPanel(resources, [prepared, lab]);
+    await userEvent.click(screen.getByRole("button", { name: "Download", exact: true }));
+    await expect.element(screen.getByText("Downloading to Studio… 0%")).toBeVisible();
+    await screen.switchTo(lab);
+    await expect
+      .element(screen.getByText("62 MB. Lab downloads it, then this device keeps a copy."))
+      .toBeVisible();
+    network.install();
+    await screen.switchTo(prepared);
+    await expect
+      .element(screen.getByText("62 MB. Copies from Studio to this device."))
+      .toBeVisible();
+    expect(network.paths().some((path) => path.startsWith("/api/voice/models/files/"))).toBe(false);
+  });
+
+  it("never copies when Studio's download does not install the voice", async () => {
+    using resources = new DisposableStack();
+    using network = source({ installs: false });
+    await using screen = await renderPanel(resources);
+    await userEvent.click(screen.getByRole("button", { name: "Download", exact: true }));
+    await expect.element(screen.getByText("Downloading to Studio… 0%")).toBeVisible();
+    network.install();
+    await expect
+      .element(screen.getByText("62 MB. Studio downloads it, then this device keeps a copy."))
+      .toBeVisible();
+    expect(network.paths().some((path) => path.startsWith("/api/voice/models/files/"))).toBe(false);
+  });
+
+  it("removes the files a stopped download kept on Studio without finishing it", async () => {
+    using resources = new DisposableStack();
+    using network = source({ held: PHONON_VOICE.files[0]!.size });
+    await using screen = await renderPanel(resources);
+    await userEvent.click(screen.getByRole("button", { name: "Remove from Studio" }));
+    await expect
+      .element(screen.getByRole("button", { name: "Remove from Studio" }))
+      .not.toBeInTheDocument();
+    expect(network.requests).toContainEqual({
+      path: "/api/voice/models/remove",
+      body: { modelId: PHONON_VOICE.id },
+    });
+  });
+
+  it("keeps a device copy removable when the source lists no voices", async () => {
+    using resources = new DisposableStack();
+    using _source = source({ voices: false });
+    const cache = await caches.open("t3code-voice-files-v1");
+    for (const file of PHONON_VOICE.files) {
+      await cache.put(`https://t3code-voice.invalid/${file.sha256}`, new Response("stand-in"));
+    }
+    await using screen = await renderPanel(resources);
+    await expect
+      .element(
+        screen.getByText(
+          "62 MB on this device. English replies use it when the voice is Automatic.",
+        ),
+      )
+      .toBeVisible();
+    await expect
+      .element(screen.getByRole("combobox", { name: "Reply voice" }))
+      .toHaveTextContent("Automatic (Phonon)");
+    await userEvent.click(screen.getByRole("button", { name: "Remove", exact: true }));
+    await expect.element(screen.getByText("Phonon (local, English)")).not.toBeInTheDocument();
+    expect(await (await caches.open("t3code-voice-files-v1")).keys()).toEqual([]);
+  });
 });

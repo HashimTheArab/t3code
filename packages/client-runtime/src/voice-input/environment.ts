@@ -2,6 +2,7 @@ import { encodeSpeechPcmRequest } from "@t3tools/shared/speech";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { CloudSpeechError, SPEECH_STREAM_PATH } from "@t3tools/contracts";
 import type {
   CloudSpeechModelId,
@@ -40,6 +41,7 @@ const request = Effect.fn("clientRuntime.voiceInput.environmentRequest")(functio
   readonly method: "GET" | "POST" | "DELETE";
   readonly timeoutMs?: number;
   readonly canSend?: () => boolean;
+  readonly cache?: RequestCache;
   readonly path: (urls: ReturnType<typeof makeEnvironmentHttpApiUrlBuilder>[G]) => string;
   readonly run: (input: {
     readonly client: EnvironmentApiClient<G>;
@@ -57,7 +59,7 @@ const request = Effect.fn("clientRuntime.voiceInput.environmentRequest")(functio
     url: input.path,
     timeoutMs: input.timeoutMs ?? 30_000,
     // Audio and credentials never follow a redirect to another host.
-    requestInit: { redirect: "error" },
+    requestInit: { redirect: "error", ...(input.cache ? { cache: input.cache } : {}) },
     request: (args) =>
       Effect.suspend(() => (input.canSend?.() === false ? Effect.interrupt : input.run(args))),
   });
@@ -204,6 +206,60 @@ export const downloadEnvironmentSpeechModel = (prepared: PreparedConnection, mod
     timeoutMs: INFERENCE_OR_DOWNLOAD_TIMEOUT_MS,
     run: ({ client, headers }) => client.downloadModel({ headers, payload: { modelId } }),
   });
+
+/**
+ * A voice file's bytes, or null once the body passes `maxBytes`. The body is read inside the
+ * request, so its timeout and interruption cover the whole transfer.
+ */
+export const getEnvironmentVoiceFile = (
+  prepared: PreparedConnection,
+  sha256: string,
+  maxBytes: number,
+  onBytes: (received: number) => void = () => {},
+) =>
+  request({
+    group: "voice",
+    prepared,
+    method: "GET",
+    timeoutMs: INFERENCE_OR_DOWNLOAD_TIMEOUT_MS,
+    // The caller keeps the only browser copy; the immutable HTTP cache would hold a second.
+    cache: "no-store",
+    path: (urls) => urls.voiceFile({ params: { sha256 } }),
+    run: ({ client, headers }) =>
+      client.voiceFile({ headers, params: { sha256 } }).pipe(
+        Effect.flatMap((body) => {
+          const chunks: Uint8Array[] = [];
+          let received = 0;
+          return Stream.runForEachWhile(body, (chunk) =>
+            Effect.sync(() => {
+              received += chunk.byteLength;
+              if (received > maxBytes) return false;
+              chunks.push(chunk);
+              onBytes(received);
+              return true;
+            }),
+          ).pipe(
+            Effect.map(() => {
+              if (received > maxBytes) return null;
+              const bytes = new Uint8Array(received);
+              let offset = 0;
+              for (const chunk of chunks) {
+                bytes.set(chunk, offset);
+                offset += chunk.byteLength;
+              }
+              return bytes;
+            }),
+          );
+        }),
+      ),
+  });
+
+/** Whether the download ran to the end and the voice's every file is verified. */
+export const speechVoiceDownloadInstalled = (
+  download: EnvironmentSpeechModelDownload,
+  voiceId: string,
+) =>
+  !download.cancelled && download.voices?.find(({ id }) => id === voiceId)?.state === "installed";
 
 export const selectEnvironmentSpeechModel = (prepared: PreparedConnection, modelId: string) =>
   request({

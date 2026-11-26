@@ -640,6 +640,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("read aloud speech synthesis tts reply captions test voice")],
   },
   {
+    id: "voice-phonon",
+    title: msg("Phonon local voice"),
+    to: "/settings/voice",
+    searchTerms: [
+      msg("read aloud speech synthesis tts offline local natural english voice download"),
+    ],
+  },
+  {
     id: "voice-conversation-rate",
     title: msg("Voice conversation speaking rate"),
     to: "/settings/voice",

@@ -1441,6 +1441,56 @@ describe("voices", () => {
     }).pipe(Effect.provide(voiceLayer(hub)));
   });
 
+  it.effect("refuses a download or second Remove while a Remove of the voice is running", () => {
+    const hub = makeFakeHub();
+    const held = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    // Holds the first file's removal before it touches disk, so every file is still verified.
+    const holdingFileSystem = Layer.effect(
+      FileSystem.FileSystem,
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        return {
+          ...fs,
+          remove: (path: string, options?: Parameters<typeof fs.remove>[1]) =>
+            (path.endsWith(first.filename) && !Deferred.isDoneUnsafe(release)
+              ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)))
+              : Effect.void
+            ).pipe(Effect.andThen(fs.remove(path, options))),
+        };
+      }),
+    ).pipe(Layer.provide(NodeServices.layer));
+    return Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      yield* speech.downloadModel(voice.id);
+      const removal = yield* speech.removeModel(voice.id).pipe(Effect.forkChild);
+      yield* Deferred.await(held);
+      for (const overlapping of [speech.downloadModel(voice.id), speech.removeModel(voice.id)]) {
+        expect(yield* Effect.result(overlapping)).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "SpeechBusyError" },
+        });
+      }
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(removal);
+      expect(yield* listedVoice(speech)).toMatchObject({ state: "downloadable" });
+      expect(yield* modelFiles).toEqual([]);
+      const { voices } = yield* speech.downloadModel(voice.id);
+      expect(voices?.[0]).toMatchObject({ state: "installed" });
+    }).pipe(
+      Effect.provide(
+        SpeechService.layer.pipe(
+          Layer.provide(SpeechModelStore.layer.pipe(Layer.provide(hub.layer))),
+          Layer.provideMerge(ServerSettings.layerTest({ speechModelId: "test-model" })),
+          Layer.provideMerge(ServerConfig.layerTest("/tmp", { prefix: "speech-voices-" })),
+          Layer.provideMerge(
+            Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, holdingFileSystem),
+          ),
+        ),
+      ),
+    );
+  });
+
   it.effect.each(["mismatched bytes", "a short body", "cancellation"] as const)(
     "keeps verified files after %s on a later file, and Remove frees them",
     (failure) => {
@@ -1474,9 +1524,14 @@ describe("voices", () => {
             : { _tag: "Failure", failure: { _tag: "SpeechOperationError" } },
         );
         expect(yield* modelFiles).toEqual([first.filename, `${first.filename}.verified`]);
-        expect(yield* listedVoice(speech)).toMatchObject({ state: "downloadable" });
+        // Listed as held, so a client can offer Remove without finishing the download.
+        expect(yield* listedVoice(speech)).toMatchObject({
+          state: "downloadable",
+          downloaded: first.size,
+        });
         yield* speech.removeModel(voice.id);
         expect(yield* modelFiles).toEqual([]);
+        expect(yield* listedVoice(speech)).not.toHaveProperty("downloaded");
       }).pipe(Effect.provide(voiceLayer(hub)));
     },
   );

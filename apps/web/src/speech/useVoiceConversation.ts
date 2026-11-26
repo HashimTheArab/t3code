@@ -12,6 +12,7 @@ import {
   type ConversationThreadView,
   createSpokenSendLedger,
   createThreadEventReducer,
+  type SpeechOutput,
   type SpokenLatest,
   type SpokenRecoveryReason,
   type SpokenSendItem,
@@ -65,6 +66,14 @@ import {
   createDeviceSpeechOutput,
   loadCaptionsOnlyNotice,
 } from "./deviceSpeech";
+import {
+  phonon,
+  phononFallbackReason,
+  phononNotEnglishReason,
+  phononRunnable,
+  phononSpeaks,
+  phononSpeechOutput,
+} from "./phononVoice";
 import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
 import { useVoiceTranscriptionDestination } from "./useEnvironmentSpeechInput";
 import { spokenTurnInput, submitOutcome } from "./useVoiceConversation.logic";
@@ -142,9 +151,13 @@ const subscribeLevel = (listener: (rms: number) => void) => {
 type Capture = ReturnType<typeof createBrowserConversationCapture>;
 
 // An utterance's marks wait until its transcript; a no-speech end drops them for a count.
-function timedUtterances(utterances: Capture["utterances"]): Capture["utterances"] {
+function timedUtterances(
+  utterances: Capture["utterances"],
+  onOpen: () => void,
+): Capture["utterances"] {
   return {
     open(start, listener) {
+      onOpen();
       let pending: VoiceMark[] | null = [
         markNow(start.kind === "onset" ? "gate-onset" : "speech-start", start.kind),
       ];
@@ -244,6 +257,8 @@ interface SessionInput {
   readonly editing: () => boolean;
   readonly suspended: ReadonlySet<ConversationSuspension>;
   readonly onState: (state: ConversationState) => void;
+  /** Why replies are not read the way the voice setting says, or null. */
+  readonly onNotice: (notice: string | null) => void;
   readonly onEnd: () => void;
 }
 
@@ -376,9 +391,69 @@ function openSession(input: SessionInput) {
   const captionsOnly = () =>
     getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY;
   let wasCaptionsOnly = captionsOnly();
+
+  // One notice slot: why Phonon is not speaking, then why the device voice cannot either.
+  const notices: { phonon: string | null; captions: string | null } = {
+    phonon: null,
+    captions: null,
+  };
+  const showNotice = () =>
+    input.onNotice([notices.phonon, notices.captions].filter(Boolean).join(" ") || null);
+  const loadDeviceNotice = () => {
+    if (captionsOnly()) return; // the user's choice, shown by the strip's Voice off
+    void loadCaptionsOnlyNotice(agentVoice(), abort.signal).then(
+      (notice) => {
+        notices.captions = notice;
+        showNotice();
+      },
+      () => undefined,
+    );
+  };
+  let phononFailed = false;
+  const phononFailure = (error: unknown) => {
+    if (phononFailed) return;
+    phononFailed = true;
+    notices.phonon = phononFallbackReason(error);
+    showNotice();
+    loadDeviceNotice();
+  };
+  const automatic = () =>
+    getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_AUTOMATIC;
+  const firstAudio = () => recordMarks([markNow("first-audio")]);
+  const device = createDeviceSpeechOutput(firstAudio);
+  // Only a copy this page knows is complete changes the output, so without one nothing differs.
+  const phononOnDevice = () => phonon.device().copy === "complete";
+  const local =
+    automatic() && phononRunnable() && phononSpeaks(agentVoice()) && phononOnDevice()
+      ? phonon.open()
+      : null;
+  let output: SpeechOutput = device;
+  if (local === null) {
+    loadDeviceNotice();
+    // A downloaded Phonon that stays silent for this language says why.
+    if (automatic() && phononOnDevice() && !phononSpeaks(agentVoice())) {
+      notices.phonon = phononNotEnglishReason();
+      showNotice();
+    }
+  } else {
+    local.ready.catch(phononFailure);
+    output = phononSpeechOutput(local, device, {
+      renders: phononSpeaks,
+      onFallback: phononFailure,
+      onFirstAudio: firstAudio,
+    });
+  }
+
   const unsubscribers = [
     // Choosing or leaving Captions only in Settings applies to the open conversation.
     subscribeClientSettings(() => {
+      // A live switch away from English or the Automatic voice sends replies to the device voice.
+      if (local !== null && !phononFailed) {
+        const english = phononSpeaks(agentVoice());
+        notices.phonon = english || !automatic() ? null : phononNotEnglishReason();
+        if (!english) loadDeviceNotice();
+        showNotice();
+      }
       if (captionsOnly() === wasCaptionsOnly) return;
       wasCaptionsOnly = !wasCaptionsOnly;
       controller?.speech.voiceOff(wasCaptionsOnly);
@@ -416,11 +491,11 @@ function openSession(input: SessionInput) {
                 capture.capture.open({ ...listener, onset: () => {} }, options),
             }
           : capture.capture,
-      utterances: timedUtterances(capture.utterances),
+      utterances: timedUtterances(capture.utterances, () => local?.prime()),
       ledger,
       submit,
       speech: {
-        output: createDeviceSpeechOutput(() => recordMarks([markNow("first-audio")])),
+        output,
         voice: agentVoice,
         requestSummary: (key) => reducer.requestSummary(key),
         translate: m,
@@ -533,8 +608,8 @@ export interface VoiceConversation {
   readonly sending: boolean;
   /** Why Resume would be refused while a held pause lasts. */
   readonly resumeBlocked: string | null;
-  /** Why replies show as captions only. */
-  readonly captionsNotice: string | null;
+  /** Why replies are not read by the chosen voice: Phonon's fallback, or captions only. */
+  readonly voiceNotice: string | null;
   /** The open conversation's listening mode. */
   readonly listen: VoiceConversationListen | null;
   /** Shown before the first capture to a cloud destination; Start runs `acceptCloudNotice`. */
@@ -596,7 +671,7 @@ export function useVoiceConversation(input: {
   const sends = useSyncExternalStore(ledger.subscribe, () => ledger.items(threadId));
   const latestSpoken = useSyncExternalStore(ledger.subscribe, () => ledger.latest(threadId));
   const [state, setState] = useState<ConversationState | null>(null);
-  const [captionsNotice, setCaptionsNotice] = useState<string | null>(null);
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const [listen, setListen] = useState<VoiceConversationListen | null>(null);
   const [cloudNoticeFor, setCloudNoticeFor] = useState<string | null>(null); // its audio grant
   const listenSetting = useClientSettings((settings) => settings.voiceConversationListen);
@@ -724,21 +799,19 @@ export function useVoiceConversation(input: {
       onState: (next) => {
         if (current()) setState(next);
       },
+      onNotice: (notice) => {
+        if (current()) setVoiceNotice(notice);
+      },
       onEnd: () => {
         if (!current()) return;
         sessionRef.current = null;
         setState(null);
-        setCaptionsNotice(null);
+        setVoiceNotice(null);
         setListen(null);
       },
     });
     sessionRef.current = session;
     setListen(listenSetting);
-    // Captions only is the user's choice, shown by the strip's Voice off.
-    if (getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY) return;
-    void loadCaptionsOnlyNotice(agentVoice(), new AbortController().signal).then((notice) => {
-      if (current()) setCaptionsNotice(notice);
-    });
   }
 
   const conversation: VoiceConversation = {
@@ -748,7 +821,7 @@ export function useVoiceConversation(input: {
     latest: latestSpoken,
     sending: sends.some(unresolved),
     resumeBlocked,
-    captionsNotice,
+    voiceNotice,
     listen,
     cloudNotice:
       cloudNoticeProvider !== null &&

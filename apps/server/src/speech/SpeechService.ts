@@ -12,6 +12,7 @@ import {
   type SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { SpeechVoice } from "@t3tools/shared/speech";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -44,7 +45,6 @@ import {
   SPEECH_MODELS,
   SPEECH_VOICES,
   type SpeechModel,
-  type SpeechVoice,
 } from "./model.ts";
 import {
   createEndpointer,
@@ -285,6 +285,7 @@ const make = Effect.gen(function* () {
         fiber: Deferred.Deferred<Fiber.Fiber<string, SpeechError>>;
       }
     | undefined;
+  let removingVoice: string | undefined; // a voice Remove in progress; its download is refused
   let activeTranscriptions = 0;
   // One native request at a time; the slot is a promise so unload waits for it.
   let activeOperation: Promise<unknown> | undefined;
@@ -415,7 +416,12 @@ const make = Effect.gen(function* () {
     const definition = getSpeechModel(modelId);
     const voice = definition ? undefined : getSpeechVoice(modelId);
     if (!definition && !voice) return yield* new SpeechModelNotFoundError({ modelId });
-    if (closing || (activeOperation && !voice) || (downloading && downloading.modelId !== modelId))
+    if (
+      closing ||
+      (activeOperation && !voice) ||
+      (downloading && downloading.modelId !== modelId) ||
+      removingVoice === modelId
+    )
       return yield* new SpeechBusyError({ operation: "model download" });
     if (downloading) return yield* Deferred.await(downloading.fiber);
     const transfer = {
@@ -639,14 +645,24 @@ const make = Effect.gen(function* () {
   const listVoice = Effect.fn("SpeechService.listVoice")(function* (voice: SpeechVoice) {
     const verified = yield* Effect.forEach(voice.files, isVerified, { concurrency: "unbounded" });
     const operation = downloading?.modelId === voice.id ? downloading : undefined;
+    const ready = verified.every(Boolean);
+    // Files a stopped download kept, so the set can be removed without finishing it.
+    const held = voice.files.reduce(
+      (sum, file, index) => sum + (verified[index] ? file.size : 0),
+      0,
+    );
     return {
       id: voice.id,
       name: voice.name,
       description: voice.description,
       languages: voice.languages,
       license: voice.license,
-      state: modelState(operation, verified.every(Boolean)),
-      ...(operation ? { downloaded: operation.downloaded } : {}),
+      state: modelState(operation, ready),
+      ...(operation
+        ? { downloaded: operation.downloaded }
+        : !ready && held > 0
+          ? { downloaded: held }
+          : {}),
       files: voice.files.map((file) => ({ name: file.path, size: file.size, sha256: file.sha256 })),
     } satisfies EnvironmentSpeechVoice;
   });
@@ -1340,15 +1356,22 @@ const make = Effect.gen(function* () {
     ),
     removeModel: Effect.fn("SpeechService.removeModel")((modelId) => {
       const voice = getSpeechVoice(modelId);
-      // A voice uses no native slot, so only its own transfer makes it busy.
+      // A voice uses no native slot, so only its own transfer or Remove makes it busy.
       if (voice)
-        return Effect.suspend(() =>
-          closing || downloading?.modelId === voice.id
-            ? Effect.fail(new SpeechBusyError({ operation: "model removal" }))
-            : Effect.forEach(voice.files, store.remove, { discard: true }).pipe(
-                Effect.mapError((cause) => speechError("model removal", cause)),
-              ),
-        ).pipe(Effect.andThen(modelsEffect));
+        return Effect.suspend(() => {
+          if (closing || downloading?.modelId === voice.id || removingVoice === voice.id)
+            return Effect.fail(new SpeechBusyError({ operation: "model removal" }));
+          // Only the owning Remove clears the reservation, so a refused one cannot end it early.
+          removingVoice = voice.id;
+          return Effect.forEach(voice.files, store.remove, { discard: true }).pipe(
+            Effect.mapError((cause) => speechError("model removal", cause)),
+            Effect.ensuring(
+              Effect.sync(() => {
+                removingVoice = undefined;
+              }),
+            ),
+          );
+        }).pipe(Effect.andThen(modelsEffect));
       return exclusive(
         "model removal",
         Effect.gen(function* () {
