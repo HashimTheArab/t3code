@@ -55,13 +55,12 @@ const withCli = <A, E>(
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 const routeOf = (frontModel: ProviderFrontModel) =>
-  frontModel
-    .authorize({ dispatch: true })
-    .pipe(
-      Effect.flatMap((route) =>
-        "open" in route ? Effect.succeed(route) : Effect.die(route.unavailable),
-      ),
-    );
+  frontModel.authorize({ dispatch: true }).pipe(
+    Effect.filterOrElse(
+      (route): route is FrontModelRoute => "open" in route,
+      (refused) => Effect.die(refused.unavailable),
+    ),
+  );
 
 const refusalOf = (frontModel: ProviderFrontModel) =>
   frontModel
