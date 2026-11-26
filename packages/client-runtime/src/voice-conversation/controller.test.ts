@@ -93,6 +93,7 @@ interface FakeSound {
   readonly done: Deferred<void>;
   readonly onStart: ((latencyMs?: number) => void) | undefined;
   settled: Promise<void>; // what the queue awaits for this sound
+  audible?: Promise<void>; // a rendered sound's first chunk reached the player
 }
 
 type Play = (
@@ -157,8 +158,16 @@ function fakeOutput(kind: SpeechOutput["kind"], sounds: FakeSound[], play: Play)
   return {
     ...output,
     speak(text, options) {
-      const spoken = output.speak(text, options);
+      const audible = deferred<void>();
+      const spoken = output.speak(text, {
+        ...options,
+        onStart: (latencyMs) => {
+          audible.resolve();
+          options.onStart?.(latencyMs);
+        },
+      });
       sounds.at(-1)!.settled = spoken;
+      sounds.at(-1)!.audible = audible.promise;
       return spoken;
     },
   };
@@ -2056,6 +2065,7 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     h.controller.threadEvents([REPLY]);
     await h.played(); // the done cue
     const stuck = h.sounds[1]!; // "Done.": 5 s plus 400 ms per code point at rate 1.25
+    await stuck.audible; // a rendered voice's bound runs from its audio, not its synthesis
     h.pass(6_599);
     expect(stuck.signal.aborted).toBe(false);
     h.pass(1);
@@ -2074,6 +2084,7 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     h.controller.speech.readMore();
     const reading = h.sounds.at(-1)!;
     expect(Array.from(reading.text)).toHaveLength(400);
+    await reading.audible;
 
     h.pass(80_000); // four code points a second at rate 1.25
     expect(reading.signal.aborted).toBe(false);
