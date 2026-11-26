@@ -14,8 +14,7 @@ export interface SpeechVoice {
 }
 
 /** Where speech and cues play; each call settles when its sound ends or `signal` aborts, and rejects, never throws. */
-export interface SpeechOutput {
-  readonly kind: "device"; // installed system voices
+interface SpeechOutputBase {
   speak(
     segment: string,
     options: {
@@ -27,6 +26,62 @@ export interface SpeechOutput {
     },
   ): Promise<void>;
   cue(kind: SpeechCue, options: { readonly signal: AbortSignal }): Promise<void>;
+}
+
+export type SpeechOutput =
+  | (SpeechOutputBase & { readonly kind: "device" }) // installed system voices
+  | RenderedSpeechOutput;
+
+/** A voice synthesized to PCM and played in the page, inside the browser's echo reference. */
+export interface RenderedSpeechOutput
+  extends SpeechOutputBase, Pick<PcmPlayer, "pause" | "resume" | "playedMs"> {
+  readonly kind: "rendered";
+}
+
+export const PCM_SAMPLE_RATE = 24_000; // rendered voices deliver mono PCM16 at this rate
+
+/** Synthesizes one segment, streaming its audio; stops producing once `signal` aborts. */
+export interface PcmSource {
+  stream(
+    segment: string,
+    options: { readonly voice: SpeechVoice; readonly rate: number; readonly signal: AbortSignal },
+  ): AsyncIterable<Int16Array>;
+}
+
+/** The page's one output for rendered audio; a new segment replaces the one playing. */
+export interface PcmPlayer {
+  /**
+   * Settles once the last chunk played; rejects when `signal` aborts or the chunks fail. `open`
+   * runs inside playback; its signal also aborts when another segment replaces this one.
+   */
+  play(
+    open: (signal: AbortSignal) => AsyncIterable<Int16Array>,
+    options: { readonly signal: AbortSignal; readonly onStart?: (latencyMs?: number) => void },
+  ): Promise<void>;
+  pause(): void; // keeps the position; chunks keep arriving
+  resume(): void;
+  playedMs(): number; // the current or last segment's audio played so far
+}
+
+/** Returns a rendered voice: `source` synthesizes each segment and `player` plays it. */
+export function createRenderedSpeechOutput(deps: {
+  readonly source: PcmSource;
+  readonly player: PcmPlayer;
+  readonly cue: SpeechOutputBase["cue"];
+}): RenderedSpeechOutput {
+  const { source, player } = deps;
+  return {
+    kind: "rendered",
+    speak: (segment, { voice, rate, signal, onStart }) =>
+      player.play((sourceSignal) => source.stream(segment, { voice, rate, signal: sourceSignal }), {
+        signal,
+        ...(onStart ? { onStart } : {}),
+      }),
+    cue: deps.cue,
+    pause: () => player.pause(),
+    resume: () => player.resume(),
+    playedMs: () => player.playedMs(),
+  };
 }
 
 export interface SpeechState {
@@ -53,7 +108,7 @@ export interface SpeechClause {
    * Once, however it leaves the queue. `reached`: its sound ended on its own, or Voice off turned
    * replies into captions only, so the user reads it instead.
    */
-  done(reached: boolean): void;
+  done(reached: boolean, heardMs?: number): void; // heardMs: audio played before a rendered cut
 }
 
 type Item =
@@ -142,10 +197,12 @@ export function createSpeechQueue(
       item,
       settle(played: boolean) {
         if (playing !== entry) return;
+        const output = deps.output;
+        const heardMs = !played && output.kind === "rendered" ? output.playedMs() : undefined;
         unwatch();
         abort.abort();
         playing = null;
-        if (item.kind === "clause") item.clause.done(played);
+        if (item.kind === "clause") item.clause.done(played, heardMs);
         if (!pump()) deps.onChange();
       },
     };
