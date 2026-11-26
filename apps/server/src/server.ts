@@ -55,7 +55,7 @@ import * as NodePtyAdapter from "./terminal/NodePtyAdapter.ts";
 import * as PullRequestHttp from "./pullRequest/http.ts";
 import * as SpeechModelStore from "./speech/SpeechModelStore.ts";
 import * as SpeechService from "./speech/SpeechService.ts";
-import * as VoiceEngine from "./speech/VoiceEngine.ts";
+import * as FrontModelRuntime from "./speech/FrontModelRuntime.ts";
 import * as VoiceSession from "./speech/VoiceSession.ts";
 import * as CloudSpeech from "./speech/CloudSpeech.ts";
 import { speechHttpApiLayer } from "./speech/http.ts";
@@ -92,6 +92,7 @@ import * as SourceControlBuiltInDrivers from "./sourceControl/builtInDrivers.ts"
 import * as SourceControlSignIn from "./sourceControl/SourceControlSignIn.ts";
 import { BUILT_IN_SOURCE_CONTROL_DRIVER_LIST } from "./sourceControl/sourceControlDefinitions.ts";
 import * as TextGeneration from "./textGeneration/TextGeneration.ts";
+import * as TextGenerators from "./textGeneration/TextGenerators.ts";
 import * as SecretCheck from "./secrets/SecretCheck.ts";
 import * as SecretResolver from "./secrets/SecretResolver.ts";
 import * as ProviderInstanceRegistryHydration from "./provider/ProviderInstanceRegistryHydration.ts";
@@ -969,8 +970,12 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
   ),
   Layer.provide(CloudSpeech.layer.pipe(Layer.provide(SecretResolver.layer))),
-  // One registry shared by every connection.
-  Layer.provide(VoiceSession.layer.pipe(Layer.provide(VoiceEngine.layer))),
+  // One registry shared by every connection; the same TextGenerators instance text generation uses.
+  Layer.provide(
+    VoiceSession.layer.pipe(
+      Layer.provide(FrontModelRuntime.layer.pipe(Layer.provide(TextGenerators.layer))),
+    ),
+  ),
   Layer.provide(layerServerSettings),
   Layer.provide(PreviewAutomationBroker.layer),
   Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),

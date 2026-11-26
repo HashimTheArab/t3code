@@ -1,16 +1,29 @@
-import { it } from "@effect/vitest";
+import { describe, it } from "@effect/vitest";
 import {
   type ManagedPolicySummary,
   ProviderDriverKind,
   ProviderInstanceId,
+  SecretProviderId,
   type TextGeneratorConfig,
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as TestClock from "effect/testing/TestClock";
 import { expect, vi } from "vite-plus/test";
+
+import { anthropicSse, makeFakeModelApi, openAISse } from "./FakeModelApi.testkit.ts";
+import {
+  FRONT_MODEL_TURN_BYTES,
+  FRONT_MODEL_TURN_DEADLINE,
+  type FrontModelError,
+} from "./textGeneratorDrivers.ts";
 
 import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
@@ -236,3 +249,361 @@ it.effect("checks unsaved settings, keeping the saved key behind a redaction mar
     expect(seen).toHaveLength(requestsBefore);
   }),
 );
+
+describe("front model streaming", () => {
+  const SYSTEM = "You are the voice front.";
+  const ask = { model: "some/model", system: SYSTEM, message: "The user just said: hi" };
+  const MANAGED: ManagedPolicySummary = {
+    organization: "Example Corp",
+    lockedSettings: [],
+    limits: {
+      providers: { allowedDrivers: [ProviderDriverKind.make("codex")], lockedInstanceFields: {} },
+    },
+  };
+
+  /** Runs `program` against a fake model API at the fetch boundary. */
+  const withApi = <A, E>(
+    program: (
+      api: Effect.Success<ReturnType<typeof makeFakeModelApi>>,
+    ) => Effect.Effect<A, E, Scope.Scope>,
+  ) =>
+    makeFakeModelApi().pipe(
+      Effect.flatMap((api) =>
+        program(api).pipe(Effect.provideService(FetchHttpClient.Fetch, api.fetch)),
+      ),
+      Effect.scoped,
+    );
+
+  const frontModel = (
+    generator: Partial<TextGeneratorConfig>,
+    options: {
+      readonly policy?: ManagedPolicySummary;
+      readonly resolver?: Partial<SecretResolver.SecretResolver["Service"]>;
+    } = {},
+  ) =>
+    Effect.gen(function* () {
+      const generators = yield* TextGenerators.TextGenerators;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      return {
+        generators,
+        settings,
+        result: yield* generators.frontModel(yield* settings.getSettings, ID),
+      };
+    }).pipe(
+      Effect.provide(
+        Layer.effect(TextGenerators.TextGenerators, TextGenerators.make).pipe(
+          Layer.provideMerge(
+            ServerSettings.layerTest(
+              {
+                textGenerators: {
+                  [ID]: { kind: "openaiCompatible", baseUrl: "https://api.test/v1", ...generator },
+                },
+              },
+              options.policy,
+            ),
+          ),
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(Layer.mock(SecretResolver.SecretResolver)(options.resolver ?? {})),
+        ),
+      ),
+    );
+  const endpoint = (generator: Partial<TextGeneratorConfig>) =>
+    frontModel(generator).pipe(
+      Effect.flatMap(({ result }) =>
+        "unavailable" in result ? Effect.die(result.unavailable) : Effect.succeed(result),
+      ),
+    );
+  /** Runs `stream` into a queue, so a test sees each delta as it lands. */
+  const pump = (stream: Stream.Stream<string, FrontModelError>) =>
+    Effect.gen(function* () {
+      const deltas = yield* Queue.unbounded<string>();
+      const fiber = yield* stream.pipe(
+        Stream.runForEach((delta) => Queue.offer(deltas, delta)),
+        Effect.forkScoped,
+      );
+      return { next: Queue.take(deltas), done: Fiber.join(fiber) };
+    });
+  const failure = (stream: Stream.Stream<string, FrontModelError>) =>
+    stream.pipe(
+      Stream.runDrain,
+      Effect.flip,
+      Effect.map((error) => error.reason),
+    );
+
+  it.effect.each([
+    {
+      kind: "anthropic",
+      auth: ["x-api-key", "sk-secret"],
+      first: anthropicSse.text("Sure, "),
+      rest: [anthropicSse.thinking("hmm"), anthropicSse.text("done.")],
+      end: anthropicSse.ping + anthropicSse.stop(),
+    },
+    {
+      kind: "openaiCompatible",
+      auth: ["authorization", "Bearer sk-secret"],
+      first: openAISse.text("Sure, "),
+      rest: [openAISse.text("done.")],
+      end: openAISse.finish() + openAISse.done,
+    },
+  ] as const)("$kind streams each delta as it arrives, with the key only in its header", (api) =>
+    withApi((fake) =>
+      Effect.gen(function* () {
+        const front = yield* endpoint({ kind: api.kind, apiKey: "sk-secret" });
+        expect(front.destination).toBe("https://api.test");
+        const reply = yield* pump(front.stream(ask));
+        const call = yield* fake.next;
+        expect(call.headers.get(api.auth[0])).toBe(api.auth[1]);
+        expect(call.url.href + call.body).not.toContain("sk-secret");
+        expect(call.json.stream).toBe(true);
+        if (api.kind === "anthropic") {
+          expect(call.json).toMatchObject({
+            max_tokens: 1500,
+            thinking: { type: "disabled" },
+            output_config: { effort: "low" },
+            system: [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }],
+            messages: [{ role: "user", content: ask.message }],
+          });
+        } else {
+          // Unknown hosts reject reasoning and token parameters.
+          expect(Object.keys(call.json).sort()).toEqual(["messages", "model", "stream"]);
+          expect(call.json.messages).toEqual([
+            { role: "system", content: SYSTEM },
+            { role: "user", content: ask.message },
+          ]);
+        }
+        call.respond();
+        call.send(api.first);
+        expect(yield* reply.next).toBe("Sure, ");
+        call.send(...api.rest);
+        expect(yield* reply.next).toBe("done.");
+        call.send(api.end);
+        yield* reply.done;
+        // Ending at the stop event releases the connection without waiting for the body to close.
+        expect(call.signal.aborted).toBe(true);
+      }),
+    ),
+  );
+
+  it.effect("statuses become typed reasons, and a stalled error body is never read", () =>
+    withApi((fake) =>
+      Effect.gen(function* () {
+        const front = yield* endpoint({ kind: "anthropic", apiKey: "sk-secret" });
+        for (const [status, reason] of [
+          [401, "rejected-key"],
+          [403, "rejected-key"],
+          [429, "rate-limited"],
+          [529, "rate-limited"],
+          [500, "failed"],
+        ] as const) {
+          const result = yield* failure(front.stream(ask)).pipe(Effect.forkScoped);
+          const call = yield* fake.next;
+          // The vendor echoes the key in a body that never ends.
+          call.respond(status);
+          call.send('{"error":{"message":"bad key sk-secret"');
+          const got = yield* Fiber.join(result);
+          expect([status, got]).toEqual([status, reason]);
+          expect(call.signal.aborted).toBe(true);
+        }
+        const unreachable = yield* failure(front.stream(ask)).pipe(Effect.forkScoped);
+        (yield* fake.next).refuse();
+        expect(yield* Fiber.join(unreachable)).toBe("unreachable");
+      }),
+    ),
+  );
+
+  it.effect.each([
+    {
+      case: "Anthropic output limit",
+      kind: "anthropic",
+      frames: [anthropicSse.text("Sure"), anthropicSse.stop("max_tokens")],
+    },
+    {
+      case: "Anthropic refusal",
+      kind: "anthropic",
+      frames: [anthropicSse.text("Sure"), anthropicSse.stop("refusal")],
+    },
+    {
+      case: "Anthropic stream with no stop",
+      kind: "anthropic",
+      frames: [anthropicSse.text("Sure")],
+    },
+    {
+      case: "OpenAI output limit",
+      kind: "openaiCompatible",
+      frames: [openAISse.text("Sure"), openAISse.finish("length"), openAISse.done],
+    },
+    {
+      case: "OpenAI stop with no [DONE]",
+      kind: "openaiCompatible",
+      frames: [openAISse.text("Sure"), openAISse.finish()],
+    },
+    {
+      case: "OpenAI refusal with a stop",
+      kind: "openaiCompatible",
+      frames: [openAISse.refusal("No."), openAISse.finish(), openAISse.done],
+    },
+  ] as const)("a reply cut short is incomplete: $case", (api) =>
+    withApi((fake) =>
+      Effect.gen(function* () {
+        const front = yield* endpoint({ kind: api.kind, apiKey: "k" });
+        const result = yield* failure(front.stream(ask)).pipe(Effect.forkScoped);
+        const call = yield* fake.next;
+        call.respond();
+        call.send(...api.frames);
+        call.end();
+        expect(yield* Fiber.join(result)).toBe("incomplete");
+      }),
+    ),
+  );
+
+  it.effect("an in-stream error event maps by its type", () =>
+    withApi((fake) =>
+      Effect.gen(function* () {
+        const front = yield* endpoint({ kind: "anthropic", apiKey: "k" });
+        for (const [type, reason] of [
+          ["overloaded_error", "rate-limited"],
+          ["authentication_error", "rejected-key"],
+          ["api_error", "failed"],
+        ] as const) {
+          const result = yield* failure(front.stream(ask)).pipe(Effect.forkScoped);
+          const call = yield* fake.next;
+          call.respond();
+          call.send(anthropicSse.text("Sure"), anthropicSse.error(type, "echo sk-secret"));
+          expect(yield* Fiber.join(result)).toBe(reason);
+        }
+      }),
+    ),
+  );
+
+  it.effect("the turn deadline and byte budget bound a stalled or endless reply", () =>
+    withApi((fake) =>
+      Effect.gen(function* () {
+        const front = yield* endpoint({ kind: "anthropic", apiKey: "k" });
+        // No headers at all.
+        const stalled = yield* failure(front.stream(ask)).pipe(Effect.forkScoped);
+        const silent = yield* fake.next;
+        yield* TestClock.adjust(FRONT_MODEL_TURN_DEADLINE);
+        expect(yield* Fiber.join(stalled)).toBe("timeout");
+        expect(silent.signal.aborted).toBe(true);
+
+        // Keepalives do not extend a turn.
+        const reply = yield* pump(front.stream(ask));
+        const pinging = yield* fake.next;
+        pinging.respond();
+        pinging.send(anthropicSse.text("Sure"));
+        expect(yield* reply.next).toBe("Sure");
+        yield* TestClock.adjust("29 seconds");
+        pinging.send(anthropicSse.ping);
+        yield* TestClock.adjust("1 second");
+        expect((yield* Effect.flip(reply.done)).reason).toBe("timeout");
+        expect(pinging.signal.aborted).toBe(true);
+
+        const endless = yield* failure(front.stream(ask)).pipe(Effect.forkScoped);
+        const flood = yield* fake.next;
+        flood.respond();
+        flood.send(
+          anthropicSse.ping.repeat(
+            Math.ceil(FRONT_MODEL_TURN_BYTES / anthropicSse.ping.length) + 1,
+          ),
+        );
+        expect(yield* Fiber.join(endless)).toBe("incomplete");
+        expect(flood.signal.aborted).toBe(true);
+      }),
+    ),
+  );
+
+  it.effect("a model that rejects a reasoning parameter moves down the ladder, once", () =>
+    withApi((fake) =>
+      Effect.gen(function* () {
+        const front = yield* endpoint({ kind: "anthropic", apiKey: "k" });
+        const rejection = (message: string) =>
+          JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } });
+        const result = yield* failure(front.stream(ask)).pipe(Effect.forkScoped);
+        const first = yield* fake.next;
+        first.respond(400);
+        first.send(rejection("thinking.type: disabled is not supported for this model"));
+        first.end();
+        const second = yield* fake.next;
+        // The first attempt is gone before the second starts.
+        expect(first.signal.aborted).toBe(true);
+        expect(second.json).toMatchObject({ output_config: { effort: "low" } });
+        expect(second.json.thinking).toBeUndefined();
+        second.respond();
+        second.send(anthropicSse.text("Hi"), anthropicSse.stop("max_tokens"));
+        expect(yield* Fiber.join(result)).toBe("incomplete");
+
+        // Remembered for the model, and a 400 for another reason keeps the shape.
+        const other = yield* failure(front.stream(ask)).pipe(Effect.forkScoped);
+        const third = yield* fake.next;
+        expect(third.json.thinking).toBeUndefined();
+        expect(third.json.output_config).toEqual({ effort: "low" });
+        third.respond(400);
+        third.send(rejection("messages: text content blocks must be non-empty"));
+        third.end();
+        expect(yield* Fiber.join(other)).toBe("failed");
+
+        // The pre-warm writes the same cached prefix, with none of the user's words.
+        const warming = yield* front
+          .prewarm({ model: ask.model, system: SYSTEM })
+          .pipe(Effect.forkScoped);
+        const warm = yield* fake.next;
+        expect(warm.json).toMatchObject({
+          max_tokens: 0,
+          output_config: { effort: "low" },
+          system: [{ type: "text", text: SYSTEM, cache_control: { type: "ephemeral" } }],
+        });
+        expect(warm.json.stream).toBeUndefined();
+        expect(warm.body).not.toContain(ask.message);
+        warm.respond();
+        warm.end();
+        yield* Fiber.join(warming);
+      }),
+    ),
+  );
+
+  it.effect("only a policy-allowed generator with a usable key is a front model", () =>
+    withApi((fake) =>
+      Effect.gen(function* () {
+        const outcome = (
+          generator: Partial<TextGeneratorConfig>,
+          options?: Parameters<typeof frontModel>[1],
+        ) =>
+          frontModel(generator, options).pipe(
+            Effect.map(({ result }) => ("unavailable" in result ? result.unavailable : "ok")),
+          );
+        expect(yield* outcome({ kind: "anthropic", apiKey: "k" }, { policy: MANAGED })).toBe(
+          "policy-blocked",
+        );
+        expect(yield* outcome({ kind: "anthropic", apiKey: "" })).toBe("not-configured");
+        expect(yield* outcome({ kind: "anthropic", apiKey: "k", enabled: false })).toBe(
+          "not-configured",
+        );
+        // An unreadable secret never falls back to sending no key.
+        expect(
+          yield* outcome(
+            {
+              kind: "openaiCompatible",
+              apiKey: { provider: SecretProviderId.make("vault"), reference: "op://Private/KEY" },
+            },
+            {
+              resolver: {
+                read: () => Effect.succeed([undefined]),
+                label: () => Effect.succeed("Vault"),
+              },
+            },
+          ),
+        ).toBe("not-configured");
+
+        // A keyless local endpoint keeps working, without an Authorization header.
+        const local = yield* endpoint({ kind: "openaiCompatible", apiKey: "" });
+        const reply = yield* pump(local.stream(ask));
+        const call = yield* fake.next;
+        expect(call.headers.has("authorization")).toBe(false);
+        call.respond();
+        call.send(openAISse.text("Hi"), openAISse.finish(), openAISse.done);
+        expect(yield* reply.next).toBe("Hi");
+        yield* reply.done;
+      }),
+    ),
+  );
+});

@@ -20,6 +20,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -81,6 +82,7 @@ interface Turn {
   ended: boolean;
   delegated: boolean;
   cut: "applying" | "applied" | null; // busy while applying, so the next turn sees only heard words
+  fiber: Fiber.Fiber<void> | null; // the engine's reply; a cut cancels it before it counts as applied
 }
 
 interface Session {
@@ -96,6 +98,7 @@ interface Session {
   readonly used: Set<string>; // every utterance id this session claimed: ids are single-use
   turn: Turn | null; // the latest engine turn: busy until its reply.end, and what an interrupt names
   grace: Fiber.Fiber<void> | null;
+  warm: Fiber.Fiber<void> | null; // the last onset's pre-warm; the next turn cancels it first
   provisionalAt: number | undefined; // capture sample of the last turn's provisional endpoint
 }
 
@@ -246,17 +249,20 @@ const make = Effect.gen(function* () {
       used: new Set(),
       turn: null,
       grace: null,
+      warm: null,
       provisionalAt: undefined,
     };
     // The first finalizer runs last, so the reservation counts until the engine has closed.
     yield* Effect.acquireRelease(reserve(session), () =>
       Effect.sync(() => sessions.delete(session.id)),
     ).pipe(Scope.provide(session.scope));
-    const opened = yield* engine.open({ threadId: start.threadId, history: start.history }).pipe(
-      Scope.provide(session.scope),
-      Effect.tapError((cause) => Effect.logWarning("voice engine failed to open", { cause })),
-      Effect.mapError(() => refuse("engine-failed")),
-    );
+    const opened = yield* engine
+      .open({ threadId: start.threadId, history: start.history, runtime: start.runtime })
+      .pipe(
+        Scope.provide(session.scope),
+        Effect.tapError((cause) => Effect.logWarning("voice engine failed to open", { cause })),
+        Effect.mapError((error) => refuse(error.unavailable ?? "engine-failed")),
+      );
     yield* Scope.addFinalizer(
       session.scope,
       Effect.sync(() => {
@@ -271,9 +277,16 @@ const make = Effect.gen(function* () {
     });
     yield* opened.events.pipe(
       Stream.runForEach((event) => onEngineEvent(session, event)),
+      Effect.as<CloseReason>("engine-closed"),
       // Any failure, defects too, is the engine going away; the session closing skips this.
-      Effect.catchCause((cause) => Effect.logWarning("voice engine events failed", { cause })),
-      Effect.andThen(close(session, "engine-closed", true)),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("voice engine events failed", { cause }).pipe(
+          Effect.as<CloseReason>(
+            Option.getOrUndefined(Cause.findErrorOption(cause))?.unavailable ?? "engine-closed",
+          ),
+        ),
+      ),
+      Effect.flatMap((reason) => close(session, reason, true)),
       Effect.forkIn(session.scope),
     );
   });
@@ -282,6 +295,8 @@ const make = Effect.gen(function* () {
     Stream.callback<VoiceSessionEvent, VoiceSessionError>((events) =>
       startSession(principal, start, events),
     );
+
+  const busy = ({ turn }: Session) => turn !== null && (!turn.ended || turn.cut === "applying");
 
   // `heard`: the server supplied the transcript, so the client learns it before the turn's events.
   const startTurn = Effect.fnUntraced(function* (
@@ -294,12 +309,10 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     if (session.used.has(utteranceId)) return yield* refuse("utterance-claimed");
     // Refused before the claim, so a busy refusal neither grows `used` nor burns the id.
-    const busy = session.turn;
-    if (busy !== null && (!busy.ended || busy.cut === "applying"))
-      return yield* refuse("turn-busy");
+    if (busy(session)) return yield* refuse("turn-busy");
     // Claimed before anything can yield, so a racing start for this id or turn is refused.
     session.used.add(utteranceId);
-    session.turn = {
+    const turn: Turn = {
       utteranceId,
       startedAt: now,
       replyId: null,
@@ -307,23 +320,39 @@ const make = Effect.gen(function* () {
       ended: false,
       delegated: false,
       cut: null,
+      fiber: null,
     };
+    session.turn = turn;
+    const warm = session.warm;
+    session.warm = null;
     if (heard && !(yield* enqueue(session, { type: "heard", utteranceId, transcript })))
       return yield* refuse("unknown-session");
-    // Forked, so admission resolves at once and closing the session cancels the call.
-    yield* engine.turn({ utteranceId, transcript }).pipe(
+    // Forked, so admission resolves at once and closing the session cancels the call. A stalled
+    // pre-warm never delays the turn.
+    turn.fiber = yield* (warm === null ? Effect.void : Fiber.interrupt(warm)).pipe(
+      Effect.andThen(engine.turn({ utteranceId, transcript })),
       Effect.catchCause((cause) =>
-        Effect.logWarning("voice engine turn failed", { cause }).pipe(
-          Effect.andThen(
-            Effect.suspend(() => {
-              if (session.turn?.utteranceId !== utteranceId) return Effect.void;
-              // A cut still applying keeps the turn busy until the engine has its heardChars.
-              if (session.turn.cut !== "applying") session.turn = null;
-              return enqueue(session, { type: "error", code: "turn-failed", utteranceId });
-            }),
-          ),
-        ),
+        // A cut cancels the reply; that is not a failed turn.
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.void
+          : Effect.logWarning("voice engine turn failed", { cause }).pipe(
+              Effect.andThen(
+                Effect.suspend(() => {
+                  if (session.turn?.utteranceId !== utteranceId) return Effect.void;
+                  // A cut still applying keeps the turn busy until the engine has its heardChars.
+                  if (session.turn.cut !== "applying") session.turn = null;
+                  const reason = Option.getOrUndefined(Cause.findErrorOption(cause))?.failure;
+                  return enqueue(session, {
+                    type: "error",
+                    code: "turn-failed",
+                    utteranceId,
+                    ...(reason === undefined ? {} : { reason }),
+                  });
+                }),
+              ),
+            ),
       ),
+      Effect.asVoid,
       Effect.forkIn(session.scope),
     );
   });
@@ -377,9 +406,11 @@ const make = Effect.gen(function* () {
     session.provisionalAt = undefined;
     if (since >= 0 && since <= SPEECH_SAMPLE_RATE)
       yield* Metrics.increment(Metrics.voiceFalseCutoffs, { merged: "false" });
-    yield* engine.prewarm.pipe(
+    // A turn already woke the engine, and one pre-warm at a time is enough.
+    if (busy(session) || (session.warm !== null && session.warm.pollUnsafe() === undefined)) return;
+    session.warm = yield* engine.prewarm.pipe(
       Effect.catchCause((cause) => Effect.logWarning("voice engine prewarm failed", { cause })),
-      Effect.forkIn(session.scope),
+      Effect.forkIn(session.scope, { startImmediately: true }),
     );
   });
 
@@ -400,13 +431,16 @@ const make = Effect.gen(function* () {
         const turn = session.turn;
         if (turn === null || turn.replyId !== message.replyId || turn.cut !== null)
           return yield* refuse("not-current");
-        // The rest of a cut reply is dropped. A cut that fails or is cancelled leaves the engine's
-        // history unknown, so the session closes and the client reopens with its own.
+        // The rest of a cut reply is dropped, and the engine stops making it before the next turn
+        // may start. A cut that fails or is cancelled leaves the engine's history unknown, so the
+        // session closes and the client reopens with its own.
         turn.ended = true;
         turn.cut = "applying";
         return yield* inSession(
           session,
-          engine.interrupt({ replyId: message.replyId, heardChars: message.heardChars }),
+          engine
+            .interrupt({ replyId: message.replyId, heardChars: message.heardChars })
+            .pipe(Effect.andThen(turn.fiber === null ? Effect.void : Fiber.interrupt(turn.fiber))),
         ).pipe(
           Effect.onExit((exit) =>
             Exit.isSuccess(exit)

@@ -1,12 +1,14 @@
-import type {
-  FrontModelHistory,
-  ThreadId,
-  VoiceEngineCapabilities,
-  VoiceSessionEvent,
+import {
+  FrontModelFailure,
+  type FrontModelHistory,
+  type FrontModelRuntimeSelection,
+  FrontModelUnavailable,
+  type ThreadId,
+  type VoiceEngineCapabilities,
+  type VoiceSessionEvent,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
@@ -15,6 +17,9 @@ export class VoiceEngineError extends Schema.TaggedError<VoiceEngineError>()("Vo
   engine: Schema.String,
   operation: Schema.Literals(["open", "turn", "events"]),
   cause: Schema.Defect(),
+  // The session's refusal or close reason; otherwise it is `engine-failed` or `engine-closed`.
+  unavailable: Schema.optional(FrontModelUnavailable),
+  failure: Schema.optional(FrontModelFailure), // a failed turn's reason
 }) {
   override get message(): string {
     return `Voice engine ${this.engine} failed to ${this.operation === "events" ? "stream its reply" : this.operation}.`;
@@ -31,7 +36,10 @@ export type VoiceEngineEvent = Extract<
  * then `reply.end`; reply ids are unique within the session.
  */
 export interface VoiceEngineSession {
-  /** Resolves once the engine accepted the turn; its reply arrives on `events`. */
+  /**
+   * Resolves once the reply ended, or at once for an engine that replies elsewhere; its events
+   * arrive on `events`. Failing is a failed turn, and cancelling it cancels the reply.
+   */
   readonly turn: (input: {
     readonly utteranceId: string;
     readonly transcript: string;
@@ -45,7 +53,7 @@ export interface VoiceEngineSession {
     readonly replyId: string;
     readonly heardChars: number;
   }) => Effect.Effect<void>;
-  /** A cheap, idempotent hint that a turn is likely soon, so a sleeping runtime wakes. */
+  /** A hint that a turn is likely soon, so a sleeping runtime wakes; never sent during a turn. */
   readonly prewarm: Effect.Effect<void>;
   /** Ending or failing closes the voice session. */
   readonly events: Stream.Stream<VoiceEngineEvent, VoiceEngineError>;
@@ -59,12 +67,10 @@ export interface VoiceEngine {
   readonly open: (input: {
     readonly threadId: ThreadId;
     readonly history: FrontModelHistory;
+    readonly runtime?: FrontModelRuntimeSelection | undefined;
   }) => Effect.Effect<VoiceEngineSession, VoiceEngineError, Scope.Scope>;
 }
 
 export class VoiceEngines extends Context.Service<VoiceEngines, ReadonlyMap<string, VoiceEngine>>()(
   "t3/speech/VoiceEngine/VoiceEngines",
 ) {}
-
-// No engine ships yet; each front-model runtime registers its own.
-export const layer = Layer.succeed(VoiceEngines, new Map<string, VoiceEngine>());

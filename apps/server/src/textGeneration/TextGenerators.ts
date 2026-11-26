@@ -2,6 +2,7 @@ import {
   type ListTextGeneratorModelsInput,
   type ListTextGeneratorModelsResult,
   type ProviderInstanceId,
+  type ServerSettings as Settings,
   TextGenerationError,
   type TextGeneratorConfig,
   TextGeneratorError,
@@ -15,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
@@ -22,10 +24,27 @@ import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import {
+  type FrontModelError,
   TEXT_GENERATOR_DRIVERS,
   type TextGeneratorConnection,
   TextGeneratorRequestError,
+  type ThinkingShape,
 } from "./textGeneratorDrivers.ts";
+
+/** A text generator a voice front model may stream from, holding the key it was granted with. */
+export interface FrontModelEndpoint {
+  readonly destination: string; // the origin the user's words go to
+  readonly label: string;
+  readonly stream: (request: {
+    readonly model: string;
+    readonly system: string;
+    readonly message: string;
+  }) => Stream.Stream<string, FrontModelError>;
+  readonly prewarm: (request: {
+    readonly model: string;
+    readonly system: string;
+  }) => Effect.Effect<void, FrontModelError>;
+}
 
 /** Text generators configured in settings: model APIs that generate text but cannot run agents. */
 export class TextGenerators extends Context.Service<
@@ -38,6 +57,13 @@ export class TextGenerators extends Context.Service<
     readonly listModels: (
       input: ListTextGeneratorModelsInput,
     ) => Effect.Effect<ListTextGeneratorModelsResult, TextGeneratorError>;
+    /** What `settings` would let a voice front model stream from for `id`, or why not. */
+    readonly frontModel: (
+      settings: Settings,
+      id: ProviderInstanceId,
+    ) => Effect.Effect<
+      FrontModelEndpoint | { readonly unavailable: "not-configured" | "policy-blocked" }
+    >;
   }
 >()("t3/textGeneration/TextGenerators") {}
 
@@ -53,6 +79,14 @@ const generatorLabel = (config: TextGeneratorConfig) => {
     return new URL(config.baseUrl).host;
   } catch {
     return "The model API";
+  }
+};
+
+const originOf = (baseUrl: string) => {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return undefined;
   }
 };
 
@@ -186,7 +220,52 @@ export const make = Effect.gen(function* () {
     Effect.mapError((error) => new TextGeneratorError({ detail: error.detail })),
   );
 
-  return TextGenerators.of({ runner, listModels });
+  const shapes = new Map<string, ThinkingShape>();
+  const shapeFor = (id: ProviderInstanceId, model: string) => {
+    const key = JSON.stringify([id, model]);
+    const known = shapes.get(key);
+    if (known !== undefined) return known;
+    const shape = { current: 0 };
+    shapes.set(key, shape);
+    return shape;
+  };
+
+  const frontModel = Effect.fn("TextGenerators.frontModel")(function* (
+    settings: Settings,
+    id: ProviderInstanceId,
+  ) {
+    // Before the lookup: effective settings already dropped every generator under an allow-list.
+    if (allowListed) return { unavailable: "policy-blocked" } as const;
+    const config = textGeneratorForSelection(settings, id);
+    if (config === undefined || !config.enabled) return { unavailable: "not-configured" } as const;
+    const destination = originOf(config.baseUrl);
+    if (destination === undefined) return { unavailable: "not-configured" } as const;
+    // An unreadable secret never falls back to no key; only a keyless OpenAI-compatible host may
+    // have none.
+    const apiKey = yield* requireSettingsSecret(secrets, config.apiKey).pipe(
+      Effect.orElseSucceed(() => undefined),
+    );
+    if (apiKey === undefined || (apiKey === "" && config.kind === "anthropic")) {
+      return { unavailable: "not-configured" } as const;
+    }
+    const label = generatorLabel(config);
+    const connection = { baseUrl: config.baseUrl, apiKey, label } satisfies TextGeneratorConnection;
+    const driver = TEXT_GENERATOR_DRIVERS[config.kind];
+    return {
+      destination,
+      label,
+      stream: (request) =>
+        driver
+          .stream(connection, request, shapeFor(id, request.model))
+          .pipe(Stream.provideService(HttpClient.HttpClient, http)),
+      prewarm: (request) =>
+        driver
+          .prewarm(connection, request, shapeFor(id, request.model))
+          .pipe(Effect.provideService(HttpClient.HttpClient, http)),
+    } satisfies FrontModelEndpoint;
+  });
+
+  return TextGenerators.of({ runner, listModels, frontModel });
 });
 
 export const layer = Layer.effect(TextGenerators, make).pipe(
