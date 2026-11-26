@@ -1,0 +1,98 @@
+import type { FrontModelHistory, ThreadId, VoiceEngineCapabilities } from "@t3tools/contracts";
+import type * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+
+import * as VoiceEngine from "./VoiceEngine.ts";
+
+export type FakeVoiceEngineCall =
+  | { readonly type: "open"; readonly threadId: ThreadId; readonly history: FrontModelHistory }
+  | { readonly type: "turn"; readonly utteranceId: string; readonly transcript: string }
+  | { readonly type: "context"; readonly stateBlock: string }
+  | { readonly type: "interrupt"; readonly replyId: string; readonly heardChars: number }
+  | { readonly type: "close" };
+
+export interface FakeVoiceEngineOptions {
+  readonly id?: string;
+  readonly capabilities?: VoiceEngineCapabilities;
+  /** Each gate stalls that call until the test completes it. */
+  readonly openGate?: Deferred.Deferred<void>;
+  readonly closeGate?: Deferred.Deferred<void>;
+  readonly failOpen?: boolean;
+  readonly failTurn?: boolean;
+}
+
+/** A scripted engine at the vendor boundary: the test emits its events and reads its calls. */
+export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(function* (
+  options: FakeVoiceEngineOptions = {},
+) {
+  const id = options.id ?? "fake";
+  const calls = yield* Queue.unbounded<FakeVoiceEngineCall>();
+  let latest:
+    | Queue.Queue<VoiceEngine.VoiceEngineEvent, VoiceEngine.VoiceEngineError | Cause.Done>
+    | undefined;
+  const fail = (operation: "open" | "turn") =>
+    new VoiceEngine.VoiceEngineError({ engine: id, operation, cause: "scripted failure" });
+
+  const engine: VoiceEngine.VoiceEngine = {
+    id,
+    capabilities: options.capabilities ?? {
+      input: "transcript",
+      output: "text",
+      bargeIn: "client",
+    },
+    open: Effect.fn("FakeVoiceEngine.open")(function* ({ threadId, history }) {
+      yield* Queue.offer(calls, { type: "open", threadId, history });
+      if (options.openGate) yield* Deferred.await(options.openGate);
+      if (options.failOpen) return yield* fail("open");
+      const events = yield* Queue.unbounded<
+        VoiceEngine.VoiceEngineEvent,
+        VoiceEngine.VoiceEngineError | Cause.Done
+      >();
+      latest = events;
+      yield* Effect.addFinalizer(() =>
+        Queue.offer(calls, { type: "close" }).pipe(
+          Effect.andThen(options.closeGate ? Deferred.await(options.closeGate) : Effect.void),
+        ),
+      );
+      return {
+        turn: (input) =>
+          Queue.offer(calls, { type: "turn", ...input }).pipe(
+            Effect.andThen(options.failTurn ? Effect.fail(fail("turn")) : Effect.void),
+          ),
+        context: (stateBlock) =>
+          Queue.offer(calls, { type: "context", stateBlock }).pipe(Effect.asVoid),
+        interrupt: (input) =>
+          Queue.offer(calls, { type: "interrupt", ...input }).pipe(Effect.asVoid),
+        events: Stream.fromQueue(events),
+      };
+    }),
+  };
+
+  const session = Effect.suspend(() =>
+    latest === undefined
+      ? Effect.die("no fake voice engine session is open")
+      : Effect.succeed(latest),
+  );
+  return {
+    engine,
+    calls,
+    /** Emits into the most recently opened session. */
+    emit: (...events: ReadonlyArray<VoiceEngine.VoiceEngineEvent>) =>
+      session.pipe(
+        Effect.flatMap((queue) => Queue.offerAll(queue, events)),
+        Effect.asVoid,
+      ),
+    /** Ends that session's events, as an engine that hung up. */
+    hangUp: session.pipe(Effect.flatMap(Queue.end), Effect.asVoid),
+  };
+});
+
+export const layerEngines = (...engines: ReadonlyArray<VoiceEngine.VoiceEngine>) =>
+  Layer.succeed(
+    VoiceEngine.VoiceEngines,
+    new Map(engines.map((engine) => [engine.id, engine] as const)),
+  );
