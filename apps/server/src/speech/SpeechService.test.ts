@@ -152,9 +152,12 @@ vi.mock("./model.ts", async (importOriginal) => {
       intent !== "auto" && model.languages.includes(intent) ? intent : "en",
   };
 });
-const download = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["download"]>(() =>
-  Effect.succeed("test.gguf"),
-);
+const fetchFile: SpeechModelStore.SpeechModelStore["Service"]["download"] = (model) =>
+  Effect.sync(() => {
+    readyModels.add(model.id);
+    return "test.gguf";
+  });
+const download = vi.fn(fetchFile);
 const link = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["link"]>(() => Effect.succeed([]));
 const store = Layer.succeed(
   SpeechModelStore.SpeechModelStore,
@@ -165,7 +168,13 @@ const store = Layer.succeed(
     download,
     link: (...args) => link(...args),
     linkedFrom: () => Effect.undefined,
-    openVerified: () => Effect.undefined,
+    // Only presence matters to the service; serving is covered with the real store.
+    openVerified: (model) =>
+      Effect.sync(() =>
+        readyModels.has(model.id)
+          ? { file: Object.create(null) as FileSystem.File, size: model.size }
+          : undefined,
+      ),
     remove: (model) =>
       Effect.sync(() => {
         readyModels.delete(model.id);
@@ -188,6 +197,7 @@ const afterSlotWait = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  download.mockImplementation(fetchFile);
   loadNative.mockReset();
   loadTurn.mockReset().mockRejectedValue(new Error("unset"));
   native.finish.mockReset();
@@ -427,6 +437,38 @@ it.effect("keeps a detached download exclusive until the transfer finishes", () 
     expect(helperStartedDuringInstall).toBe(true);
     yield* speech.removeModel("test-model");
     expect(readyModels.has("test-model")).toBe(false);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("voice downloads and native speech never make each other busy", () =>
+  Effect.gen(function* () {
+    const speech = yield* SpeechService.SpeechService;
+    const voiceId = SPEECH_VOICES[0]!.id;
+    const started = yield* Deferred.make<void>();
+    download.mockImplementation((model, progress) =>
+      model.id === voiceId
+        ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+        : fetchFile(model, progress),
+    );
+    const request = yield* Effect.gen(function* () {
+      const stream = yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS);
+      expect(Result.isSuccess(yield* afterSlotWait(speech.removeModel(voiceId)))).toBe(true);
+      const request = yield* speech.downloadModel(voiceId).pipe(Effect.forkChild);
+      yield* Effect.raceFirst(Deferred.await(started), Fiber.join(request).pipe(Effect.asVoid));
+      expect(yield* stream.finish).toBe("hello");
+      return request;
+    }).pipe(Effect.scoped);
+    native.finish.mockResolvedValueOnce("again");
+    const dictated = yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS).pipe(
+      Effect.flatMap((stream) => stream.finish),
+      Effect.scoped,
+      Effect.result,
+    );
+    expect(dictated).toMatchObject({ _tag: "Success", success: "again" });
+    const removed = yield* Effect.result(speech.removeModel(voiceId));
+    expect(Result.isFailure(removed) && removed.failure).toMatchObject({ _tag: "SpeechBusyError" });
+    yield* speech.cancelDownload(voiceId);
+    expect(yield* Fiber.join(request)).toMatchObject({ cancelled: true });
   }).pipe(Effect.provide(layer)),
 );
 
@@ -1379,6 +1421,23 @@ describe("voices", () => {
       expect(Result.isFailure(selected) && selected.failure).toMatchObject({
         _tag: "SpeechModelNotFoundError",
       });
+    }).pipe(Effect.provide(voiceLayer(hub)));
+  });
+
+  it.effect("fails the install when a file's verified marker cannot be written", () => {
+    const hub = makeFakeHub();
+    return Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      const config = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      // A directory in the marker's place makes its write fail, like a full disk.
+      const marker = path.join(config.stateDir, "speech", "models", `${first.filename}.verified`);
+      yield* fs.makeDirectory(marker, { recursive: true });
+      const result = yield* Effect.result(speech.downloadModel(voice.id));
+      expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "SpeechOperationError" } });
+      expect(hub.requests).toEqual([`${PINNED}/${first.path}`]);
+      expect(yield* listedVoice(speech)).toMatchObject({ state: "downloadable" });
     }).pipe(Effect.provide(voiceLayer(hub)));
   });
 

@@ -288,7 +288,10 @@ const make = Effect.gen(function* () {
   let activeTranscriptions = 0;
   // One native request at a time; the slot is a promise so unload waits for it.
   let activeOperation: Promise<unknown> | undefined;
-  const operationBusy = () => Boolean(activeOperation || downloading);
+  // Voices are synthesized by clients, so their downloads never hold up native speech.
+  const nativeDownload = () =>
+    downloading && !getSpeechVoice(downloading.modelId) ? downloading : undefined;
+  const operationBusy = () => Boolean(activeOperation || nativeDownload());
   let closing = false;
   // @effect-diagnostics-next-line abortControllerInEffect:off - Cached native workers must also stop on service shutdown.
   const lifetime = new AbortController();
@@ -404,12 +407,15 @@ const make = Effect.gen(function* () {
     yield* Effect.logWarning("Silero unavailable; using raw audio with bounded ASR processing.");
   });
 
+  const isVerified = (file: SpeechVoice["files"][number]) =>
+    Effect.scoped(store.openVerified(file)).pipe(Effect.map((opened) => opened !== undefined));
+
   // Publish the reservation before forking: a cached transfer can finish before forkIn returns.
   const downloadFiber = Effect.fn("SpeechService.downloadFiber")(function* (modelId: string) {
     const definition = getSpeechModel(modelId);
     const voice = definition ? undefined : getSpeechVoice(modelId);
     if (!definition && !voice) return yield* new SpeechModelNotFoundError({ modelId });
-    if (closing || activeOperation || (downloading && downloading.modelId !== modelId))
+    if (closing || (activeOperation && !voice) || (downloading && downloading.modelId !== modelId))
       return yield* new SpeechBusyError({ operation: "model download" });
     if (downloading) return yield* Deferred.await(downloading.fiber);
     const transfer = {
@@ -437,6 +443,12 @@ const make = Effect.gen(function* () {
           let before = 0;
           for (const file of voice!.files) {
             yield* store.download(file, progress(before));
+            // The store tolerates a lost marker, but a voice file is served only with one.
+            if (!(yield* isVerified(file)))
+              return yield* new SpeechOperationError({
+                operation: "model download",
+                cause: `${file.path} could not be marked verified`,
+              });
             before += file.size;
           }
           return voice!.id;
@@ -527,7 +539,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const deadline = now() + SLOT_WAIT_MILLISECONDS;
         while (true) {
-          if (closing || downloading) return yield* new SpeechBusyError({ operation });
+          if (closing || nativeDownload()) return yield* new SpeechBusyError({ operation });
           const holder = activeOperation;
           if (!holder) break;
           const freed = yield* restore(
@@ -614,9 +626,6 @@ const make = Effect.gen(function* () {
       gpuDevices,
     };
   });
-
-  const isVerified = (file: SpeechVoice["files"][number]) =>
-    Effect.scoped(store.openVerified(file)).pipe(Effect.map((opened) => opened !== undefined));
 
   const modelState = (operation: typeof downloading, ready: boolean): EnvironmentSpeechModelState =>
     operation
@@ -1329,16 +1338,20 @@ const make = Effect.gen(function* () {
           : Effect.void,
       ).pipe(Effect.andThen(modelsEffect)),
     ),
-    removeModel: Effect.fn("SpeechService.removeModel")((modelId) =>
-      exclusive(
+    removeModel: Effect.fn("SpeechService.removeModel")((modelId) => {
+      const voice = getSpeechVoice(modelId);
+      // A voice uses no native slot, so only its own transfer makes it busy.
+      if (voice)
+        return Effect.suspend(() =>
+          closing || downloading?.modelId === voice.id
+            ? Effect.fail(new SpeechBusyError({ operation: "model removal" }))
+            : Effect.forEach(voice.files, store.remove, { discard: true }).pipe(
+                Effect.mapError((cause) => speechError("model removal", cause)),
+              ),
+        ).pipe(Effect.andThen(modelsEffect));
+      return exclusive(
         "model removal",
         Effect.gen(function* () {
-          const voice = getSpeechVoice(modelId);
-          if (voice) {
-            return yield* Effect.forEach(voice.files, store.remove, { discard: true }).pipe(
-              Effect.mapError((cause) => speechError("model removal", cause)),
-            );
-          }
           const settings = yield* readSettings("model removal");
           const definition = getSpeechModel(modelId);
           if (!definition) return yield* new SpeechModelNotFoundError({ modelId });
@@ -1359,8 +1372,8 @@ const make = Effect.gen(function* () {
           const replacement = candidates.find(({ ready }) => ready)?.candidate;
           if (replacement) yield* writeSettings("model removal", { speechModelId: replacement.id });
         }),
-      ).pipe(Effect.andThen(modelsEffect)),
-    ),
+      ).pipe(Effect.andThen(modelsEffect));
+    }),
     voiceFile: Effect.fn("SpeechService.voiceFile")(function* (sha256) {
       const file = SPEECH_VOICES.flatMap((voice) => voice.files).find(
         (candidate) => candidate.sha256 === sha256,
