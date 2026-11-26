@@ -115,6 +115,9 @@ export function unlockNotificationAudio() {
   }
 }
 
+/** The context `unlockNotificationAudio` primed, if it ran; rendered voices share it. */
+export const notificationAudioContext = () => audioContext;
+
 // Threads whose conversation cues replace their ordinary sounds; one voice owner per origin.
 const conversationThreads = new Set<string>();
 
