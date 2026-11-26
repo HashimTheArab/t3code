@@ -1,18 +1,22 @@
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import {
+  createFallbackSpeechOutput,
+  createRenderedSpeechOutput,
   PCM_SAMPLE_RATE,
   type PcmSource,
+  type SpeechOutput,
   type SpeechVoice,
 } from "@t3tools/client-runtime/voice-conversation";
 import { getEnvironmentVoiceFile } from "@t3tools/client-runtime/voice-input";
-import type { EnvironmentId, EnvironmentSpeechVoice } from "@t3tools/contracts";
+import type { EnvironmentSpeechVoice } from "@t3tools/contracts";
 import { PHONON_VOICE, type SpeechVoiceFile } from "@t3tools/shared/speech";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-react";
 
 import { readLocalStorageValue, writeLocalStorageValue } from "../hooks/useLocalStorage";
 import { m } from "../i18n/messages";
-import { takeLock } from "./browserPcmCapture";
+import { normalizeLanguage } from "./deviceSpeech";
+import { createPcmPlayer } from "./pcmPlayer";
 import { type PhononEngine, type PhononWorkerPort, startPhononEngine } from "./phononEngine";
 import type { PhononFiles } from "./phononWorker";
 import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
@@ -51,20 +55,17 @@ const validates = (module: Uint8Array) => {
   }
 };
 
-/** Whether this page can run Phonon: a secure context with workers, SIMD, Cache Storage and Web Locks. */
+/** Whether this page can run Phonon: a secure context with workers, SIMD and Cache Storage. */
 export function phononRunnable(): boolean {
   return (
     globalThis.isSecureContext === true &&
     typeof Worker !== "undefined" &&
     typeof caches !== "undefined" &&
-    typeof navigator !== "undefined" &&
-    navigator.locks !== undefined &&
     validates(SIMD_PROBE)
   );
 }
 
-const isEnglish = (language: string) =>
-  language.replace(/_/g, "-").toLowerCase().split("-")[0] === "en";
+const isEnglish = (language: string) => normalizeLanguage(language).split("-")[0] === "en";
 
 /** Whether Phonon speaks this sound: the Automatic voice in English. */
 export const phononSpeaks = (voice: SpeechVoice) => voice.id === null && isEnglish(voice.language);
@@ -107,6 +108,10 @@ const sha256Hex = async (bytes: BufferSource) =>
   Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
+const matches = async (
+  file: SpeechVoiceFile,
+  bytes: ArrayBuffer | Uint8Array<ArrayBuffer> | null,
+) => bytes !== null && bytes.byteLength === file.size && (await sha256Hex(bytes)) === file.sha256;
 
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
@@ -127,15 +132,13 @@ function toPcm16(samples: Float32Array) {
 }
 
 export interface PhononJob {
-  readonly environmentId: EnvironmentId;
-  readonly label: string;
-  readonly phase: "environment" | "device";
-  readonly copied: number; // bytes on this device, during the device phase
+  readonly label: string; // the environment copied from
+  readonly copied: number; // bytes on this device
   cancel(): void;
 }
 
 export interface PhononDevice {
-  readonly stored: number | null; // release files on this device; null until read
+  readonly copy: "none" | "partial" | "complete" | null; // the release on this device; null until read
   readonly job: PhononJob | null;
 }
 
@@ -143,8 +146,8 @@ export interface PhononDeps {
   readonly files: readonly SpeechVoiceFile[]; // the release, in the worker's file order
   readonly worker: () => PhononWorkerPort;
   timer(ms: number, run: () => void): () => void;
+  now(): number;
   readonly cacheName: string;
-  readonly lockName: string; // shared while speaking, exclusive while the copy changes
 }
 
 interface LoadedEntry {
@@ -156,10 +159,8 @@ interface LoadedEntry {
 export function createPhononVoice(deps: PhononDeps) {
   const { files } = deps;
   const listeners = new Set<() => void>();
-  let device: PhononDevice = { stored: null, job: null };
+  let device: PhononDevice = { copy: null, job: null };
   let entry: LoadedEntry | null = null;
-  let conversationPlaying = false;
-  let preview: AbortController | null = null;
 
   const setDevice = (next: Partial<PhononDevice>) => {
     device = { ...device, ...next };
@@ -173,22 +174,9 @@ export function createPhononVoice(deps: PhononDeps) {
   };
   const refresh = async () => {
     const stored = await storedFiles().catch(() => 0);
-    setDevice({ stored });
-    return stored;
-  };
-  const exclusive = async () => {
-    const lock = await takeLock(
-      navigator.locks,
-      deps.lockName,
-      "exclusive",
-      new AbortController().signal,
-    );
-    if (lock === null) {
-      throw new PhononUnavailable({
-        reason: m(msg("Phonon is in use in another window or conversation.")),
-      });
-    }
-    return lock;
+    const copy = stored === 0 ? "none" : stored < files.length ? "partial" : "complete";
+    setDevice({ copy });
+    return copy;
   };
 
   async function loadEngine(): Promise<PhononEngine> {
@@ -198,7 +186,7 @@ export function createPhononVoice(deps: PhononDeps) {
         const stored = await cache.match(cacheKey(file.sha256));
         if (!stored) throw new PhononUnavailable({ reason: null });
         const data = await stored.arrayBuffer();
-        if (data.byteLength === file.size && (await sha256Hex(data)) === file.sha256) return data;
+        if (await matches(file, data)) return data;
         await cache.delete(cacheKey(file.sha256));
         void refresh();
         throw new PhononUnavailable({
@@ -254,10 +242,13 @@ export function createPhononVoice(deps: PhononDeps) {
         loaded.dispose();
       });
       try {
-        const { chunks, stats } = loaded.speak(PROBE, new AbortController().signal);
-        for await (const _chunk of chunks);
-        const { samples, totalMs } = await stats;
-        const realtime = samples / PCM_SAMPLE_RATE / (totalMs / 1000);
+        // The first request on the engine, so nothing queues ahead of it in the worker.
+        const started = deps.now();
+        let samples = 0;
+        for await (const chunk of loaded.speak(PROBE, new AbortController().signal)) {
+          samples += chunk.length;
+        }
+        const realtime = samples / PCM_SAMPLE_RATE / ((deps.now() - started) / 1000);
         if (realtime >= PHONON_MIN_REALTIME) return;
         writeLocalStorageValue(PHONON_SLOW_KEY, { realtime }, null, PhononSlowVerdict);
         disposeEngine();
@@ -286,24 +277,12 @@ export function createPhononVoice(deps: PhononDeps) {
     device: () => device,
     refresh,
 
-    /**
-     * Opens Phonon for one conversation or Test voice and starts loading it at once. It holds the
-     * shared lock until `signal` aborts, so the copy cannot change under it.
-     */
-    open(signal: AbortSignal) {
+    /** Opens Phonon for one conversation or Test voice and starts loading it at once. */
+    open() {
       const ready = (async () => {
         const slow = readSlowVerdict();
         if (slow !== null) throw new PhononUnavailable({ reason: slowReason(slow.realtime) });
-        const lock = await takeLock(navigator.locks, deps.lockName, "shared", signal);
-        if (lock === null) {
-          throw new PhononUnavailable({
-            reason: m(
-              msg("Phonon is being updated in another window, so replies use a device voice."),
-            ),
-          });
-        }
-        signal.addEventListener("abort", () => lock.release(), { once: true });
-        if ((await refresh()) < files.length) {
+        if ((await refresh()) !== "complete") {
           disposeEngine();
           throw new PhononUnavailable({ reason: null });
         }
@@ -317,7 +296,7 @@ export function createPhononVoice(deps: PhononDeps) {
           const current = await abortable(ready, segmentSignal);
           await abortable(verdict(current), segmentSignal);
           const loaded = await current.loaded;
-          for await (const samples of loaded.speak(segment, segmentSignal).chunks) {
+          for await (const samples of loaded.speak(segment, segmentSignal)) {
             yield toPcm16(samples);
           }
         },
@@ -332,71 +311,43 @@ export function createPhononVoice(deps: PhononDeps) {
       };
     },
 
-    /** Copies the release from `prepared` after `environment` installs it there, if it must. */
-    async download(input: {
-      readonly prepared: PreparedConnection;
-      readonly label: string;
-      /** Downloads to the environment; resolves whether the voice ended up installed there. */
-      readonly environment: (() => Promise<boolean>) | null;
-      readonly cancelEnvironment: () => void;
-    }) {
+    /** Copies the release's missing files from `prepared`, which must have it installed. */
+    async download(prepared: PreparedConnection, label: string) {
       if (device.job !== null) return;
       const abort = new AbortController();
-      let job: PhononJob = {
-        environmentId: input.prepared.environmentId,
-        label: input.label,
-        phase: input.environment ? "environment" : "device",
-        copied: 0,
-        cancel() {
-          if (abort.signal.aborted) return;
-          abort.abort();
-          if (job.phase === "environment") input.cancelEnvironment();
-        },
-      };
-      const update = (next: Partial<PhononJob>) => {
-        job = { ...job, ...next };
+      let job: PhononJob = { label, copied: 0, cancel: () => abort.abort() };
+      const update = (copied: number) => {
+        job = { ...job, copied };
         setDevice({ job });
       };
       setDevice({ job });
       try {
-        if (input.environment && !(await input.environment())) return;
-        if (abort.signal.aborted) return;
-        update({ phase: "device" });
-        const lock = await exclusive();
-        try {
-          const cache = await openCache();
-          let before = 0;
-          for (const file of files) {
-            abort.signal.throwIfAborted();
-            if (!(await cache.match(cacheKey(file.sha256)))) {
-              const bytes = await runEnvironmentSpeech(
-                getEnvironmentVoiceFile(input.prepared, file.sha256, file.size, (received) =>
-                  update({ copied: before + received }),
-                ),
-                { signal: abort.signal },
-              );
-              if (
-                bytes === null ||
-                bytes.byteLength !== file.size ||
-                (await sha256Hex(bytes)) !== file.sha256
-              ) {
-                throw new Error(
-                  m(
-                    msg(
-                      "{environment} served a Phonon file that does not match this release, so it was not kept.",
-                      { environment: input.label },
-                    ),
+        const cache = await openCache();
+        let before = 0;
+        for (const file of files) {
+          abort.signal.throwIfAborted();
+          if (!(await cache.match(cacheKey(file.sha256)))) {
+            const bytes = await runEnvironmentSpeech(
+              getEnvironmentVoiceFile(prepared, file.sha256, file.size, (received) =>
+                update(before + received),
+              ),
+              { signal: abort.signal },
+            );
+            if (!(await matches(file, bytes))) {
+              throw new Error(
+                m(
+                  msg(
+                    "{environment} served a Phonon file that does not match this release, so it was not kept.",
+                    { environment: label },
                   ),
-                );
-              }
-              abort.signal.throwIfAborted();
-              await cache.put(cacheKey(file.sha256), new Response(bytes));
+                ),
+              );
             }
-            before += file.size;
-            update({ copied: before });
+            abort.signal.throwIfAborted();
+            await cache.put(cacheKey(file.sha256), new Response(bytes));
           }
-        } finally {
-          lock.release();
+          before += file.size;
+          update(before);
         }
       } catch (error) {
         if (!abort.signal.aborted) throw error;
@@ -406,38 +357,52 @@ export function createPhononVoice(deps: PhononDeps) {
       }
     },
 
-    /** Deletes this device's copy and its idle engine; refused while anything speaks with it. */
+    /** Deletes this device's copy and its engine; a conversation speaking with it falls back. */
     async remove() {
-      const lock = await exclusive();
+      disposeEngine();
       try {
-        disposeEngine();
         await caches.delete(deps.cacheName);
       } finally {
-        lock.release();
         void refresh();
       }
-    },
-
-    /** The conversation owns the page's player: a preview stops and none starts until release. */
-    claimPlayback() {
-      conversationPlaying = true;
-      preview?.abort();
-      return () => {
-        conversationPlaying = false;
-      };
-    },
-    /** A Test voice playback's signal, or null while a conversation plays. */
-    startPreview() {
-      if (conversationPlaying) return null;
-      preview?.abort();
-      const controller = new AbortController();
-      preview = controller;
-      return controller;
     },
   };
 }
 
 export type PhononVoice = ReturnType<typeof createPhononVoice>;
+
+/** Speaks through Phonon on the page player, and through `device` once Phonon fails. */
+export function phononSpeechOutput(
+  local: ReturnType<PhononVoice["open"]>,
+  device: SpeechOutput,
+  options: {
+    renders(voice: SpeechVoice): boolean;
+    onFallback(error: unknown): void;
+    onFirstAudio?: () => void;
+  },
+): SpeechOutput {
+  const player = createPcmPlayer();
+  return createFallbackSpeechOutput({
+    rendered: createRenderedSpeechOutput({
+      source: local.source,
+      player: {
+        ...player,
+        play: (open, playOptions) =>
+          player.play(open, {
+            ...playOptions,
+            onStart: (latencyMs) => {
+              options.onFirstAudio?.();
+              playOptions.onStart?.(latencyMs);
+            },
+          }),
+      },
+      cue: device.cue,
+    }),
+    device,
+    renders: options.renders,
+    onFallback: options.onFallback,
+  });
+}
 
 export const phonon: PhononVoice = createPhononVoice({
   files: PHONON_VOICE.files,
@@ -450,8 +415,8 @@ export const phonon: PhononVoice = createPhononVoice({
     const timer = setTimeout(run, ms);
     return () => clearTimeout(timer);
   },
+  now: () => performance.now(),
   cacheName: "t3code-voice-files-v1",
-  lockName: "t3code:voice-phonon",
 });
 
 // Read once at load so a conversation can tell, inside its start gesture, whether a copy is here.

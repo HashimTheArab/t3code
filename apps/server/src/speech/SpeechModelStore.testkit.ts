@@ -6,7 +6,7 @@ import * as Layer from "effect/Layer";
 import type * as Stream from "effect/Stream";
 import { HttpClient, type HttpClientError, HttpClientResponse } from "effect/http";
 
-import type { SpeechVoice } from "./model.ts";
+import type { SpeechVoice } from "@t3tools/shared/speech";
 
 /** Small stand-in bytes for a repository file, distinct per path. */
 export const fixtureBytes = (path: string) => new TextEncoder().encode(`fixture:${path}`);

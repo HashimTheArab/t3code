@@ -254,16 +254,12 @@ export const getEnvironmentVoiceFile = (
       ),
   });
 
-/** "installed" only when the download ran to the end and the voice's every file is verified. */
-export function getSpeechVoiceDownloadOutcome(
+/** Whether the download ran to the end and the voice's every file is verified. */
+export const speechVoiceDownloadInstalled = (
   download: EnvironmentSpeechModelDownload,
   voiceId: string,
-) {
-  if (download.cancelled) return "incomplete";
-  return download.voices?.find(({ id }) => id === voiceId)?.state === "installed"
-    ? "installed"
-    : "incomplete";
-}
+) =>
+  !download.cancelled && download.voices?.find(({ id }) => id === voiceId)?.state === "installed";
 
 export const selectEnvironmentSpeechModel = (prepared: PreparedConnection, modelId: string) =>
   request({

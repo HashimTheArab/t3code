@@ -6,7 +6,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import { BearerConnectionTarget, type PreparedConnection } from "../connection/model.ts";
 import {
   getEnvironmentVoiceFile,
-  getSpeechVoiceDownloadOutcome,
+  speechVoiceDownloadInstalled,
   installEnvironmentSpeechModel,
 } from "./environment.ts";
 
@@ -156,7 +156,7 @@ describe("getEnvironmentVoiceFile", () => {
   );
 });
 
-describe("getSpeechVoiceDownloadOutcome", () => {
+describe("speechVoiceDownloadInstalled", () => {
   const voice = (state: "installed" | "downloadable") => ({
     id: "gradium/phonon-31m-en",
     name: "Phonon English",
@@ -167,14 +167,14 @@ describe("getSpeechVoiceDownloadOutcome", () => {
     files: [],
   });
   it.each([
-    { download: { models: [], voices: [voice("installed")] }, outcome: "installed" },
+    { download: { models: [], voices: [voice("installed")] }, installed: true },
     {
       download: { models: [], voices: [voice("installed")], cancelled: true },
-      outcome: "incomplete",
+      installed: false,
     },
-    { download: { models: [], voices: [voice("downloadable")] }, outcome: "incomplete" },
-    { download: { models: [] }, outcome: "incomplete" },
-  ] as const)("$outcome for $download", ({ download, outcome }) => {
-    expect(getSpeechVoiceDownloadOutcome(download, "gradium/phonon-31m-en")).toBe(outcome);
+    { download: { models: [], voices: [voice("downloadable")] }, installed: false },
+    { download: { models: [] }, installed: false },
+  ] as const)("$installed for $download", ({ download, installed }) => {
+    expect(speechVoiceDownloadInstalled(download, "gradium/phonon-31m-en")).toBe(installed);
   });
 });

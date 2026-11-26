@@ -2,8 +2,6 @@ import type { EnvironmentSpeechModel } from "@t3tools/contracts";
 import { PHONON_VOICE, type SpeechVoice } from "@t3tools/shared/speech";
 import catalog from "./catalog.json" with { type: "json" };
 
-export type { SpeechVoice, SpeechVoiceFile } from "@t3tools/shared/speech";
-
 export type SpeechModel = {
   readonly id: string;
   readonly revision: string;

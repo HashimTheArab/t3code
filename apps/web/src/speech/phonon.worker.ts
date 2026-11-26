@@ -27,7 +27,6 @@ const handle = createPhononWorkerHandler({
       "cpu",
     );
   },
-  now: () => performance.now(),
   yieldFrame: () =>
     new Promise((resolve) => {
       waiting.push(resolve);

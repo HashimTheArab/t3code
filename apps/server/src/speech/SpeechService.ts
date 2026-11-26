@@ -12,6 +12,7 @@ import {
   type SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { SpeechVoice } from "@t3tools/shared/speech";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -44,7 +45,6 @@ import {
   SPEECH_MODELS,
   SPEECH_VOICES,
   type SpeechModel,
-  type SpeechVoice,
 } from "./model.ts";
 import {
   createEndpointer,

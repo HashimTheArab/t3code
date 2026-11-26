@@ -5,7 +5,7 @@ import {
   downloadEnvironmentSpeechModel,
   getEnvironmentSpeechModels,
   getEnvironmentSpeechStatus,
-  getSpeechVoiceDownloadOutcome,
+  speechVoiceDownloadInstalled,
   linkEnvironmentSpeechModels,
   removeEnvironmentSpeechModel,
   selectEnvironmentSpeechModel,
@@ -14,11 +14,7 @@ import {
 } from "@t3tools/client-runtime/voice-input";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import { openRouterIcon } from "@t3tools/client-runtime/provider-clients";
-import {
-  createFallbackSpeechOutput,
-  createRenderedSpeechOutput,
-  type SpeechOutput,
-} from "@t3tools/client-runtime/voice-conversation";
+import type { SpeechOutput } from "@t3tools/client-runtime/voice-conversation";
 import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
@@ -96,7 +92,6 @@ import {
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import { runEnvironmentSpeech } from "../../speech/runEnvironmentSpeech";
 import { createDeviceSpeechOutput, subscribeInstalledVoices } from "../../speech/deviceSpeech";
-import { createPcmPlayer } from "../../speech/pcmPlayer";
 import {
   clearPhononSlowVerdict,
   phonon,
@@ -105,6 +100,7 @@ import {
   phononFallbackReason,
   phononRunnable,
   phononSpeaks,
+  phononSpeechOutput,
   PhononSlowVerdict,
   servesPhononRelease,
 } from "../../speech/phononVoice";
@@ -1413,49 +1409,46 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
   const catalog = useVoiceModels(prepared);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads this device's Cache Storage copy when Settings opens
   useEffect(() => void phonon.refresh(), []);
+  // The environment download this row started; Cancel marks it so its copy never starts.
+  const environmentRun = useRef<{ cancelled: boolean } | null>(null);
   const listed = catalog.voices.find((voice) => voice.id === PHONON_VOICE.id);
   const release = listed && servesPhononRelease(listed) ? listed : undefined;
-  const stored = device.stored ?? 0;
-  const complete = stored === PHONON_FILE_COUNT;
+  const copy = device.copy ?? "none";
+  const complete = copy === "complete";
   const job = device.job;
+  const environmentDownloading =
+    !complete &&
+    (catalog.requestedDownload === PHONON_VOICE.id ||
+      listed?.state === "downloading" ||
+      listed?.state === "verifying");
   // A copy or a running job stays manageable after the source changes or goes offline.
-  if (job === null && stored === 0 && listed === undefined) return null;
+  if (job === null && copy === "none" && listed === undefined) return null;
   const label = environment?.label ?? connection?.label ?? gt("the environment");
   const size = formatSize(PHONON_BYTES);
   const onEnvironment = release?.state === "installed";
 
-  const download = () => {
+  const download = async () => {
     if (prepared === null || release === undefined) return;
     const bound = prepared;
-    void phonon
-      .download({
-        prepared: bound,
-        label,
-        environment: onEnvironment
-          ? null
-          : async () => {
-              const result = await catalog.run(
-                gt("Could not download Phonon"),
-                () => runEnvironmentSpeech(downloadEnvironmentSpeechModel(bound, PHONON_VOICE.id)),
-                PHONON_VOICE.id,
-              );
-              return (
-                result !== undefined &&
-                getSpeechVoiceDownloadOutcome(result, PHONON_VOICE.id) === "installed"
-              );
-            },
-        cancelEnvironment: () =>
-          void runEnvironmentSpeech(
-            cancelEnvironmentSpeechModelDownload(bound, PHONON_VOICE.id),
-          ).catch(() => undefined),
-      })
-      .catch((error: unknown) =>
-        toastManager.add({
-          type: "error",
-          title: gt("Could not download Phonon"),
-          description: thrownErrorMessage(error, m),
-        }),
+    if (!onEnvironment) {
+      const run = { cancelled: false };
+      environmentRun.current = run;
+      const result = await catalog.run(
+        gt("Could not download Phonon"),
+        () => runEnvironmentSpeech(downloadEnvironmentSpeechModel(bound, PHONON_VOICE.id)),
+        PHONON_VOICE.id,
       );
+      if (run.cancelled || !result || !speechVoiceDownloadInstalled(result, PHONON_VOICE.id)) {
+        return;
+      }
+    }
+    await phonon.download(bound, label).catch((error: unknown) =>
+      toastManager.add({
+        type: "error",
+        title: gt("Could not download Phonon"),
+        description: thrownErrorMessage(error, m),
+      }),
+    );
   };
   const remove = () =>
     void phonon.remove().catch((error: unknown) =>
@@ -1466,47 +1459,53 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
       }),
     );
 
+  const cancelEnvironment = () => {
+    if (prepared === null) return;
+    const bound = prepared;
+    if (environmentRun.current) environmentRun.current.cancelled = true;
+    void catalog.run(gt("Could not cancel the download"), () =>
+      runEnvironmentSpeech(cancelEnvironmentSpeechModelDownload(bound, PHONON_VOICE.id)),
+    );
+  };
+
   const description =
     job !== null
-      ? job.phase === "environment"
+      ? gt("Copying from {environment} to this device… {percent}%", {
+          environment: job.label,
+          percent: percent(job.copied, PHONON_BYTES),
+        })
+      : environmentDownloading
         ? gt("Downloading to {environment}… {percent}%", {
-            environment: job.label,
-            percent:
-              listed?.downloaded !== undefined && job.environmentId === props.environmentId
-                ? percent(listed.downloaded, PHONON_BYTES)
-                : 0,
+            environment: label,
+            percent: percent(listed?.downloaded ?? 0, PHONON_BYTES),
           })
-        : gt("Copying from {environment} to this device… {percent}%", {
-            environment: job.label,
-            percent: percent(job.copied, PHONON_BYTES),
-          })
-      : complete
-        ? slow !== null
-          ? gt(
-              "Too slow on this device ({factor}× real time), so replies use a device voice. Retry measures again.",
-              { factor: slow.realtime.toFixed(1) },
-            )
-          : gt("{size} on this device. English replies use it when the voice is Automatic.", {
-              size,
-            })
-        : stored > 0
-          ? gt("The copy on this device is incomplete. Download repairs it.")
-          : listed !== undefined && release === undefined
-            ? gt("{environment} serves a different Phonon release.", { environment: label })
-            : onEnvironment
-              ? gt("{size}. Copies from {environment} to this device.", {
-                  size,
-                  environment: label,
-                })
-              : catalog.canManage
-                ? gt("{size}. {environment} downloads it, then this device keeps a copy.", {
+        : complete
+          ? slow !== null
+            ? gt(
+                "Too slow on this device ({factor}× real time), so replies use a device voice. Retry measures again.",
+                { factor: slow.realtime.toFixed(1) },
+              )
+            : gt("{size} on this device. English replies use it when the voice is Automatic.", {
+                size,
+              })
+          : copy === "partial"
+            ? gt("The copy on this device is incomplete. Download repairs it.")
+            : listed !== undefined && release === undefined
+              ? gt("{environment} serves a different Phonon release.", { environment: label })
+              : onEnvironment
+                ? gt("{size}. Copies from {environment} to this device.", {
                     size,
                     environment: label,
                   })
-                : gt("{size}. Ask the owner of {environment} to download Phonon.", {
-                    size,
-                    environment: label,
-                  });
+                : catalog.canManage
+                  ? gt("{size}. {environment} downloads it, then this device keeps a copy.", {
+                      size,
+                      environment: label,
+                    })
+                  : gt("{size}. Ask the owner of {environment} to download Phonon.", {
+                      size,
+                      environment: label,
+                    });
   const downloadReason =
     prepared === null
       ? gt("Connect to {environment} to download Phonon", { environment: label })
@@ -1525,8 +1524,14 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
       description={description}
       control={
         <div className="flex items-center gap-1.5">
-          {job !== null ? (
-            <Button type="button" variant="outline" size="sm" onClick={() => job.cancel()}>
+          {job !== null || environmentDownloading ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={job === null && !catalog.canCancel}
+              onClick={() => (job === null ? cancelEnvironment() : job.cancel())}
+            >
               {gt("Cancel", { $context: "stop a download" })}
             </Button>
           ) : (
@@ -1546,7 +1551,7 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
                       variant="outline"
                       size="sm"
                       onClick={() => {
-                        if (downloadReason === null) download();
+                        if (downloadReason === null) void download();
                       }}
                     />
                   }
@@ -1555,7 +1560,7 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
                   {gt("Download", { $context: "button: download the local voice" })}
                 </ReasonedControl>
               )}
-              {stored > 0 ? (
+              {copy !== "none" ? (
                 <Button type="button" variant="outline" size="sm" onClick={remove}>
                   {gt("Remove", { $context: "delete the local voice from this device" })}
                 </Button>
@@ -1588,7 +1593,6 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
 
 // Phonon is English only, so its Test voice sample stays English in every UI language.
 const PHONON_SAMPLE = "This is how replies will sound.";
-const PHONON_FILE_COUNT = PHONON_VOICE.files.length;
 
 /** Listening mode and the voice and rate replies are read with. */
 function ConversationSettings(props: { readonly phononSource: EnvironmentId | null }) {
@@ -1599,13 +1603,17 @@ function ConversationSettings(props: { readonly phononSource: EnvironmentId | nu
   const conversationActive = useVoiceConversationActive();
   const runnable = phononRunnable();
   const phononDevice = useSyncExternalStore(phonon.subscribe, phonon.device);
-  const phononReady = runnable && phononDevice.stored === PHONON_FILE_COUNT;
+  const phononReady = runnable && phononDevice.copy === "complete";
   const [voices, setVoices] = useState<ReadonlyArray<SpeechSynthesisVoice>>([]);
   const [testing, setTesting] = useState<AbortController | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows the speech engine's installed voices while settings are open
   useEffect(() => subscribeInstalledVoices(setVoices), []);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- stops a test playback when settings close
   useEffect(() => () => testing?.abort(), [testing]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a conversation that starts takes the page's player from a running Test voice
+  useEffect(() => {
+    if (conversationActive) testing?.abort();
+  }, [conversationActive, testing]);
   const chosen = settings.voiceConversationVoice;
   const captionsOnly = chosen === VOICE_CONVERSATION_CAPTIONS_ONLY;
   const automaticLabel = phononReady
@@ -1623,8 +1631,7 @@ function ConversationSettings(props: { readonly phononSource: EnvironmentId | nu
         : (voices.find((voice) => voice.voiceURI === chosen)?.name ??
           gt("Unavailable voice: the automatic one is used"));
   const testVoice = () => {
-    const controller = phonon.startPreview();
-    if (controller === null) return;
+    const controller = new AbortController();
     unlockNotificationAudio(); // in the click: the page player needs a running context
     setTesting(controller);
     const { rate, ...voice } = agentVoice();
@@ -1632,14 +1639,7 @@ function ConversationSettings(props: { readonly phononSource: EnvironmentId | nu
     let output: SpeechOutput = device;
     let sample = gt("This is how replies will sound.");
     if (phononReady && chosen === VOICE_CONVERSATION_AUTOMATIC && phononSpeaks(voice)) {
-      const local = phonon.open(controller.signal);
-      output = createFallbackSpeechOutput({
-        rendered: createRenderedSpeechOutput({
-          source: local.source,
-          player: createPcmPlayer(),
-          cue: device.cue,
-        }),
-        device,
+      output = phononSpeechOutput(phonon.open(), device, {
         renders: () => true,
         onFallback: (error) => {
           const reason = phononFallbackReason(error);

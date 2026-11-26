@@ -11,12 +11,7 @@ export type PhononRequest =
 export type PhononReply =
   | { readonly type: "ready" }
   | { readonly type: "chunk"; readonly id: number; readonly pcm: Float32Array }
-  | {
-      readonly type: "done";
-      readonly id: number;
-      readonly samples: number;
-      readonly totalMs: number;
-    }
+  | { readonly type: "done"; readonly id: number }
   | { readonly type: "error"; readonly id?: number; readonly message: string };
 
 export type PhononModel = Pick<
@@ -34,7 +29,6 @@ const SEED = 4242424242424242n;
  */
 export function createPhononWorkerHandler(deps: {
   load(files: PhononFiles, relaxedSimd: boolean): Promise<PhononModel>;
-  now(): number;
   yieldFrame(): Promise<void>;
   post(reply: PhononReply, transfer?: Transferable[]): void;
 }) {
@@ -44,8 +38,6 @@ export function createPhononWorkerHandler(deps: {
   let tail = Promise.resolve(); // one request at a time: wasm calls must not overlap
 
   async function generate(id: number, text: string, current: PhononModel) {
-    const started = deps.now();
-    let samples = 0;
     current.start_generation(voice, text, TEMPERATURE, SEED);
     try {
       outer: while (!cancelled.has(id) && current.next_chunk() !== undefined) {
@@ -53,7 +45,6 @@ export function createPhononWorkerHandler(deps: {
           if (cancelled.has(id)) break outer;
           const pcm = (await current.generation_step()) as Float32Array | undefined;
           if (pcm === undefined) break;
-          samples += pcm.length;
           deps.post({ type: "chunk", id, pcm }, [pcm.buffer]);
           await deps.yieldFrame();
         }
@@ -66,7 +57,7 @@ export function createPhononWorkerHandler(deps: {
       }
       cancelled.delete(id);
     }
-    deps.post({ type: "done", id, samples, totalMs: deps.now() - started });
+    deps.post({ type: "done", id });
   }
 
   async function run(request: Exclude<PhononRequest, { type: "cancel" }>) {

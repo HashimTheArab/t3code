@@ -58,8 +58,9 @@ const FILES = await Promise.all(
 );
 const key = (file: SpeechVoiceFile) => `https://t3code-voice.invalid/${file.sha256}`;
 
-// The worker as the page talks to it: the test answers each request.
+// The worker as the page talks to it: the test answers each request and moves the clock.
 class FakeWorker implements PhononWorkerPort {
+  constructor(private readonly tick: (ms: number) => void) {}
   onmessage: PhononWorkerPort["onmessage"] = null;
   onerror: PhononWorkerPort["onerror"] = null;
   onmessageerror: PhononWorkerPort["onmessageerror"] = null;
@@ -89,8 +90,9 @@ class FakeWorker implements PhononWorkerPort {
     await this.posted("init");
     this.reply({ type: "ready" });
     const probe = await this.posted("generate");
-    this.reply({ type: "chunk", id: probe.id, pcm: new Float32Array(2_400) });
-    this.reply({ type: "done", id: probe.id, samples: 24_000, totalMs: 1_000 / realtime });
+    this.tick(1_000 / realtime); // one second of audio
+    this.reply({ type: "chunk", id: probe.id, pcm: new Float32Array(24_000) });
+    this.reply({ type: "done", id: probe.id });
   }
 }
 
@@ -100,10 +102,13 @@ function setup() {
   const workers: FakeWorker[] = [];
   let created = Promise.withResolvers<FakeWorker>();
   const timers: Array<{ ms: number; run: () => void; live: boolean }> = [];
+  let clock = 0;
   const voice = createPhononVoice({
     files: FILES,
     worker: () => {
-      const worker = new FakeWorker();
+      const worker = new FakeWorker((ms) => {
+        clock += ms;
+      });
       workers.push(worker);
       created.resolve(worker);
       created = Promise.withResolvers<FakeWorker>();
@@ -116,8 +121,8 @@ function setup() {
         timer.live = false;
       };
     },
+    now: () => clock,
     cacheName: name,
-    lockName: name,
   });
   cleanup.defer(() => void caches.delete(name));
   cleanup.defer(clearPhononSlowVerdict);
@@ -158,13 +163,7 @@ function serveFiles(body: (file: SpeechVoiceFile) => BodyInit | undefined = () =
   return { requests, [Symbol.dispose]: () => network.mockRestore() };
 }
 
-const download = (voice: ReturnType<typeof setup>["voice"]) =>
-  voice.download({
-    prepared: PREPARED,
-    label: "Studio",
-    environment: null,
-    cancelEnvironment: () => {},
-  });
+const download = (voice: ReturnType<typeof setup>["voice"]) => voice.download(PREPARED, "Studio");
 
 const reasonOf = async (promise: Promise<unknown>) =>
   phononFallbackReason(
@@ -173,6 +172,15 @@ const reasonOf = async (promise: Promise<unknown>) =>
       (error: unknown) => error,
     ),
   );
+
+const segment = (
+  local: ReturnType<ReturnType<typeof setup>["voice"]["open"]>,
+  text: string,
+  signal: AbortSignal,
+) =>
+  local.source
+    .stream(text, { voice: { id: null, language: "en" }, rate: 1, signal })
+    [Symbol.asyncIterator]();
 
 describe("device copy", () => {
   it("fetches only the missing files from the environment's route and keeps them by digest", async () => {
@@ -184,7 +192,7 @@ describe("device copy", () => {
       [FILES[0]!, FILES[2]!, FILES[3]!].map(({ sha256 }) => `/api/voice/models/files/${sha256}`),
     );
     expect((await h.stored()).toSorted()).toEqual(FILES.map(key).toSorted());
-    expect(h.voice.device()).toEqual({ stored: 4, job: null });
+    expect(h.voice.device()).toEqual({ copy: "complete", job: null });
     expect(h.workers).toEqual([]); // a copy never loads the engine
   });
 
@@ -196,7 +204,7 @@ describe("device copy", () => {
     using _network = serveFiles((file) => (file === FILES[2] ? bad(file) : undefined));
     await expect(download(h.voice)).rejects.toThrow("does not match this release");
     expect((await h.stored()).toSorted()).toEqual([FILES[0]!, FILES[1]!].map(key).toSorted());
-    expect(h.voice.device().stored).toBe(2);
+    expect(h.voice.device().copy).toBe("partial");
   });
 
   it("Cancel mid-transfer keeps nothing of the file in flight", async () => {
@@ -218,50 +226,15 @@ describe("device copy", () => {
     h.voice.device().job!.cancel();
     await copying;
     expect(await h.stored()).toEqual([]);
-    expect(h.voice.device()).toEqual({ stored: 0, job: null });
-  });
-
-  it.each([
-    ["does not install the voice", false, false],
-    ["is cancelled as it finishes", true, true],
-  ])("never copies when the environment download %s", async (_name, installs, cancel) => {
-    using h = setup();
-    using network = serveFiles();
-    const finished = Promise.withResolvers<boolean>();
-    const cancelled: string[] = [];
-    const copying = h.voice.download({
-      prepared: PREPARED,
-      label: "Studio",
-      environment: () => finished.promise,
-      cancelEnvironment: () => cancelled.push("environment"),
-    });
-    expect(h.voice.device().job?.phase).toBe("environment");
-    if (cancel) h.voice.device().job!.cancel();
-    finished.resolve(installs);
-    await copying;
-    expect(network.requests).toEqual([]);
-    expect(cancelled).toEqual(cancel ? ["environment"] : []);
+    expect(h.voice.device()).toEqual({ copy: "none", job: null });
   });
 });
 
 describe("speaking", () => {
-  const segment = (
-    local: ReturnType<ReturnType<typeof setup>["voice"]["open"]>,
-    text: string,
-    signal: AbortSignal,
-  ) => {
-    const chunks = local.source.stream(text, {
-      voice: { id: null, language: "en" },
-      rate: 1,
-      signal,
-    });
-    return chunks[Symbol.asyncIterator]();
-  };
-
   it("streams a segment's PCM before its synthesis ends, and abort cancels it", async () => {
     using h = setup();
     await h.store();
-    const local = h.voice.open(h.signal);
+    const local = h.voice.open();
     local.prime(); // speech onset: measured before the first reply asks
     const worker = await h.nextWorker();
     const init = await worker.posted("init");
@@ -285,7 +258,7 @@ describe("speaking", () => {
   it("is not loaded without a complete copy on this device", async () => {
     using h = setup();
     await h.store(FILES.slice(1));
-    const local = h.voice.open(h.signal);
+    const local = h.voice.open();
     expect(await reasonOf(local.ready)).toBeNull();
     expect(h.workers).toEqual([]);
   });
@@ -293,7 +266,7 @@ describe("speaking", () => {
   it("a measurement below 1.5× real time falls back with the factor until Retry measures again", async () => {
     using h = setup();
     await h.store();
-    const local = h.voice.open(new AbortController().signal);
+    const local = h.voice.open();
     local.prime();
     const worker = await h.nextWorker();
     const waiting = segment(local, "Hello.", h.signal).next();
@@ -307,11 +280,11 @@ describe("speaking", () => {
       realtime: 1.2,
     });
 
-    expect(await reasonOf(h.voice.open(h.signal).ready)).toBe(slow);
+    expect(await reasonOf(h.voice.open().ready)).toBe(slow);
     expect(h.workers).toHaveLength(1);
 
     clearPhononSlowVerdict();
-    h.voice.open(h.signal).prime();
+    h.voice.open().prime();
     const retried = await h.nextWorker();
     await retried.posted("init");
     retried.reply({ type: "ready" });
@@ -323,7 +296,7 @@ describe("speaking", () => {
   it("a measurement that sends one frame and stalls ends at its bound, with no verdict", async () => {
     using h = setup();
     await h.store();
-    const local = h.voice.open(h.signal);
+    const local = h.voice.open();
     const worker = await h.nextWorker();
     await worker.posted("init");
     worker.reply({ type: "ready" });
@@ -366,7 +339,7 @@ describe("speaking", () => {
   ])("%s ends the engine with its reason", async (_name, fail, reason) => {
     using h = setup();
     await h.store();
-    const local = h.voice.open(h.signal);
+    const local = h.voice.open();
     const worker = await h.nextWorker();
     const waiting = segment(local, "Hello.", h.signal).next();
     await fail(worker, (ms) => h.fire(ms));
@@ -379,36 +352,36 @@ describe("speaking", () => {
     await h.store();
     const cache = await caches.open(h.cacheName);
     await cache.put(key(FILES[0]!), new Response(new Uint8Array(FILES[0]!.size)));
-    const local = h.voice.open(h.signal);
+    const local = h.voice.open();
     const waiting = segment(local, "Hello.", h.signal).next();
     expect(await reasonOf(waiting)).toMatch(/damaged/);
     expect(h.workers).toEqual([]);
-    await vi.waitFor(() => expect(h.voice.device().stored).toBe(3));
+    await vi.waitFor(() => expect(h.voice.device().copy).toBe("partial"));
   });
 });
 
-describe("one owner of the copy", () => {
-  it("Remove is refused while a conversation speaks with Phonon, and allowed after", async () => {
+describe("the copy changing under a conversation", () => {
+  it("Remove ends a speaking engine, so the segment falls back with its reason", async () => {
     using h = setup();
     await h.store();
-    const conversation = new AbortController();
-    const local = h.voice.open(conversation.signal);
+    const local = h.voice.open();
     const worker = await h.nextWorker();
-    await worker.posted("init");
-    worker.reply({ type: "ready" });
-    await local.ready;
-    await expect(h.voice.remove()).rejects.toThrow("in use in another window or conversation");
-    conversation.abort();
-    await vi.waitFor(() => h.voice.remove()); // the lock is released a task later
+    const reason = reasonOf(segment(local, "Hello.", h.signal).next());
+    await worker.pass();
+    await worker.posted("generate", 1);
+    await h.voice.remove();
+    expect(await reason).toBe("Phonon stopped, so replies use a device voice.");
+    expect(worker.terminated).toBe(true);
     expect(await h.stored()).toEqual([]);
+    expect(h.voice.device().copy).toBe("none");
   });
 
-  it("a conversation that starts during a copy uses the device voice and says why", async () => {
+  it("a conversation that starts during a copy keeps the device voice and never loads", async () => {
     using h = setup();
     const held = Promise.withResolvers<void>();
     const requested = Promise.withResolvers<void>();
     using _network = serveFiles((file) =>
-      file === FILES[0]
+      file === FILES[1]
         ? new ReadableStream({
             start: () => requested.resolve(),
             pull: () => held.promise,
@@ -417,22 +390,10 @@ describe("one owner of the copy", () => {
     );
     const copying = download(h.voice);
     await requested.promise;
-    expect(await reasonOf(h.voice.open(h.signal).ready)).toBe(
-      "Phonon is being updated in another window, so replies use a device voice.",
-    );
-    await expect(h.voice.remove()).rejects.toThrow("in use");
+    expect(await reasonOf(h.voice.open().ready)).toBeNull();
+    expect(h.workers).toEqual([]);
     h.voice.device().job!.cancel();
     held.resolve();
     await copying;
-  });
-
-  it("a conversation stops a running Test voice and refuses new ones until it ends", () => {
-    using h = setup();
-    const preview = h.voice.startPreview()!;
-    const release = h.voice.claimPlayback();
-    expect(preview.signal.aborted).toBe(true);
-    expect(h.voice.startPreview()).toBeNull();
-    release();
-    expect(h.voice.startPreview()).not.toBeNull();
   });
 });

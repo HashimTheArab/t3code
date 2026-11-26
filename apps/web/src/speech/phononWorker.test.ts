@@ -60,10 +60,8 @@ function harness(model: PhononModel) {
   const posted: Array<() => void> = [];
   const yielded = Promise.withResolvers<void>();
   let held: PromiseWithResolvers<void> | null = null;
-  let clock = 0;
   const handle = createPhononWorkerHandler({
     load: async () => model,
-    now: () => clock,
     // Held when a test lands a message between frames; otherwise it returns at once.
     yieldFrame: () => {
       if (held === null) return Promise.resolve();
@@ -84,24 +82,19 @@ function harness(model: PhononModel) {
       held = Promise.withResolvers<void>();
       return { yielded: yielded.promise, release: () => held!.resolve() };
     },
-    tick: (ms: number) => {
-      clock += ms;
-    },
   };
 }
 
 describe("createPhononWorkerHandler", () => {
-  it("posts each frame as it is made, then the samples and generation time", async () => {
+  it("posts each frame as it is made, then done", async () => {
     const { model, step, calls } = fakeModel(2);
     const h = harness(model);
     h.handle({ type: "init", files: FILES, relaxedSimd: true });
     await h.next();
     expect(h.replies).toEqual([{ type: "ready" }]);
 
-    h.tick(1_000); // queue delay before generation is not counted
     h.handle({ type: "generate", id: 1, text: "Hello there." });
     const frame = await step(0);
-    h.tick(30);
     const first = h.next();
     frame.resolve(new Float32Array(1_920));
     await first;
@@ -109,12 +102,11 @@ describe("createPhononWorkerHandler", () => {
     expect(h.replies.some((reply) => reply.type === "done")).toBe(false);
 
     const next = await step(1);
-    h.tick(20);
     const second = h.next();
     next.resolve(new Float32Array(1_920));
     await second;
     await h.next();
-    expect(h.replies.at(-1)).toEqual({ type: "done", id: 1, samples: 3_840, totalMs: 50 });
+    expect(h.replies.at(-1)).toEqual({ type: "done", id: 1 });
     expect(calls).toEqual(["voice:7", "start:3:Hello there.", "stop"]);
   });
 
@@ -132,7 +124,7 @@ describe("createPhononWorkerHandler", () => {
     between.release();
     await done;
     expect(h.replies.filter((reply) => reply.type === "chunk")).toHaveLength(1);
-    expect(h.replies.at(-1)).toMatchObject({ type: "done", id: 2, samples: 1_920 });
+    expect(h.replies.at(-1)).toEqual({ type: "done", id: 2 });
     expect(steps).toHaveLength(1);
     expect(calls.at(-1)).toBe("stop");
   });

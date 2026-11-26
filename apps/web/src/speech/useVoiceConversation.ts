@@ -10,8 +10,6 @@ import {
   type ConversationState,
   type ConversationSuspension,
   type ConversationThreadView,
-  createFallbackSpeechOutput,
-  createRenderedSpeechOutput,
   createSpokenSendLedger,
   createThreadEventReducer,
   type SpeechOutput,
@@ -38,7 +36,6 @@ import {
   VOICE_CONVERSATION_CAPTIONS_ONLY,
   type VoiceConversationListen,
 } from "@t3tools/contracts";
-import { PHONON_VOICE } from "@t3tools/shared/speech";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg, useGT } from "gt-react";
@@ -69,13 +66,13 @@ import {
   createDeviceSpeechOutput,
   loadCaptionsOnlyNotice,
 } from "./deviceSpeech";
-import { createPcmPlayer } from "./pcmPlayer";
 import {
   phonon,
   phononFallbackReason,
   phononNotEnglishReason,
   phononRunnable,
   phononSpeaks,
+  phononSpeechOutput,
 } from "./phononVoice";
 import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
 import { useVoiceTranscriptionDestination } from "./useEnvironmentSpeechInput";
@@ -422,12 +419,13 @@ function openSession(input: SessionInput) {
   };
   const automatic = () =>
     getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_AUTOMATIC;
-  const device = createDeviceSpeechOutput(() => recordMarks([markNow("first-audio")]));
+  const firstAudio = () => recordMarks([markNow("first-audio")]);
+  const device = createDeviceSpeechOutput(firstAudio);
   // Only a copy this page knows is complete changes the output, so without one nothing differs.
-  const phononOnDevice = () => phonon.device().stored === PHONON_VOICE.files.length;
+  const phononOnDevice = () => phonon.device().copy === "complete";
   const local =
     automatic() && phononRunnable() && phononSpeaks(agentVoice()) && phononOnDevice()
-      ? phonon.open(abort.signal)
+      ? phonon.open()
       : null;
   let output: SpeechOutput = device;
   if (local === null) {
@@ -439,29 +437,12 @@ function openSession(input: SessionInput) {
     }
   } else {
     local.ready.catch(phononFailure);
-    const player = createPcmPlayer();
-    output = createFallbackSpeechOutput({
-      rendered: createRenderedSpeechOutput({
-        source: local.source,
-        player: {
-          ...player,
-          play: (open, options) =>
-            player.play(open, {
-              ...options,
-              onStart: (latencyMs) => {
-                recordMarks([markNow("first-audio")]);
-                options.onStart?.(latencyMs);
-              },
-            }),
-        },
-        cue: device.cue,
-      }),
-      device,
+    output = phononSpeechOutput(local, device, {
       renders: phononSpeaks,
       onFallback: phononFailure,
+      onFirstAudio: firstAudio,
     });
   }
-  const releasePlayback = phonon.claimPlayback();
 
   const unsubscribers = [
     // Choosing or leaving Captions only in Settings applies to the open conversation.
@@ -494,7 +475,6 @@ function openSession(input: SessionInput) {
     abort.abort();
     for (const unsubscribe of unsubscribers) unsubscribe();
     releaseSounds();
-    releasePlayback();
     void controller?.end(reason);
     input.onEnd();
   }
