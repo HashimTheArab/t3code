@@ -1083,23 +1083,45 @@ describe("Phonon", () => {
     };
   }
 
-  async function renderPanel(resources: DisposableStack) {
+  // The transcription destination, which is also Phonon's source; `switchTo` changes it live.
+  async function renderPanel(resources: DisposableStack, connections = [prepared]) {
+    let current = connections[0]!;
+    const listeners = new Set<() => void>();
+    const subscribe = (listener: () => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    };
+    const destination = () => current;
+    const options = new Map(connections.map((c) => [c.environmentId, Option.some(c)]));
     resources.use(vi.mocked(useEnvironmentScope).mockReturnValue(true));
-    resources.use(vi.mocked(usePreparedConnection).mockReturnValue(Option.some(prepared)));
     resources.use(
-      vi.mocked(useVoiceTranscriptionDestination).mockReturnValue({
-        environmentId: prepared.environmentId,
-        label: prepared.label,
-        grantId: "test",
-        prepared,
-      }),
+      vi
+        .mocked(usePreparedConnection)
+        .mockImplementation((environmentId) => options.get(environmentId!) ?? Option.none()),
+    );
+    const destinations = new Map(
+      connections.map((c) => [
+        c,
+        { environmentId: c.environmentId, label: c.label, grantId: "test", prepared: c },
+      ]),
+    );
+    resources.use(
+      vi
+        .mocked(useVoiceTranscriptionDestination)
+        .mockImplementation(() => destinations.get(useSyncExternalStore(subscribe, destination))!),
     );
     resources.defer(() => void caches.delete("t3code-voice-files-v1"));
-    return render(
+    const screen = await render(
       <SettingsScopeProvider search={{}} onChange={() => {}}>
         <VoiceSettingsPanel />
       </SettingsScopeProvider>,
     );
+    const switchTo = (next: PreparedConnection) =>
+      act(() => {
+        current = next;
+        for (const listener of listeners) listener();
+      });
+    return Object.assign(screen, { switchTo });
   }
 
   it.each([true, false])(
@@ -1150,6 +1172,30 @@ describe("Phonon", () => {
       }),
     );
     network.install(); // the download had already reserved its slot and ran to the end
+    await expect
+      .element(screen.getByText("62 MB. Copies from Studio to this device."))
+      .toBeVisible();
+    expect(network.paths().some((path) => path.startsWith("/api/voice/models/files/"))).toBe(false);
+  });
+
+  it("a download whose source changed before it finished never starts copying", async () => {
+    using resources = new DisposableStack();
+    using network = source();
+    const lab: PreparedConnection = {
+      ...prepared,
+      environmentId: EnvironmentId.make("phonon-lab"),
+      label: "Lab",
+      httpBaseUrl: "https://lab.invalid",
+    };
+    await using screen = await renderPanel(resources, [prepared, lab]);
+    await userEvent.click(screen.getByRole("button", { name: "Download", exact: true }));
+    await expect.element(screen.getByText("Downloading to Studio… 0%")).toBeVisible();
+    await screen.switchTo(lab);
+    await expect
+      .element(screen.getByText("62 MB. Lab downloads it, then this device keeps a copy."))
+      .toBeVisible();
+    network.install();
+    await screen.switchTo(prepared);
     await expect
       .element(screen.getByText("62 MB. Copies from Studio to this device."))
       .toBeVisible();

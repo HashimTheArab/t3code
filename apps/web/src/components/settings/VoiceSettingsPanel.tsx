@@ -808,7 +808,7 @@ function useVoiceModels(prepared: PreparedConnection | null) {
     };
   }, [downloading, prepared, refresh]);
 
-  /** Resolves with the work's result, or undefined when it could not run or failed (toasted). */
+  /** The work's result; undefined when it could not run, failed (toasted) or its connection changed. */
   const run = async <T,>(
     label: string,
     work: () => Promise<T>,
@@ -832,11 +832,10 @@ function useVoiceModels(prepared: PreparedConnection | null) {
               : String(error),
         });
     }
-    if (current === epoch.current) {
-      if (downloadId) setRequestedDownload(null);
-      else setBusy(false);
-      await refresh(prepared, "foreground");
-    }
+    if (current !== epoch.current) return undefined;
+    if (downloadId) setRequestedDownload(null);
+    else setBusy(false);
+    await refresh(prepared, "foreground");
     return result;
   };
   return {
