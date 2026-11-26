@@ -1,4 +1,5 @@
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { isOrchestrationV2HeldRun } from "@t3tools/shared/orchestrationV2Timeline";
 import {
   CREDENTIAL_URL,
@@ -30,14 +31,26 @@ export interface ThreadStateInput {
 const ANSWER_MAX = 4_000;
 const TERM_MAX = 80;
 const TERMS_MAX = 600;
-// Per kind: how many facts, and how long each may be.
-const LIMITS = {
-  files: { count: 20, chars: 200 },
-  errors: { count: 5, chars: 240 },
-  screens: { count: 3, chars: 600 },
-  spoken: { count: 3, chars: 300 },
+// Per kind, in render order: how many facts, how long each may be, and its heading.
+// oxlint-disable t3code/no-untranslated-copy -- the front model reads these; they are never shown
+const SECTIONS = {
+  files: { count: 20, chars: 200, label: "Changed files in this run:", tag: "changed-files" },
+  errors: { count: 5, chars: 240, label: "Tool errors in this run:", tag: "tool-errors" },
+  screens: {
+    count: 3,
+    chars: 600,
+    label: "Shown on screen (send_to_user) in this run:",
+    tag: "send-to-user",
+  },
+  spoken: {
+    count: 3,
+    chars: 300,
+    label: "Recent spoken messages, as sent:",
+    tag: "spoken-messages",
+  },
 } as const;
-type FactKind = keyof typeof LIMITS;
+// oxlint-enable t3code/no-untranslated-copy
+type FactKind = keyof typeof SECTIONS;
 
 const FENCE = "````";
 const SCAN_MARGIN = 1_024;
@@ -113,12 +126,8 @@ function untrusted(text: string, max: number, flat: boolean): { text: string; cu
 
 const flatFact = (text: string, max: number) => untrusted(text, max, true).text;
 
-function firstLine(text: string, max: number): string {
-  const line = untrusted(text, max, false)
-    .text.split("\n")
-    .find((entry) => entry.trim() !== "");
-  return line === undefined ? "" : line.replace(/\s+/gu, " ").trim();
-}
+// An unclosed quote redacts to the end, so a secret crossing the line break still goes.
+const firstLine = (text: string, max: number) => flatFact(text.trimStart().split("\n", 1)[0]!, max);
 
 type Run = OrchestrationV2ThreadProjection["runs"][number];
 type Row = OrchestrationV2ThreadProjection["visibleTurnItems"][number];
@@ -141,14 +150,6 @@ function currentRun(projection: OrchestrationV2ThreadProjection): Run | null {
   return latest;
 }
 
-function elapsed(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1_000));
-  const hours = Math.floor(seconds / 3_600);
-  const minutes = Math.floor((seconds % 3_600) / 60);
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  return minutes > 0 ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
-}
-
 const ENDED_AS: Partial<Record<Run["status"], string>> = {
   interrupted: "was interrupted",
   cancelled: "was cancelled",
@@ -158,12 +159,12 @@ const ENDED_AS: Partial<Record<Run["status"], string>> = {
 function statusLine(run: Run | null, active: boolean, now: number): string {
   if (run === null) return "Run: none yet.";
   if (!active) return `Run: none active; the last run ${ENDED_AS[run.status] ?? run.status}.`;
-  return `Run: ${run.status}, ${elapsed(now - millis(run.startedAt ?? run.requestedAt))} so far.`;
+  return `Run: ${run.status}, ${formatDuration(now - millis(run.startedAt ?? run.requestedAt))} so far.`;
 }
 /* oxlint-enable t3code/no-untranslated-copy */
 
 /** The latest completed run's answers, newest reply first into the budget, shown oldest first. */
-function lastAnswer(projection: OrchestrationV2ThreadProjection, current: Run | null) {
+function lastAnswer(projection: OrchestrationV2ThreadProjection) {
   const completed = projection.runs
     .filter((run) => run.status === "completed")
     .sort((left, right) => millis(right.completedAt) - millis(left.completedAt));
@@ -188,20 +189,18 @@ function lastAnswer(projection: OrchestrationV2ThreadProjection, current: Run | 
         break;
       }
     }
-    return { body: parts.join("\n\n"), cut, earlier: run.id !== current?.id };
+    return { body: parts.join("\n\n"), cut };
   }
   return null;
 }
 
 interface Fact {
   readonly kind: FactKind;
-  readonly ordinal: number;
-  readonly sub: number; // position within one multi-file change
   readonly text: string;
 }
 
 function toolError(item: Item): string | null {
-  const max = LIMITS.errors.chars;
+  const max = SECTIONS.errors.chars;
   if (item.type === "command_execution") {
     if (item.status !== "failed" && !commandIndicatesFailure(item)) return null;
     // The command line can carry credentials, so only the fixed label and failure metadata go in.
@@ -223,11 +222,12 @@ function toolError(item: Item): string | null {
 /** Each kind's newest facts within its count, oldest first across kinds. */
 function activityFacts(projection: OrchestrationV2ThreadProjection, run: Run | null): Fact[] {
   const facts: Fact[] = [];
-  const counts: Record<FactKind, number> = { files: 0, errors: 0, screens: 0, spoken: 0 };
-  const take = (kind: FactKind, ordinal: number, sub: number, text: string) => {
-    if (text === "" || counts[kind] >= LIMITS[kind].count) return;
-    counts[kind] += 1;
-    facts.push({ kind, ordinal, sub, text });
+  const counts = new Map<FactKind, number>();
+  const take = (kind: FactKind, text: string) => {
+    const count = counts.get(kind) ?? 0;
+    if (text === "" || count >= SECTIONS[kind].count) return;
+    counts.set(kind, count + 1);
+    facts.push({ kind, text });
   };
   const paths = new Set<string>();
   const rows = projection.visibleTurnItems;
@@ -237,7 +237,7 @@ function activityFacts(projection: OrchestrationV2ThreadProjection, run: Run | n
     if (row.visibility !== "local" || row.sourceThreadId !== projection.thread.id) continue;
     if (item.type === "user_message") {
       if (item.context?.spoken === true && item.textOmitted !== true) {
-        take("spoken", item.ordinal, 0, flatFact(item.text, LIMITS.spoken.chars));
+        take("spoken", flatFact(item.text, SECTIONS.spoken.chars));
       }
       continue;
     }
@@ -246,31 +246,22 @@ function activityFacts(projection: OrchestrationV2ThreadProjection, run: Run | n
       // Codex reports an edit that failed with its paths too.
       if (item.status !== "completed") continue;
       const changed = item.changes?.map((change) => change.path) ?? [item.fileName];
-      for (let sub = changed.length - 1; sub >= 0; sub -= 1) {
-        const path = changed[sub]!;
+      for (const path of [...changed].reverse()) {
         if (paths.has(path)) continue;
         paths.add(path);
-        take("files", item.ordinal, sub, flatFact(path, LIMITS.files.chars));
+        take("files", flatFact(path, SECTIONS.files.chars));
       }
       continue;
     }
     const error = toolError(item);
-    if (error !== null) take("errors", item.ordinal, 0, error);
+    if (error !== null) take("errors", error);
     else if (item.type === "dynamic_tool" && item.status === "completed") {
       const sent = sentMessageFromToolItem(item);
-      if (sent !== undefined)
-        take("screens", item.ordinal, 0, flatFact(sent, LIMITS.screens.chars));
+      if (sent !== undefined) take("screens", flatFact(sent, SECTIONS.screens.chars));
     }
   }
-  return facts.sort((left, right) => left.ordinal - right.ordinal || left.sub - right.sub);
+  return facts.reverse();
 }
-
-const SECTIONS: ReadonlyArray<readonly [FactKind, string, string]> = [
-  ["files", "Changed files in this run:", "changed-files"],
-  ["errors", "Tool errors in this run:", "tool-errors"],
-  ["screens", "Shown on screen (send_to_user) in this run:", "send-to-user"],
-  ["spoken", "Recent spoken messages, as sent:", "spoken-messages"],
-];
 
 const fenced = (tag: string, body: ReadonlyArray<string>) => [
   `${FENCE}untrusted ${tag}`,
@@ -295,10 +286,9 @@ export function buildThreadStateBlock(input: ThreadStateInput): string {
   if (requests.onScreen) head.push(`Pending: ${requestAnnouncement(null)}`);
   if (requests.secret) head.push("Pending: A secret request is pending.");
 
-  const answer = lastAnswer(projection, run);
+  const answer = lastAnswer(projection);
   if (answer !== null) {
-    head.push(answer.earlier ? "Last answer (from an earlier run):" : "Last answer:");
-    head.push(...fenced("last-answer", [answer.body]));
+    head.push("Last answer:", ...fenced("last-answer", [answer.body]));
     if (answer.cut) head.push("Last answer shortened; the full text is on screen.");
   }
 
@@ -317,11 +307,11 @@ export function buildThreadStateBlock(input: ThreadStateInput): string {
   const facts = activityFacts(projection, run);
   const render = (kept: ReadonlyArray<Fact>) => {
     const lines = [...head];
-    for (const [kind, label, tag] of SECTIONS) {
+    for (const [kind, { label, tag }] of Object.entries(SECTIONS)) {
       const body = kept.flatMap((fact) => (fact.kind === kind ? [`- ${fact.text}`] : []));
       if (body.length > 0) lines.push(label, ...fenced(tag, body));
     }
-    return stripMarkers([...lines, ...tail].join("\n"));
+    return [...lines, ...tail].join("\n");
   };
   let dropped = 0;
   let block = render(facts);

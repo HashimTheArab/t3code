@@ -168,9 +168,7 @@ describe("thread state block", () => {
     expect(at(5_000)).toContain("Run: running, 5s so far.");
     expect(at(125_000)).toContain("Run: running, 2m 5s so far.");
     const text = at(5_000);
-    expect(text).toContain(
-      "Last answer (from an earlier run):\n````untrusted last-answer\nRun one is done.\n````",
-    );
+    expect(text).toContain("Last answer:\n````untrusted last-answer\nRun one is done.\n````");
     for (const old of ["src/old.ts", "command:", "Old note"]) expect(text).not.toContain(old);
   });
 
