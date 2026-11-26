@@ -3,6 +3,7 @@ import {
   type CloudSpeechError,
   type EnvironmentSpeechModel,
   type EnvironmentSpeechModels,
+  type EnvironmentSpeechModelState,
   type EnvironmentSpeechStatus,
   type EnvironmentSpeechVoice,
   type SpeechAcceleration,
@@ -153,7 +154,6 @@ const isSpeechError = Schema.is(
 type LoadedModel = Awaited<ReturnType<typeof loadNativeSpeechModel>>;
 type LoadedVad = Awaited<ReturnType<typeof loadNativeVad>>;
 type LoadedTurn = Awaited<ReturnType<typeof loadNativeTurn>>;
-type SpeechModels = EnvironmentSpeechModels;
 
 export type SpeechStream = {
   readonly feed: (
@@ -183,14 +183,18 @@ export class SpeechService extends Context.Service<
   SpeechService,
   {
     readonly status: Effect.Effect<EnvironmentSpeechStatus, SpeechError>;
-    readonly models: (includeBenchmarks: boolean) => Effect.Effect<SpeechModels, SpeechError>;
+    readonly models: (
+      includeBenchmarks: boolean,
+    ) => Effect.Effect<EnvironmentSpeechModels, SpeechError>;
     readonly downloadModel: (
       modelId: string,
-    ) => Effect.Effect<SpeechModels & { readonly cancelled: boolean }, SpeechError>;
-    readonly selectModel: (modelId: string) => Effect.Effect<SpeechModels, SpeechError>;
-    readonly cancelDownload: (modelId: string) => Effect.Effect<SpeechModels, SpeechError>;
+    ) => Effect.Effect<EnvironmentSpeechModels & { readonly cancelled: boolean }, SpeechError>;
+    readonly selectModel: (modelId: string) => Effect.Effect<EnvironmentSpeechModels, SpeechError>;
+    readonly cancelDownload: (
+      modelId: string,
+    ) => Effect.Effect<EnvironmentSpeechModels, SpeechError>;
     /** Also takes a voice id, and frees whatever files of it are held. */
-    readonly removeModel: (modelId: string) => Effect.Effect<SpeechModels, SpeechError>;
+    readonly removeModel: (modelId: string) => Effect.Effect<EnvironmentSpeechModels, SpeechError>;
     /** A verified catalog voice file, open in the caller's scope; undefined for anything else. */
     readonly voiceFile: (
       sha256: string,
@@ -200,7 +204,7 @@ export class SpeechService extends Context.Service<
       Scope.Scope
     >;
     /** Uses catalog model files already on this machine, from a file or folder path. */
-    readonly linkModels: (source: string) => Effect.Effect<SpeechModels, SpeechError>;
+    readonly linkModels: (source: string) => Effect.Effect<EnvironmentSpeechModels, SpeechError>;
     readonly prepareModel: Effect.Effect<void, SpeechError>;
     readonly transcribe: (
       pcmBytes: Uint8Array,
@@ -432,7 +436,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           let before = 0;
           for (const file of voice!.files) {
-            yield* store.download(file, { ...progress(before), ownCopy: true });
+            yield* store.download(file, progress(before));
             before += file.size;
           }
           return voice!.id;
@@ -614,34 +618,26 @@ const make = Effect.gen(function* () {
   const isVerified = (file: SpeechVoice["files"][number]) =>
     Effect.scoped(store.openVerified(file)).pipe(Effect.map((opened) => opened !== undefined));
 
+  const modelState = (operation: typeof downloading, ready: boolean): EnvironmentSpeechModelState =>
+    operation
+      ? operation.verifying
+        ? "verifying"
+        : "downloading"
+      : ready
+        ? "installed"
+        : "downloadable";
+
   const listVoice = Effect.fn("SpeechService.listVoice")(function* (voice: SpeechVoice) {
     const verified = yield* Effect.forEach(voice.files, isVerified, { concurrency: "unbounded" });
-    const held = voice.files.reduce(
-      (sum, file, index) => sum + (verified[index] ? file.size : 0),
-      0,
-    );
-    const size = voice.files.reduce((sum, file) => sum + file.size, 0);
     const operation = downloading?.modelId === voice.id ? downloading : undefined;
-    const installed = verified.every(Boolean);
     return {
       id: voice.id,
       name: voice.name,
       description: voice.description,
-      size,
       languages: voice.languages,
       license: voice.license,
-      state: operation
-        ? operation.verifying
-          ? "verifying"
-          : "downloading"
-        : installed
-          ? "installed"
-          : "downloadable",
-      ...(operation
-        ? { downloaded: operation.downloaded }
-        : !installed && held > 0
-          ? { downloaded: held }
-          : {}),
+      state: modelState(operation, verified.every(Boolean)),
+      ...(operation ? { downloaded: operation.downloaded } : {}),
       files: voice.files.map((file) => ({ name: file.path, size: file.size, sha256: file.sha256 })),
     } satisfies EnvironmentSpeechVoice;
   });
@@ -649,7 +645,7 @@ const make = Effect.gen(function* () {
   const listModels = Effect.fn("SpeechService.listModels")(function* (
     settings: SettingsSnapshot,
     includeBenchmarks: boolean,
-  ): Effect.fn.Return<SpeechModels> {
+  ): Effect.fn.Return<EnvironmentSpeechModels> {
     const selected = selectedModel(settings);
     const models = yield* Effect.forEach(
       SPEECH_MODELS,
@@ -671,13 +667,7 @@ const make = Effect.gen(function* () {
               supportsLanguageDetection: definition.supportsLanguageDetection,
               supportsTranslation: definition.supportsTranslation,
               active: ready && selected.id === definition.id,
-              state: operation
-                ? operation.verifying
-                  ? "verifying"
-                  : "downloading"
-                : ready
-                  ? "installed"
-                  : "downloadable",
+              state: modelState(operation, ready),
               ...(operation ? { downloaded: operation.downloaded } : {}),
               ...(ready && linkedFrom ? { linkedFrom } : {}),
             };

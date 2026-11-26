@@ -167,7 +167,7 @@ it.effect("cleans only download partials on cancellation or restart", () =>
     const turn = h.stale.replace(/\.gguf$/, ".onnx");
     yield* h.fs.writeFile(turn, bytes);
     yield* h.fs.writeFile(`${turn}.0b6a3f0e-77c2-4d7e-9a51-3c1f0d2e4b6a.part`, bytes);
-    for (const extension of ["json", "safetensors", "txt"])
+    for (const extension of ["json", "safetensors"])
       yield* h.fs.writeFile(
         h.stale.replace(/gguf$/, `${extension}.0b6a3f0e-77c2-4d7e-9a51-3c1f0d2e4b6a.part`),
         bytes,
@@ -231,29 +231,16 @@ it.effect("installs from a Hugging Face cache copy instead of downloading", () =
   }).pipe(Effect.scoped, Effect.provide(dependencies)),
 );
 
-it.effect("fetches its own copy from the upstream path even when the cache holds one", () =>
+it.effect("fetches the upstream path into the local filename", () =>
   Effect.gen(function* () {
     const h = yield* harness;
-    const path = yield* Path.Path;
-    const home = yield* h.fs.makeTempDirectoryScoped({ prefix: "speech-home-" });
     const model = { ...h.model, path: "nested/upstream.gguf" };
-    // Where knownCopies looks: the local filename under the pinned snapshot.
-    const snapshot = path.join(
-      home,
-      ".cache/huggingface/hub/models--fixture--speech-model/snapshots",
-      model.revision,
-    );
-    yield* h.fs.makeDirectory(snapshot, { recursive: true });
-    yield* h.fs.writeFile(path.join(snapshot, model.filename), bytes);
-    const store = yield* h.openStore.pipe(Effect.provideService(HostProcess.HomeDirectory, home));
     h.bodies.current = () => Stream.succeed(bytes);
 
-    expect(yield* store.download(model, { ownCopy: true })).toBe(h.stale);
+    expect(yield* h.store.download(model)).toBe(h.stale);
     expect(h.requests.map((request) => request.url)).toEqual([
       `https://huggingface.co/${model.id}/resolve/${model.revision}/nested/upstream.gguf`,
     ]);
-    expect(yield* store.linkedFrom(model)).toBeUndefined();
-    expect(yield* h.fs.readLink(h.stale).pipe(Effect.option)).toMatchObject({ _tag: "None" });
     expect((yield* h.fs.readDirectory(h.directory)).sort()).toEqual([
       "model.gguf",
       "model.gguf.verified",

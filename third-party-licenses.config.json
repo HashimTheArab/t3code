@@ -24,7 +24,7 @@
         {
           "licenseId": "Apache-2.0",
           "preamble": [
-            "The environment downloads the Phonon 31m English weights, tokenizer, config, default voice and LICENSE from Hugging Face when the voice is chosen, and serves them, licence included, to its clients; they are not bundled.\nPhonon builds on Kyutai's Pocket TTS and Mimi."
+            "The environment downloads the Phonon 31m English weights, tokenizer, config and default voice from Hugging Face when the voice is chosen, and serves them to its clients; they are not bundled.\nPhonon builds on Kyutai's Pocket TTS and Mimi."
           ]
         }
       ]

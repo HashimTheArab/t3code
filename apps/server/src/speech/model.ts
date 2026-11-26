@@ -55,7 +55,7 @@ const phononFile = (path: string, size: number, sha256: string): SpeechVoiceFile
   id: PHONON_ID,
   revision: PHONON_REVISION,
   path,
-  filename: `phonon-31m-en.${path === "LICENSE" ? "LICENSE.txt" : path}`,
+  filename: `phonon-31m-en.${path}`,
   size,
   sha256,
 });
@@ -89,12 +89,6 @@ export const SPEECH_VOICES: readonly SpeechVoice[] = [
         "default-voice.safetensors",
         256_136,
         "dc537478eaadc1a5257fcda2e3501ab81e14c111a5d95a5838f350db2afd0f1a",
-      ),
-      // Apache-2.0 4(a): recipients of the files get the licence from the same environment.
-      phononFile(
-        "LICENSE",
-        11_357,
-        "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
       ),
     ],
   },

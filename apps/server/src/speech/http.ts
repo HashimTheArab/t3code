@@ -177,23 +177,18 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
         Effect.fn("environment.voice.voiceFile")(function* (args) {
           yield* guard(args.endpoint.name);
           const { sha256 } = args.params;
-          // Opened in the request scope, which closes it after the body, a 304 or an error.
+          // Opened in the request scope, which closes it after the body or an error.
           const opened = yield* speech.voiceFile(sha256);
           if (!opened) return yield* failEnvironmentNotFound("voice_file_not_found");
-          const headers = {
-            etag: `"${sha256}"`,
-            // Revalidates for free through the ETag; no-transform keeps compression off the body.
-            "cache-control": "private, no-cache, no-transform",
-          };
-          const unchanged = args.headers["if-none-match"]?.split(",").some((value) => {
-            const candidate = value.trim();
-            return candidate === "*" || candidate.replace(/^W\//i, "") === headers.etag;
-          });
-          if (unchanged) return HttpServerResponse.empty({ status: 304, headers });
           return HttpServerResponse.stream(streamStaticFile(opened.file, BigInt(opened.size)), {
             contentType: "application/octet-stream",
             contentLength: opened.size,
-            headers: { ...headers, "x-content-type-options": "nosniff" },
+            headers: {
+              etag: `"${sha256}"`,
+              // The URL is the digest, so its bytes never change; no-transform keeps compression off.
+              "cache-control": "private, max-age=31536000, immutable, no-transform",
+              "x-content-type-options": "nosniff",
+            },
           });
         }),
       )

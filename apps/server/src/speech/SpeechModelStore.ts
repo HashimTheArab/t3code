@@ -39,11 +39,9 @@ class SpeechModelDownloadError extends Schema.TaggedError<SpeechModelDownloadErr
   }
 }
 
-type SpeechModelDownloadOptions = {
+type SpeechModelDownloadProgress = {
   readonly onProgress?: (downloaded: number) => void;
   readonly onVerificationStart?: () => void;
-  /** Always fetch into T3 Code's own folder, never link a copy another app keeps. */
-  readonly ownCopy?: boolean;
 };
 
 export class SpeechModelStore extends Context.Service<
@@ -56,7 +54,7 @@ export class SpeechModelStore extends Context.Service<
     /** Links a copy the Hugging Face cache or Handy already holds; fetches only without one. */
     readonly download: (
       model: ModelFile,
-      options?: SpeechModelDownloadOptions,
+      progress?: SpeechModelDownloadProgress,
     ) => Effect.Effect<
       string,
       SpeechModelDownloadError | PlatformError | HttpClientError.HttpClientError
@@ -89,7 +87,7 @@ export class SpeechModelStore extends Context.Service<
 
 const DOWNLOAD_ATTEMPTS = 3;
 const PARTIAL_FILENAME =
-  /\.(?:gguf|onnx|json|safetensors|txt)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.part$/i;
+  /\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.part$/i;
 
 const LINK_SEARCH_DEPTH = 5;
 const LINK_SEARCH_ENTRIES = 5_000;
@@ -309,7 +307,7 @@ const make = Effect.gen(function* () {
       const finalPath = modelPath(model);
       yield* fs.makeDirectory(directory, { recursive: true });
       if (yield* verifiedPath(model, finalPath, progress.onVerificationStart)) return finalPath;
-      for (const copy of progress.ownCopy ? [] : knownCopies(model)) {
+      for (const copy of knownCopies(model)) {
         const linked = yield* link([model], copy).pipe(Effect.orElseSucceed(() => []));
         if (linked.length > 0) return finalPath;
       }

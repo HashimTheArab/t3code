@@ -925,15 +925,9 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
   .add(
     // Content-addressed: the URL, the ETag and the body's SHA-256 are the same value.
     HttpApiEndpoint.get("voiceFile", "/api/voice/models/files/:sha256", {
-      headers: Schema.Struct({
-        ...OptionalBearerHeaders.fields,
-        "if-none-match": Schema.optionalKey(Schema.String),
-      }),
+      headers: OptionalBearerHeaders,
       params: Schema.Struct({ sha256: SpeechFileSha256 }),
-      success: [
-        HttpApiSchema.StreamUint8Array({ contentType: "application/octet-stream" }),
-        HttpApiSchema.Empty(304),
-      ],
+      success: HttpApiSchema.StreamUint8Array({ contentType: "application/octet-stream" }),
       error: [...EnvironmentScopedOperationErrors, EnvironmentResourceNotFoundError],
     }).middleware(EnvironmentAuthenticatedAuth),
   )

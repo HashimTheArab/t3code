@@ -825,7 +825,7 @@ it.effect("reports unsupported hosts without wrapping a synthetic cause", () =>
     });
     expect(endpointing).toBeUndefined();
     expect(download.mock.calls).toEqual(
-      SPEECH_VOICES[0]!.files.map((file) => [file, expect.objectContaining({ ownCopy: true })]),
+      SPEECH_VOICES[0]!.files.map((file) => [file, expect.any(Object)]),
     );
     expect(upload).not.toHaveBeenCalled();
   }),
@@ -1356,7 +1356,6 @@ describe("voices", () => {
           id: "gradium/phonon-31m-en",
           name: voice.name,
           description: voice.description,
-          size: voice.files.reduce((sum, file) => sum + file.size, 0),
           languages: ["en"],
           license: "Apache-2.0",
           state: "installed",
@@ -1364,13 +1363,9 @@ describe("voices", () => {
         },
       ]);
       expect(hub.requests).toEqual(
-        [
-          "model.q8.gguf",
-          "tokenizer.json",
-          "config.json",
-          "default-voice.safetensors",
-          "LICENSE",
-        ].map((path) => `${PINNED}/${path}`),
+        ["model.q8.gguf", "tokenizer.json", "config.json", "default-voice.safetensors"].map(
+          (path) => `${PINNED}/${path}`,
+        ),
       );
       for (const file of voice.files) {
         const served = yield* speech.voiceFile(file.sha256).pipe(
@@ -1420,13 +1415,9 @@ describe("voices", () => {
             : { _tag: "Failure", failure: { _tag: "SpeechOperationError" } },
         );
         expect(yield* modelFiles).toEqual([first.filename, `${first.filename}.verified`]);
-        expect(yield* listedVoice(speech)).toMatchObject({
-          state: "downloadable",
-          downloaded: first.size,
-        });
+        expect(yield* listedVoice(speech)).toMatchObject({ state: "downloadable" });
         yield* speech.removeModel(voice.id);
         expect(yield* modelFiles).toEqual([]);
-        expect(yield* listedVoice(speech)).not.toHaveProperty("downloaded");
       }).pipe(Effect.provide(voiceLayer(hub)));
     },
   );

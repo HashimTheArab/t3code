@@ -516,8 +516,7 @@ describe("voice files", () => {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ modelId: voice.id }),
         });
-      const fetchFile = (sha256: string, headers?: Record<string, string>) =>
-        call(`models/files/${sha256}`, { headers: headers ?? {} });
+      const fetchFile = (sha256: string) => call(`models/files/${sha256}`);
       const bytesOf = (response: Response) =>
         Effect.promise(() => response.arrayBuffer()).pipe(
           Effect.map((body) => [...new Uint8Array(body)]),
@@ -535,8 +534,6 @@ describe("voice files", () => {
       expect(yield* Effect.promise(() => downloaded.json())).toMatchObject({
         voices: [{ id: voice.id, state: "installed" }],
       });
-      // The licence is one of the files, so every recipient can fetch it here.
-      expect(voice.files.map(({ path }) => path)).toContain("LICENSE");
       for (const file of voice.files) {
         const response = yield* fetchFile(file.sha256);
         expect(response.status).toBe(200);
@@ -547,18 +544,10 @@ describe("voice files", () => {
         etag,
         "content-type": "application/octet-stream",
         "content-length": String(weights!.size),
-        "cache-control": "private, no-cache, no-transform",
+        "cache-control": "private, max-age=31536000, immutable, no-transform",
         "x-content-type-options": "nosniff",
       });
       expect(served.headers.has("last-modified")).toBe(false);
-      for (const ifNoneMatch of [etag, `W/${etag}`, `"other", ${etag}`]) {
-        const unchanged = yield* fetchFile(weights!.sha256, { "if-none-match": ifNoneMatch });
-        expect(unchanged.status).toBe(304);
-        expect(unchanged.headers.get("etag")).toBe(etag);
-        expect(unchanged.headers.get("cache-control")).toBe("private, no-cache, no-transform");
-        expect(yield* bytesOf(unchanged)).toEqual([]);
-      }
-      expect((yield* fetchFile(weights!.sha256, { "if-none-match": '"other"' })).status).toBe(200);
       expect((yield* fetchFile("A".repeat(64))).status).toBe(400);
       const unknown = yield* fetchFile("f".repeat(64));
       expect(unknown.status).toBe(404);
