@@ -626,7 +626,9 @@ export function createBrowserConversationCapture(input: {
     const pushEnergy = (frame: EnergyFrame) => {
       if (!endpointer || frame.sample < fedThrough) return;
       fedThrough = frame.sample + frame.samples;
+      const before = endpointer.voicedMs;
       const event = endpointer.push(frame);
+      if (endpointer.voicedMs > before) listener.voiced(endpointer.voicedMs);
       if (event?.kind === "resume") energyEnd = null;
       else if (event?.kind === "speech") {
         if (fallback) listener.speechStart("fallback");

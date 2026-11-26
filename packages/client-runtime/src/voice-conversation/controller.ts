@@ -1,5 +1,5 @@
 import type { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
-import { screenTranscript, type TranscriptDrop } from "@t3tools/shared/voicePhrases";
+import { isStopPhrase, screenTranscript, type TranscriptDrop } from "@t3tools/shared/voicePhrases";
 import * as Schema from "effect/Schema";
 
 import {
@@ -37,6 +37,8 @@ const PRESENCE_MS = 30 * 60_000;
 const FRAMES_LOST_MS = 2_000;
 const FIRST_FRAME_MS = 10_000; // from a granted source: audio graph startup
 const ECHO_TAIL_MS = 300; // half-duplex: output latency and room echo after our audio stops
+// Voiced audio that turns talking over a rendered reply into an interruption; less only ducks it.
+const TALK_OVER_STOP_MS = 600;
 
 const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
 const isTranscriptionBusy = (error: unknown) =>
@@ -89,6 +91,8 @@ export interface UtteranceTranscript {
 export interface UtteranceListener {
   /** Speech confirmed by the server's Silero, or by the fallback endpoint's sustained onset. */
   speechStart(by: "server" | "fallback"): void;
+  /** Voiced audio so far, counted in the capture's samples; reported as it grows. */
+  voiced(ms: number): void;
   endpoint(endpoint: {
     readonly endSample: number;
     readonly voicedMs: number;
@@ -245,6 +249,9 @@ interface Current {
   transcript: UtteranceTranscript | null;
   streamed: Promise<boolean>; // the destination took the stream, in one attempt
   bargeIn: (() => void) | null; // drops the audio its onset came over, even if a segment ended since
+  readonly talkOver: boolean; // began over a rendered sound, which it ducks before it may stop it
+  ducking: boolean; // ducked, and not yet decided to stop or restore
+  voicedMs: number;
 }
 
 type Phase = { readonly kind: "open" } | Extract<ConversationStatus, { readonly reason: unknown }>;
@@ -321,7 +328,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         now: deps.now,
         timer: deps.timer,
         capturing: () => session !== null && !held(),
-        ducked: () => current !== null && !current.heard,
+        ducked: () => current !== null && (!current.heard || current.ducking),
         // Speech under way when the destination changed is offered back, never sent elsewhere.
         rerouted: () => {
           if (current) current.withheld ??= { kind: "front-model" };
@@ -464,8 +471,35 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     current = null;
     if (cancel) entry.utterance?.cancel();
     release(); // before the ledger's change can re-arm
-    if (notice) show(notice === true ? "didnt-catch-that" : notice);
+    // Talk over a reply that never interrupted it says nothing.
+    const shown = entry.ducking ? false : notice;
+    restore(entry);
+    if (shown) show(shown === true ? "didnt-catch-that" : shown);
     sync();
+  }
+
+  // Stops the audio the utterance came over; a duck it began is lifted for what plays next.
+  function interrupt(entry: Current) {
+    const ducked = entry.ducking;
+    entry.ducking = false;
+    // First: dropping a playing first clause would otherwise release its held delegate.
+    frontModel?.barge();
+    entry.bargeIn?.();
+    entry.bargeIn = null;
+    if (ducked) speech.duck(false);
+  }
+
+  function restore(entry: Current) {
+    if (!entry.ducking) return;
+    entry.ducking = false;
+    speech.duck(false);
+  }
+
+  function talked(entry: Current, voicedMs: number) {
+    entry.voicedMs = Math.max(entry.voicedMs, voicedMs);
+    if (!entry.ducking || entry.voicedMs < TALK_OVER_STOP_MS) return false;
+    interrupt(entry);
+    return true;
   }
 
   function finish(entry: Current, cut: UtteranceCut) {
@@ -496,6 +530,14 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   function handOff(entry: Current, result: UtteranceTranscript) {
     current = null;
     release();
+    // Short talk over a rendered reply sends nothing; only a bare stop also stops the reply.
+    if (entry.ducking) {
+      if (!isStopPhrase(result.text)) {
+        restore(entry);
+        return sync();
+      }
+      interrupt(entry);
+    }
     const { text, drop: reason } = screenTranscript(
       result.text,
       entry.mode === "hands-free" ? { transcript: result.language, ui: deps.uiLocale() } : null,
@@ -545,27 +587,38 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       transcript: null,
       streamed: Promise.resolve(false),
       bargeIn: speech.playing ? speech.interruption() : null,
+      talkOver: speech.rendering,
+      ducking: false,
+      voicedMs: 0,
     };
     current = entry;
     // A hold from a closed gate opens it before its audio is asked for.
     sync();
     entry.utterance = deps.utterances.open(start, {
+      // Over our audio only in duplex: half-duplex capture is closed while anything plays.
       speechStart() {
         if (current !== entry) return;
         entry.heard = true;
-        // First: dropping a playing first clause would otherwise release its held delegate.
-        frontModel?.barge();
-        // Only set in duplex: half-duplex capture is closed while anything plays.
-        entry.bargeIn?.();
+        // A device voice cannot be ducked, so it stops at once.
+        if (!entry.talkOver) interrupt(entry);
+        else if (entry.bargeIn !== null && !entry.ducking) {
+          entry.ducking = true;
+          speech.duck(true);
+          talked(entry, 0);
+        }
         emit();
+      },
+      voiced(ms) {
+        if (current === entry && talked(entry, ms)) emit();
       },
       endpoint({ endSample, voicedMs }) {
         if (current !== entry || mode === "held" || entry.stage !== "hearing") return;
+        talked(entry, voicedMs);
         if (voicedMs >= MIN_VOICED_MS) {
           entry.heard = true;
           return finish(entry, { sample: endSample });
         }
-        show("too-short");
+        if (!entry.ducking) show("too-short");
         close(entry, true);
       },
       noSpeech() {

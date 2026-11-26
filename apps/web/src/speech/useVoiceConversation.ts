@@ -167,6 +167,7 @@ function timedUtterances(
           add(markNow("speech-start", by));
           listener.speechStart(by);
         },
+        voiced: (ms) => listener.voiced(ms),
         endpoint(endpoint) {
           add(markNow("endpoint", endpoint.source));
           listener.endpoint(endpoint);

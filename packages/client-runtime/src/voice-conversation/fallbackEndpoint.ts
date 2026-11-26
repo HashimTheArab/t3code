@@ -9,6 +9,7 @@ export type FallbackEvent =
 /** Ends utterances no server endpointer hears, from energy alone; deliberately coarse. */
 export interface FallbackEndpoint {
   push(frame: EnergyFrame): FallbackEvent | null;
+  readonly voicedMs: number; // voiced audio pushed so far
 }
 
 // Longer than the server's ~700 ms: a late end costs a pause, a mid-word one costs the words.
@@ -35,6 +36,7 @@ export function createFallbackEndpoint(
   let voiced = 0;
   let confirmed = false;
   let ended = false;
+  const voicedMs = () => Math.round((voiced * 1000) / sampleRate);
 
   return {
     push({ rms, sample, samples }) {
@@ -60,8 +62,11 @@ export function createFallbackEndpoint(
       return {
         kind: "end",
         endSample: lastVoiced,
-        voicedMs: Math.round((voiced * 1000) / sampleRate),
+        voicedMs: voicedMs(),
       };
+    },
+    get voicedMs() {
+      return voicedMs();
     },
   };
 }

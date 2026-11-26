@@ -732,6 +732,7 @@ function scriptedFallback(script: {
           }
           return null;
         },
+        voicedMs: 0,
       };
     },
   };
@@ -1548,6 +1549,7 @@ describe("conversation capture", () => {
       { kind: "held", at: 0, maxMs: 10_000 },
       {
         speechStart() {},
+        voiced() {},
         endpoint() {},
         noSpeech() {},
         capped() {},
