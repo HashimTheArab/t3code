@@ -25,6 +25,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { disallowedDriverReason } from "../policy/managedProviders.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { withDeadline } from "../textGeneration/textGeneratorDrivers.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import { createReplyParser, FRONT_MODEL_PROMPT, frontModelTurn } from "./frontModel.ts";
 import * as VoiceEngine from "./VoiceEngine.ts";
@@ -42,14 +43,11 @@ export interface FrontModelGrant {
  */
 export interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGrant> {
   readonly kind: FrontModelRuntimeSelection["kind"];
-  /**
-   * This runtime's eligibility: where `settings` would dispatch, or why not. `dispatch: false`
-   * checks only what can be revoked, for checks after a reply or on a settings change.
-   */
+  /** This runtime's eligibility: where `settings` would dispatch, or why not. */
   authorize(
     settings: Settings,
     selection: FrontModelRuntimeSelection,
-    context: { readonly threadId: ThreadId; readonly dispatch: boolean },
+    context: { readonly threadId: ThreadId },
   ): Effect.Effect<Grant | { readonly unavailable: FrontModelUnavailable }>;
   /**
    * Closing the scope ends the runtime and anything it holds open. `recheck(grant, send)` runs
@@ -67,8 +65,7 @@ export interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGra
 export interface FrontModelRuntimeSession<Grant extends FrontModelGrant = FrontModelGrant> {
   /** One reply's text deltas, dispatched with `grant`; ending the stream early aborts it. */
   turn(grant: Grant, message: string): Stream.Stream<string, FrontModelError>;
-  /** Whether it sent a request. */
-  prewarm(grant: Grant): Effect.Effect<boolean, FrontModelError>;
+  prewarm(grant: Grant): Effect.Effect<void, FrontModelError>;
   /** False once it may still hold an earlier turn; the engine then closes it. */
   reusable?(): boolean;
 }
@@ -108,31 +105,27 @@ const textGeneratorRuntime = (
           recent.pipe(
             Effect.flatMap((skip) =>
               skip
-                ? Effect.succeed(false)
+                ? Effect.void
                 : grant
                     .prewarm({ system, recheck: recheck(grant) })
-                    .pipe(Effect.tap((sent) => (sent ? stamp : Effect.void))),
+                    .pipe(Effect.flatMap((sent) => (sent ? stamp : Effect.void))),
             ),
           ),
       };
     }),
 });
 
-interface ProviderInstanceGrant extends FrontModelGrant {
-  readonly route: FrontModelRoute;
-}
-
 /** A provider instance's own front model; the eligibility predicate other subscription runtimes reuse. */
 const providerInstanceRuntime = (
   registry: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
   projections: Pick<ProjectionStore.ProjectionStoreV2["Service"], "getThreadShell">,
   managedPolicy: ServerSettings.ServerSettingsService["Service"]["managedPolicy"],
-): FrontModelRuntime<ProviderInstanceGrant> => ({
+): FrontModelRuntime<FrontModelRoute> => ({
   kind: "providerInstance",
   authorize: Effect.fn("ProviderInstanceFrontModel.authorize")(function* (
     settings,
     selection,
-    { threadId, dispatch },
+    { threadId },
   ) {
     const instance =
       selection.kind === "providerInstance"
@@ -155,41 +148,32 @@ const providerInstanceRuntime = (
     ) {
       return { unavailable: "not-configured" } as const;
     }
-    if (dispatch) {
-      const snapshot = yield* instance.snapshot.getSnapshot;
-      if (snapshot.auth.status === "unauthenticated")
-        return { unavailable: "auth-failed" } as const;
-      // A pending or failed probe pauses with Retry rather than falling back.
-      if (snapshot.auth.status !== "authenticated") {
-        return { unavailable: "not-configured" } as const;
-      }
-      if (exhaustedUsageWindow(snapshot, yield* Clock.currentTimeMillis, frontModel.model)) {
-        return { unavailable: "usage-limit" } as const;
-      }
+    const snapshot = yield* instance.snapshot.getSnapshot;
+    if (snapshot.auth.status === "unauthenticated") return { unavailable: "auth-failed" } as const;
+    // A pending or failed probe pauses with Retry rather than falling back.
+    if (snapshot.auth.status !== "authenticated") {
+      return { unavailable: "not-configured" } as const;
     }
-    const route = yield* frontModel.authorize({ dispatch });
-    if ("unavailable" in route) return route;
-    return {
-      destination: route.destination,
-      label: route.label,
-      launch: route.launch,
-      route,
-    } satisfies ProviderInstanceGrant;
+    if (exhaustedUsageWindow(snapshot, yield* Clock.currentTimeMillis, frontModel.model)) {
+      return { unavailable: "usage-limit" } as const;
+    }
+    return yield* frontModel.authorize();
   }),
   open: (grant, system, recheck, threadId) =>
-    grant.route.open({ threadId, system }).pipe(
+    grant.open({ threadId, system }).pipe(
       Effect.map((session) => ({
         turn: (turnGrant, message) =>
-          session.turn({ message, guard: (send) => recheck(turnGrant, send) }),
+          session.turn({ message, guard: (send) => recheck(turnGrant, send) }).pipe(withDeadline),
         // A live process is the warm state; opening it was the warm-up.
-        prewarm: () => Effect.succeed(false),
+        prewarm: () => Effect.void,
         reusable: session.reusable,
       })),
     ),
 });
 
-const accountLoss = (reason: FrontModelError["reason"]) =>
-  reason === "usage-limit" || reason === "auth-failed" ? reason : undefined;
+const isAccountLoss = (
+  reason: FrontModelError["reason"],
+): reason is "usage-limit" | "auth-failed" => reason === "usage-limit" || reason === "auth-failed";
 
 type Exchange = {
   readonly user: string;
@@ -221,9 +205,7 @@ export const makeCascadeEngine = (
       });
     // Outside a reply, a cut-short answer is just a failure.
     const failed = (operation: "open" | "turn", reason: FrontModelError["reason"]) => {
-      if (reason === "usage-limit" || reason === "auth-failed") {
-        return error(operation, { unavailable: reason });
-      }
+      if (isAccountLoss(reason)) return error(operation, { unavailable: reason });
       return error(operation, { failure: reason === "incomplete" ? "failed" : reason });
     };
     const runtime =
@@ -231,9 +213,9 @@ export const makeCascadeEngine = (
     if (selection === undefined || runtime === undefined) {
       return yield* error("open", { unavailable: "not-configured" });
     }
-    const check = (snapshot: Settings, dispatch: boolean) =>
+    const check = (snapshot: Settings) =>
       runtime
-        .authorize(snapshot, selection, { threadId, dispatch })
+        .authorize(snapshot, selection, { threadId })
         .pipe(
           Effect.map((grant): FrontModelGrant | FrontModelUnavailable =>
             "unavailable" in grant
@@ -246,7 +228,7 @@ export const makeCascadeEngine = (
     const fresh = (operation: "open" | "turn") =>
       settings.getSettings.pipe(
         Effect.mapError(() => error(operation, { failure: "failed" })),
-        Effect.flatMap((snapshot) => check(snapshot, true)),
+        Effect.flatMap(check),
       );
 
     const opened = yield* fresh("open");
@@ -259,41 +241,22 @@ export const makeCascadeEngine = (
     // The one close path: the session closes with `code`, which cancels any turn in flight.
     const lose = (code: FrontModelUnavailable) =>
       Queue.fail(events, error("events", { unavailable: code })).pipe(Effect.asVoid);
-    // Under one snapshot, so a revocation lands either before the check or after `then`.
-    const holding = <A>(
-      dispatch: boolean,
-      grant: FrontModelGrant,
-      then: Effect.Effect<A>,
-    ): Effect.Effect<A | undefined, FrontModelError> =>
+    // Under one snapshot, so a revocation lands either before the check or after `send`.
+    const recheck = (grant: FrontModelGrant, send: Effect.Effect<void> = Effect.void) =>
       settings
         .withSettingsSnapshot((snapshot) =>
-          check(snapshot, dispatch).pipe(
+          check(snapshot).pipe(
             Effect.flatMap((now) =>
               typeof now !== "string" && now.destination === grant.destination
-                ? then
-                : lose(typeof now === "string" ? now : "consent-required").pipe(
-                    Effect.as(undefined),
-                  ),
+                ? send.pipe(Effect.as(true))
+                : lose(typeof now === "string" ? now : "consent-required").pipe(Effect.as(false)),
             ),
           ),
         )
-        .pipe(Effect.mapError(() => new FrontModelError({ reason: "failed" })));
-    // A retried request or a hand-off is another dispatch: it passes the same check, for the same host.
-    const recheck = (grant: FrontModelGrant, send: Effect.Effect<void> = Effect.void) =>
-      holding(true, grant, send.pipe(Effect.as(true))).pipe(
-        Effect.flatMap((sent) => (sent === true ? Effect.void : Effect.interrupt)),
-      );
-
-    // Revoking consent, the policy or the instance closes the session at once, even between turns.
-    const changes = yield* settings.subscribeChanges;
-    yield* changes.pipe(
-      Stream.runForEach((snapshot) =>
-        check(snapshot, false).pipe(
-          Effect.flatMap((now) => (typeof now === "string" ? lose(now) : Effect.void)),
-        ),
-      ),
-      Effect.forkIn(engineScope),
-    );
+        .pipe(
+          Effect.mapError(() => new FrontModelError({ reason: "failed" })),
+          Effect.flatMap((sent) => (sent ? Effect.void : Effect.interrupt)),
+        );
 
     let live: {
       readonly session: FrontModelRuntimeSession;
@@ -374,8 +337,7 @@ export const makeCascadeEngine = (
           Effect.as("complete" as const),
           Effect.catchTags({
             FrontModelError: ({ reason }) => {
-              const lost = accountLoss(reason);
-              if (lost !== undefined) return lose(lost).pipe(Effect.as("lost" as const));
+              if (isAccountLoss(reason)) return lose(reason).pipe(Effect.as("lost" as const));
               return reason === "incomplete"
                 ? Effect.succeed("incomplete" as const)
                 : Effect.fail(failed("turn", reason));
@@ -390,18 +352,12 @@ export const makeCascadeEngine = (
           : settled.send;
       const problem = send === null && settled.send !== null ? "malformed" : settled.problem;
       if (send !== null) {
-        // Consent may have gone while the reply streamed: then nothing is handed on.
-        const offered = yield* holding(
-          false,
-          grant,
-          Queue.offer(events, {
-            type: "delegate",
-            delegationId: utteranceId,
-            utteranceId,
-            ...send,
-          }).pipe(Effect.as(true)),
-        ).pipe(Effect.mapError(() => error("turn", { failure: "failed" })));
-        if (offered !== true) return null;
+        yield* Queue.offer(events, {
+          type: "delegate",
+          delegationId: utteranceId,
+          utteranceId,
+          ...send,
+        });
       }
       return {
         type: "reply.end",

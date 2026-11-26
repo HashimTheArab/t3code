@@ -11,7 +11,6 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
-  type ServerSettings as Settings,
   type ServerSettingsPatch,
   ThreadId,
   type VoiceSessionClientMessage,
@@ -21,13 +20,11 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Context from "effect/Context";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import type * as Scope from "effect/Scope";
@@ -81,55 +78,16 @@ const MANAGED: ManagedPolicySummary = {
   },
 };
 
-/** Holds the first registry read after `arm`, so a test can act while a check is mid-way. */
-interface Gate {
-  readonly pass: Effect.Effect<void>;
-}
-const makeGate = Effect.gen(function* () {
-  let armed = false;
-  const entered = yield* Deferred.make<void>();
-  const release = yield* Deferred.make<void>();
-  return {
-    arm: () => {
-      armed = true;
-    },
-    entered: Deferred.await(entered),
-    release: Deferred.succeed(release, undefined),
-    pass: Effect.suspend(() => {
-      if (!armed) return Effect.void;
-      armed = false;
-      return Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)));
-    }),
-  };
-});
-
-/** Test settings that publish each update, as the file-backed service does. */
-const layerSettingsWithChanges = (overrides: ServerSettingsPatch, policy?: ManagedPolicySummary) =>
-  Layer.effect(
-    ServerSettings.ServerSettingsService,
-    Effect.gen(function* () {
-      const base = yield* ServerSettings.ServerSettingsService;
-      const changes = yield* PubSub.unbounded<Settings>();
-      return {
-        ...base,
-        updateSettings: (patch: ServerSettingsPatch) =>
-          base.updateSettings(patch).pipe(Effect.tap((next) => PubSub.publish(changes, next))),
-        subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
-      } satisfies ServerSettings.ServerSettingsService["Service"];
-    }),
-  ).pipe(Layer.provide(ServerSettings.layerTest(overrides as never, policy)));
-
 const THREAD = ThreadId.make("thread-a");
 const PROJECT = ProjectId.make("project-a");
 
 /** Instances and threads are data the engine reads; `instances` holds what the registry has. */
-const layerData = (instances: Ref.Ref<ProviderInstance | undefined>, gate?: Gate) =>
+const layerData = (instances: Ref.Ref<ProviderInstance | undefined>) =>
   Layer.mergeAll(
     Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
       getInstance: (id) =>
         Ref.get(instances).pipe(
           Effect.map((instance) => (instance?.instanceId === id ? instance : undefined)),
-          Effect.tap(() => gate?.pass ?? Effect.void),
         ),
     }),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
@@ -540,7 +498,7 @@ it.effect("the runtime is recycled after its turn count, keeping the history", (
               messages.push(message);
               return Stream.make("Okay.");
             },
-            prewarm: () => Effect.succeed(false),
+            prewarm: () => Effect.void,
           }),
         ),
     };
@@ -648,7 +606,6 @@ interface Subscription {
   readonly cli: FakeClaudeCli;
   readonly snapshot: Ref.Ref<ServerProvider>;
   readonly homePath: string;
-  readonly gate: Effect.Success<typeof makeGate>;
 }
 
 /** The real voice sessions, cascade engine, Claude front model, SDK and runner, over a fake CLI. */
@@ -677,15 +634,14 @@ const subscription = <A, E>(
         Context.get(runners, ClaudeAdapterV2.ClaudeAgentSdkQueryRunner),
       ),
     );
-    const gate = yield* makeGate;
     const context = yield* Layer.build(
       layerVoice(
-        layerSettingsWithChanges(
-          { voiceFrontModelConsent: { [ANTHROPIC]: true }, ...options.settings },
+        ServerSettings.layerTest(
+          { voiceFrontModelConsent: { [ANTHROPIC]: true }, ...options.settings } as never,
           options.policy,
         ),
         undefined,
-        layerData(yield* Ref.make<ProviderInstance | undefined>(instance), gate),
+        layerData(yield* Ref.make<ProviderInstance | undefined>(instance)),
       ),
     );
     return yield* test({
@@ -694,7 +650,6 @@ const subscription = <A, E>(
       cli,
       snapshot,
       homePath,
-      gate,
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
@@ -844,12 +799,13 @@ describe("warm Claude front model", () => {
     ),
   );
 
-  it.effect("revoking consent between turns closes the session and its CLI at once", () =>
+  it.effect("revoking consent between turns refuses the next turn before its CLI hears it", () =>
     subscription((h) =>
       Effect.gen(function* () {
         const session = yield* openSubscription(h);
         const child = yield* h.cli.nextSpawn;
         yield* h.settings.updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } });
+        yield* session.send(say("u1", "push it"));
         assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "consent-required" });
         assert.isTrue(child.exited);
         assert.strictEqual(yield* h.cli.pendingTurns, 0);
@@ -857,45 +813,15 @@ describe("warm Claude front model", () => {
     ),
   );
 
-  it.effect("a revocation waits for the delegate check that already read settings", () =>
-    subscription((h) =>
-      Effect.gen(function* () {
-        const session = yield* openSubscription(h);
-        yield* session.send(say("u1", "push it"));
-        const turn = yield* h.cli.nextTurn;
-        turn.child.write(claudeFrames.text("Pushing. <send/>"));
-        yield* session.next;
-        h.gate.arm();
-        turn.child.write(claudeFrames.result());
-        yield* h.gate.entered;
-        const revoke = yield* h.settings
-          .updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } })
-          .pipe(Effect.forkScoped);
-        yield* Effect.yieldNow;
-        assert.isUndefined(
-          revoke.pollUnsafe(),
-          "the revocation lands after the check, not inside it",
-        );
-        yield* h.gate.release;
-        assert.deepStrictEqual(yield* session.next, verbatim("u1"));
-        yield* Fiber.join(revoke);
-        const rest = [yield* session.next, yield* session.next];
-        assert.deepStrictEqual(rest.at(-1), { type: "closed", reason: "consent-required" });
-      }),
-    ),
-  );
-
-  it.effect("a token rotated on the same origin restarts the CLI before the next turn", () => {
-    const writeGateway = (homePath: string, token: string) =>
+  it.effect("a rotated sign-in token restarts the CLI before the next turn", () => {
+    const writeToken = (homePath: string, token: string) =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         yield* fileSystem
           .writeFileString(
             path.join(homePath, "settings.json"),
-            JSON.stringify({
-              env: { ANTHROPIC_BASE_URL: "https://gateway.test", ANTHROPIC_AUTH_TOKEN: token },
-            }),
+            JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: token } }),
           )
           .pipe(Effect.orDie);
       });
@@ -905,28 +831,18 @@ describe("warm Claude front model", () => {
           const session = yield* openSubscription(h);
           yield* session.send(say("u1", "status"));
           const first = yield* h.cli.nextTurn;
-          assert.strictEqual(first.child.options.env.ANTHROPIC_AUTH_TOKEN, "first-token");
+          assert.strictEqual(first.child.options.env.CLAUDE_CODE_OAUTH_TOKEN, "first-token");
           answer(first, "Fine.");
           yield* session.next;
           yield* session.next;
 
-          yield* writeGateway(h.homePath, "second-token");
+          yield* writeToken(h.homePath, "second-token");
           yield* session.send(say("u2", "and now"));
           const second = yield* h.cli.nextTurn;
           assert.isTrue(first.child.exited);
-          assert.strictEqual(second.child.options.env.ANTHROPIC_AUTH_TOKEN, "second-token");
+          assert.strictEqual(second.child.options.env.CLAUDE_CODE_OAUTH_TOKEN, "second-token");
         }),
-      {
-        settings: { voiceFrontModelConsent: { "https://gateway.test": true } },
-        snapshot: {
-          auth: {
-            status: "authenticated",
-            type: "customEndpoint",
-            endpoint: "https://gateway.test",
-          },
-        },
-        before: (homePath) => writeGateway(homePath, "first-token"),
-      },
+      { before: (homePath) => writeToken(homePath, "first-token") },
     );
   });
 

@@ -22,13 +22,8 @@ export class FrontModelError extends Schema.TaggedError<FrontModelError>()("Fron
 /** A provider instance's own model as a voice front model, on the user's sign-in. */
 export interface ProviderFrontModel {
   readonly model: string; // checked against the instance's usage windows
-  /**
-   * Where this instance would send the user's words now, or why it cannot. `dispatch: false`
-   * skips what only a probe knows (version, models), for checks between and after dispatches.
-   */
-  authorize(input: {
-    readonly dispatch: boolean;
-  }): Effect.Effect<
+  /** Where this instance would send the user's words now, or why it cannot. */
+  authorize(): Effect.Effect<
     FrontModelRoute | { readonly unavailable: "not-configured" | "policy-blocked" }
   >;
 }
@@ -37,7 +32,7 @@ export interface ProviderFrontModel {
 export interface FrontModelRoute {
   readonly destination: string; // the origin the user's words go to
   readonly label: string;
-  readonly launch: string; // fingerprint of the launch environment; never shown
+  readonly launch: string; // the launch environment, credentials included; never shown or logged
   /** Closing the scope ends the session and waits for its process to exit. */
   open(input: {
     readonly threadId: ThreadId;

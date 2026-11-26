@@ -22,7 +22,7 @@ import * as Stream from "effect/Stream";
 
 import type { ClaudeAgentSdkQueryRunner } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { mergeClaudeProcessEnvironment } from "./ClaudeHome.ts";
-import { resolveClaudeFrontModelRoute } from "./ClaudeFrontModel.ts";
+import { claudeFrontModelEnv } from "./ClaudeFrontModel.ts";
 import {
   claudeFrames,
   type FakeClaudeCli,
@@ -62,7 +62,7 @@ const withCli = <A, E>(
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 const routeOf = (frontModel: ProviderFrontModel) =>
-  frontModel.authorize({ dispatch: true }).pipe(
+  frontModel.authorize().pipe(
     Effect.filterOrElse(
       (route): route is FrontModelRoute => "open" in route,
       (refused) => Effect.die(refused.unavailable),
@@ -70,9 +70,7 @@ const routeOf = (frontModel: ProviderFrontModel) =>
   );
 
 const refusalOf = (frontModel: ProviderFrontModel) =>
-  frontModel
-    .authorize({ dispatch: true })
-    .pipe(Effect.map((route) => ("open" in route ? "ok" : route.unavailable)));
+  frontModel.authorize().pipe(Effect.map((route) => ("open" in route ? "ok" : route.unavailable)));
 
 const openSession = (route: FrontModelRoute) => route.open({ threadId: THREAD, system: SYSTEM });
 
@@ -293,7 +291,7 @@ describe("Claude front model session", () => {
 
 describe("Claude front model eligibility", () => {
   it.effect(
-    "a managed MCP file, an old CLI, an unreported Haiku or a mismatched sign-in spawn nothing",
+    "a managed MCP file, an old CLI, an unreported Haiku or a non-subscription sign-in spawn nothing",
     () =>
       withCli(({ cli, stateDir, homePath }) =>
         Effect.gen(function* () {
@@ -312,12 +310,16 @@ describe("Claude front model eligibility", () => {
           // Haiku stays in the bundled catalog, but this instance's probe never reported it.
           assert.strictEqual(yield* refusal({ probedModels: [] }), "not-configured");
           assert.strictEqual(yield* refusal({ probedModels: undefined }), "not-configured");
-          assert.strictEqual(
-            yield* refusal({
-              snapshot: yield* snapshot({ auth: { status: "authenticated", type: "apiKey" } }),
-            }),
-            "not-configured",
-          );
+          for (const type of ["apiKey", "bedrock", "customEndpoint", undefined]) {
+            assert.strictEqual(
+              yield* refusal({
+                snapshot: yield* snapshot({
+                  auth: { status: "authenticated", ...(type === undefined ? {} : { type }) },
+                }),
+              }),
+              "not-configured",
+            );
+          }
           const managed = yield* refusal({}).pipe(
             Effect.provideServiceEffect(
               FileSystem.FileSystem,
@@ -337,14 +339,14 @@ describe("Claude front model eligibility", () => {
   );
 });
 
-describe("Claude front model route", () => {
-  const route = (
+describe("Claude front model spawn environment", () => {
+  const spawnEnv = (
     homePath: string,
     host: NodeJS.ProcessEnv,
     instance: Record<string, string> = {},
   ) =>
     mergeClaudeProcessEnvironment({ homePath }, instanceEnv(instance), host).pipe(
-      Effect.flatMap((env) => resolveClaudeFrontModelRoute({ homePath }, env)),
+      Effect.flatMap((env) => claudeFrontModelEnv({ homePath }, env)),
     );
   const withHome = <A, E>(
     test: (
@@ -359,80 +361,60 @@ describe("Claude front model route", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
   it.effect(
-    "a settings-only gateway is passed explicitly, and nothing else the hosts carried",
+    "a settings sign-in token is passed explicitly, and nothing else settings or hosts carried",
     () =>
       withHome((homePath) =>
         Effect.gen(function* () {
           yield* writeSettings(homePath, {
             env: {
+              CLAUDE_CODE_OAUTH_TOKEN: "settings-oauth",
               ANTHROPIC_BASE_URL: "https://gateway.test/v1",
               ANTHROPIC_AUTH_TOKEN: "gateway-token",
               CLAUDE_CODE_PLUGIN_DIRS: "/plugins/settings",
             },
           });
-          const gateway = yield* route(
+          const env = yield* spawnEnv(
             homePath,
             {
               PATH: "/usr/bin",
+              ANTHROPIC_API_KEY: "sk-ant",
+              ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+              CLAUDE_CODE_USE_BEDROCK: "1",
               CLAUDE_CODE_PLUGIN_DIRS: "/plugins/host",
               NODE_OPTIONS: "--require x",
             },
             { CLAUDE_CODE_PLUGIN_DIRS: "/plugins/instance", MY_TOOL_TOKEN: "t" },
           );
-          assert.strictEqual(gateway?.kind, "gateway");
-          assert.strictEqual(gateway?.destination, "https://gateway.test");
-          assert.strictEqual(gateway?.env.ANTHROPIC_BASE_URL, "https://gateway.test/v1");
-          assert.strictEqual(gateway?.env.ANTHROPIC_AUTH_TOKEN, "gateway-token");
-          assert.strictEqual(gateway?.env.CLAUDE_CONFIG_DIR, homePath);
-          for (const name of ["CLAUDE_CODE_PLUGIN_DIRS", "NODE_OPTIONS", "MY_TOOL_TOKEN"]) {
-            assert.notProperty(gateway?.env ?? {}, name);
+          assert.strictEqual(env.CLAUDE_CODE_OAUTH_TOKEN, "settings-oauth");
+          assert.strictEqual(env.CLAUDE_CONFIG_DIR, homePath);
+          assert.strictEqual(env.PATH, "/usr/bin");
+          for (const name of [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_PLUGIN_DIRS",
+            "NODE_OPTIONS",
+            "MY_TOOL_TOKEN",
+          ]) {
+            assert.notProperty(env, name);
           }
         }),
       ),
   );
 
-  it.effect("a subscription route carries no key, token or base URL, and homes stay apart", () =>
+  it.effect("homes stay apart, and a host sign-in token is kept without a settings one", () =>
     withHome((homePath) =>
       Effect.gen(function* () {
-        const subscription = yield* route(homePath, {
+        const env = yield* spawnEnv(homePath, {
           PATH: "/usr/bin",
-          ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+          CLAUDE_CODE_OAUTH_TOKEN: "host-oauth",
         });
-        assert.strictEqual(subscription?.kind, "subscription");
-        assert.strictEqual(subscription?.destination, "https://api.anthropic.com");
-        for (const name of ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
-          assert.notProperty(subscription?.env ?? {}, name);
-        }
-        const other = yield* route(`${homePath}/other`, { PATH: "/usr/bin" });
-        assert.notStrictEqual(other?.env.CLAUDE_CONFIG_DIR, subscription?.env.CLAUDE_CONFIG_DIR);
+        assert.strictEqual(env.CLAUDE_CODE_OAUTH_TOKEN, "host-oauth");
+        const other = yield* spawnEnv(`${homePath}/other`, { PATH: "/usr/bin" });
+        assert.notStrictEqual(other.CLAUDE_CONFIG_DIR, env.CLAUDE_CONFIG_DIR);
+        assert.notProperty(other, "CLAUDE_CODE_OAUTH_TOKEN");
       }),
     ),
-  );
-
-  it.effect(
-    "an API key or cloud selector next to a gateway, or a token for Anthropic, is refused",
-    () =>
-      withHome((homePath) =>
-        Effect.gen(function* () {
-          const host = { PATH: "/usr/bin" };
-          assert.isUndefined(yield* route(homePath, host, { ANTHROPIC_API_KEY: "sk-ant" }));
-          yield* writeSettings(homePath, { env: { ANTHROPIC_BASE_URL: "https://gateway.test" } });
-          assert.isDefined(yield* route(homePath, host));
-          assert.isUndefined(yield* route(homePath, { ...host, ANTHROPIC_API_KEY: "sk-ant" }));
-          assert.isUndefined(yield* route(homePath, host, { CLAUDE_CODE_USE_BEDROCK: "1" }));
-          yield* writeSettings(homePath, {
-            env: { ANTHROPIC_BASE_URL: "https://gateway.test", CLAUDE_CODE_USE_VERTEX: 1 },
-          });
-          assert.isUndefined(yield* route(homePath, host));
-          yield* writeSettings(homePath, {});
-          assert.isUndefined(
-            yield* route(homePath, {
-              ...host,
-              ANTHROPIC_BASE_URL: "https://api.anthropic.com",
-              ANTHROPIC_AUTH_TOKEN: "bearer",
-            }),
-          );
-        }),
-      ),
   );
 });

@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeCrypto from "node:crypto";
-
 import type { SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   type ClaudeSettings,
@@ -8,7 +5,6 @@ import {
   ProviderDriverKind,
   type ProviderInstanceId,
   ProviderSessionId,
-  type ServerProvider,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -36,7 +32,6 @@ import {
   ClaudeAgentSdkQueryRunner,
   type ClaudeAgentSdkQueryOptions,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import { withDeadline } from "../../textGeneration/textGeneratorDrivers.ts";
 import {
   claudeOverageAllowed,
   claudeRateLimitEventToUpdate,
@@ -47,11 +42,7 @@ import type { ClaudeModelCatalog } from "../ClaudeModelCatalog.ts";
 import type { ClaudeCapabilitiesProbe } from "../ClaudeProvider.ts";
 import { resolveClaudeSdkExecutablePath } from "./ClaudeExecutable.ts";
 import { hasClaudeManagedMcpConfig, makeClaudeEnvironment } from "./ClaudeHome.ts";
-import {
-  customClaudeApiEndpointHost,
-  readClaudeSettingsEnv,
-  readClaudeUserSettings,
-} from "./ClaudeSkills.ts";
+import { readClaudeUserSettings } from "./ClaudeSkills.ts";
 
 /** The first CLI recorded answering `/clear` with no API request; above `client_composed`'s 2.1.248. */
 const CLAUDE_FRONT_MODEL_MIN_VERSION = "2.1.304";
@@ -98,11 +89,6 @@ const PROCESS_VARIABLES = [
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_CODE_ENTRYPOINT",
 ] as const;
-const CLOUD_SELECTORS = [
-  "CLAUDE_CODE_USE_BEDROCK",
-  "CLAUDE_CODE_USE_VERTEX",
-  "CLAUDE_CODE_USE_FOUNDRY",
-] as const;
 const FIXED_VARIABLES = {
   ENABLE_CLAUDEAI_MCP_SERVERS: "false",
   CLAUDE_CODE_AUTO_CONNECT_IDE: "0",
@@ -110,74 +96,27 @@ const FIXED_VARIABLES = {
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 };
 
-const isSet = (value: string | undefined): value is string =>
-  value !== undefined && value.trim() !== "";
-const selects = (value: string | undefined) =>
-  isSet(value) && !/^(0|false|no|off)$/i.test(value.trim());
-
-export interface ClaudeFrontModelRouteEnv {
-  readonly kind: "subscription" | "gateway";
-  readonly destination: string;
-  readonly env: Readonly<Record<string, string>>;
-}
-
 /**
- * The one route the front model may take on this instance, with its whole spawn environment;
- * undefined for an API key, a cloud account or an Anthropic URL with a token, which bill
- * elsewhere. Settings `env` blocks win over the process, as they do for the CLI.
+ * The front model's whole spawn environment: process values only, plus a sign-in token from the
+ * user's settings `env`, which `settingSources: []` would otherwise drop.
  */
-export const resolveClaudeFrontModelRoute = Effect.fn("resolveClaudeFrontModelRoute")(function* (
+export const claudeFrontModelEnv = Effect.fn("claudeFrontModelEnv")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   processEnv: NodeJS.ProcessEnv,
 ) {
   const env = yield* makeClaudeEnvironment(config, processEnv);
-  // Credentials come from the user's settings; the base URL also from managed settings. The CLI
-  // applies managed settings itself, and the snapshot check refuses a route they would change.
-  const userEnv = (yield* readClaudeUserSettings(config, undefined, env))?.env;
-  const settingsEnv: Readonly<Record<string, unknown>> = {
-    ...(typeof userEnv === "object" && userEnv !== null ? userEnv : {}),
-    ...(yield* readClaudeSettingsEnv(config, undefined, env)),
-  };
-  const read = (name: string) => {
-    const value = settingsEnv[name] ?? env[name];
-    return typeof value === "string"
-      ? value
-      : typeof value === "number" || typeof value === "boolean"
-        ? String(value)
-        : undefined;
-  };
-  if (isSet(read("ANTHROPIC_API_KEY")) || CLOUD_SELECTORS.some((name) => selects(read(name)))) {
-    return undefined;
-  }
-  const base: Record<string, string> = { ...FIXED_VARIABLES };
+  const spawn: Record<string, string> = { ...FIXED_VARIABLES };
   for (const name of PROCESS_VARIABLES) {
     const value = env[name];
-    if (value !== undefined) base[name] = value;
+    if (value !== undefined) spawn[name] = value;
   }
-  const baseUrl = read("ANTHROPIC_BASE_URL")?.trim();
-  const token = read("ANTHROPIC_AUTH_TOKEN");
-  if (baseUrl !== undefined && customClaudeApiEndpointHost(baseUrl) !== undefined) {
-    const headers = read("ANTHROPIC_CUSTOM_HEADERS");
-    const gateway: ClaudeFrontModelRouteEnv = {
-      kind: "gateway",
-      destination: new URL(baseUrl).origin,
-      env: {
-        ...base,
-        ANTHROPIC_BASE_URL: baseUrl,
-        ...(isSet(token) ? { ANTHROPIC_AUTH_TOKEN: token } : {}),
-        ...(isSet(headers) ? { ANTHROPIC_CUSTOM_HEADERS: headers } : {}),
-      },
-    };
-    return gateway;
-  }
-  if (isSet(token)) return undefined;
-  const oauth = read("CLAUDE_CODE_OAUTH_TOKEN");
-  const subscription: ClaudeFrontModelRouteEnv = {
-    kind: "subscription",
-    destination: ANTHROPIC_ORIGIN,
-    env: { ...base, ...(isSet(oauth) ? { CLAUDE_CODE_OAUTH_TOKEN: oauth } : {}) },
-  };
-  return subscription;
+  const userEnv = (yield* readClaudeUserSettings(config, undefined, env))?.env;
+  const oauth =
+    (typeof userEnv === "object" && userEnv !== null && "CLAUDE_CODE_OAUTH_TOKEN" in userEnv
+      ? userEnv.CLAUDE_CODE_OAUTH_TOKEN
+      : undefined) ?? env.CLAUDE_CODE_OAUTH_TOKEN;
+  if (typeof oauth === "string" && oauth.trim() !== "") spawn.CLAUDE_CODE_OAUTH_TOKEN = oauth;
+  return spawn;
 });
 
 /** The isolated query: no setting sources, tools, MCP servers, hooks, memory or persistence. */
@@ -208,9 +147,6 @@ const claudeFrontModelOptions = (input: {
   effort: "low",
 });
 
-const launchFingerprint = (parts: unknown) =>
-  NodeCrypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
-
 // Claude Code reports Haiku by alias or full id; either proves this route serves it.
 const reportsModel = (reported: ClaudeCapabilitiesProbe["models"], ids: ReadonlyArray<string>) => {
   const wanted = new Set(ids.map((id) => id.toLowerCase()));
@@ -226,12 +162,8 @@ const reportsModel = (reported: ClaudeCapabilitiesProbe["models"], ids: Readonly
   );
 };
 
-// A subscription route needs a subscription sign-in; a gateway, the snapshot's own endpoint.
-const snapshotAgrees = (snapshot: ServerProvider, route: ClaudeFrontModelRouteEnv) =>
-  route.kind === "gateway"
-    ? snapshot.auth.type === "customEndpoint" && snapshot.auth.endpoint === route.destination
-    : snapshot.auth.type !== undefined &&
-      !["apiKey", "bedrock", "customEndpoint"].includes(snapshot.auth.type);
+// Keys, cloud accounts and custom endpoints bill an API account, not the subscription.
+const METERED_AUTH: ReadonlySet<string> = new Set(["apiKey", "bedrock", "customEndpoint"]);
 
 const AUTH_ERRORS: ReadonlySet<string> = new Set([
   "authentication_failed",
@@ -306,7 +238,7 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
     }),
   );
 
-  const runnable = Effect.fnUntraced(function* (route: ClaudeFrontModelRouteEnv) {
+  const runnable = Effect.gen(function* () {
     const snapshot = yield* input.snapshot.getSnapshot;
     const { ids } = yield* resolveModel;
     return (
@@ -315,7 +247,8 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
       compareSemverVersions(snapshot.version, CLAUDE_FRONT_MODEL_MIN_VERSION) >= 0 &&
       !(snapshot.updateRequiredModels ?? []).some(({ slug }) => slug === FRONT_MODEL_SLUG) &&
       reportsModel(yield* input.probedModels, ids) &&
-      snapshotAgrees(snapshot, route)
+      snapshot.auth.type !== undefined &&
+      !METERED_AUTH.has(snapshot.auth.type)
     );
   });
 
@@ -331,14 +264,14 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
   });
 
   const openSession = Effect.fnUntraced(function* (
-    routeEnv: ClaudeFrontModelRouteEnv,
+    env: Readonly<Record<string, string>>,
     threadId: ThreadId,
     system: string,
   ) {
     yield* fileSystem.makeDirectory(cwd, { recursive: true }).pipe(Effect.mapError(failedError));
     const { apiModelId } = yield* resolveModel;
     const sessionId = yield* runner.allocateSessionId.pipe(Effect.mapError(failedError));
-    const executable = yield* resolveClaudeSdkExecutablePath(input.config.binaryPath, routeEnv.env);
+    const executable = yield* resolveClaudeSdkExecutablePath(input.config.binaryPath, env);
     const processScope = yield* Scope.fork(instanceScope);
     yield* Effect.addFinalizer(() => Scope.close(processScope, Exit.void));
     const session = yield* runner
@@ -350,7 +283,7 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
           system,
           sessionId,
           cwd,
-          env: routeEnv.env,
+          env,
           executable,
         }),
         privatePayloads: true,
@@ -447,7 +380,7 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
           );
           return Stream.fromEffectRepeat(pullText);
         }),
-      ).pipe(withDeadline);
+      );
 
     return { turn, reusable: () => reusable } satisfies ProviderFrontModelSession;
   });
@@ -455,19 +388,17 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
   const frontModel: ProviderFrontModel = {
     model: FRONT_MODEL_SLUG,
     authorize: Effect.fn("ClaudeFrontModel.authorize")(
-      function* ({ dispatch }) {
+      function* () {
         // Claude loads managed-mcp.json in place of all other MCP config and refuses strict mode.
         if (yield* hasClaudeManagedMcpConfig()) return { unavailable: "policy-blocked" } as const;
-        const routeEnv = yield* resolveClaudeFrontModelRoute(input.config, input.processEnv);
-        if (routeEnv === undefined) return { unavailable: "not-configured" } as const;
-        if (dispatch && !(yield* runnable(routeEnv))) {
-          return { unavailable: "not-configured" } as const;
-        }
+        if (!(yield* runnable)) return { unavailable: "not-configured" } as const;
+        const env = yield* claudeFrontModelEnv(input.config, input.processEnv);
         return {
-          destination: routeEnv.destination,
-          label: `${input.displayName ?? "Claude"} (${new URL(routeEnv.destination).host})`,
-          launch: launchFingerprint([input.config.binaryPath, Object.entries(routeEnv.env).sort()]),
-          open: ({ threadId, system }) => openSession(routeEnv, threadId, system),
+          destination: ANTHROPIC_ORIGIN,
+          label: `${input.displayName ?? "Claude"} (${new URL(ANTHROPIC_ORIGIN).host})`,
+          // Neither a path nor an environment value can hold NUL, so this key is unambiguous.
+          launch: [input.config.binaryPath, ...Object.entries(env).sort().flat()].join("\0"),
+          open: ({ threadId, system }) => openSession(env, threadId, system),
         } satisfies FrontModelRoute;
       },
       Effect.provideService(FileSystem.FileSystem, fileSystem),
