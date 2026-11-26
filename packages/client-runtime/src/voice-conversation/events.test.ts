@@ -112,7 +112,7 @@ describe("thread events for voice", () => {
     ]);
   });
 
-  it("reports failed, interrupted and cancelled runs that left the queue, even inside one update", () => {
+  it("reports failed runs, and interrupted and cancelled runs that left the queue, even inside one update", () => {
     const t = fixtureThread();
     const live = baseline([
       ...t.run("preparing", "preparing"),
@@ -124,6 +124,7 @@ describe("thread events for voice", () => {
       ...t.run("queued-removed", "queued"),
       ...t.run("queued-failed", "queued"),
       ...t.run("queued-stopped", "queued"),
+      ...t.run("queued-start-failed", "queued"),
     ]);
     expect(
       live.step([
@@ -139,6 +140,11 @@ describe("thread events for voice", () => {
         ...t.run("queued-stopped", "interrupted"),
         ...t.run("brief", "running"),
         ...t.run("brief", "interrupted"),
+        // A start failure leaves startedAt null.
+        ...t.run("queued-start-failed", "starting"),
+        ...t.run("queued-start-failed", "failed"),
+        ...t.run("fresh-failed", "preparing"),
+        ...t.run("fresh-failed", "failed"),
       ]),
     ).toEqual([
       { kind: "run-ended", runId: "preparing", status: "interrupted" },
@@ -146,8 +152,11 @@ describe("thread events for voice", () => {
       { kind: "run-ended", runId: "failed", status: "failed" },
       { kind: "run-ended", runId: "stopped", status: "interrupted" },
       { kind: "run-ended", runId: "cancelled", status: "cancelled" },
+      { kind: "run-ended", runId: "queued-failed", status: "failed" },
       { kind: "run-ended", runId: "queued-stopped", status: "interrupted" },
+      { kind: "run-ended", runId: "queued-start-failed", status: "failed" },
       { kind: "run-ended", runId: "brief", status: "interrupted" },
+      { kind: "run-ended", runId: "fresh-failed", status: "failed" },
     ]);
   });
 

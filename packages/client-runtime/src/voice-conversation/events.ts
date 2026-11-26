@@ -241,11 +241,12 @@ export function createThreadEventReducer(): ThreadEventReducer {
           if (!inPlay(run.id)) continue;
           const old = runs.get(run.id);
           // A queued message removed is not a stopped run; one that started, or was seen preparing or starting, is.
+          // A start failure leaves startedAt null, so a failure always counts.
           const dequeued = run.startedAt !== null || (old !== undefined && old.status !== "queued");
           if (run.status === "completed") ended.push(...answers(after, run.id));
           else if (
-            dequeued &&
-            (run.status === "failed" || run.status === "interrupted" || run.status === "cancelled")
+            run.status === "failed" ||
+            (dequeued && (run.status === "interrupted" || run.status === "cancelled"))
           ) {
             ended.push({ kind: "run-ended", runId: run.id, status: run.status });
           }
