@@ -50,9 +50,15 @@ export {
 } from "./speech.ts";
 export {
   createThreadEventReducer,
+  type PendingRequestKinds,
   requestAnnouncement,
   runAnswerItems,
   type ThreadEventReducer,
   type ThreadMoment,
   type VoiceThreadEvent,
 } from "./events.ts";
+export {
+  buildThreadStateBlock,
+  STATE_BLOCK_MAX_CHARS,
+  type ThreadStateInput,
+} from "./stateBlock.ts";
