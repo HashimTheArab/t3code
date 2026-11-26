@@ -158,15 +158,13 @@ const providerInstanceRuntime = (
       return { unavailable: "not-configured" } as const;
     }
     const route = yield* frontModel.authorize();
+    if (!("open" in route) || !start) return route;
     // After the route, so a refusal the user must act on is not hidden by a direct-relay fallback.
-    if (
-      "open" in route &&
-      start &&
-      exhaustedUsageWindow(snapshot, yield* Clock.currentTimeMillis, frontModel.model)
-    ) {
-      return { unavailable: "usage-limit" } as const;
-    }
-    return route;
+    // Read again: the route's own checks can take long enough for a turn to spend the window.
+    const current = yield* instance.snapshot.getSnapshot;
+    return exhaustedUsageWindow(current, yield* Clock.currentTimeMillis, frontModel.model)
+      ? ({ unavailable: "usage-limit" } as const)
+      : route;
   }),
   open: (grant, system, recheck, threadId) =>
     grant.open({ threadId, system }).pipe(

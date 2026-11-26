@@ -20,6 +20,57 @@ export class FrontModelError extends Schema.TaggedError<FrontModelError>()("Fron
   status: Schema.optional(Schema.Number),
 }) {}
 
+// What a front-model CLI needs to start, sign in and reach the network. Nothing here configures it.
+const FRONT_MODEL_PROCESS_VARIABLES = [
+  "PATH",
+  // Travels with PATH, or a same-named `mise x` wrapper resolves itself and loops (os-jank.ts).
+  "__MISE_DIFF",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "XDG_RUNTIME_DIR",
+  "SystemRoot",
+  "windir",
+  "ComSpec",
+  "PATHEXT",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "ProgramData",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+] as const;
+
+/** The defined values of those variables and of `extra`, and nothing else from `env`. */
+export const pickFrontModelProcessEnv = (
+  env: NodeJS.ProcessEnv,
+  extra: ReadonlyArray<string> = [],
+): Record<string, string> => {
+  const picked: Record<string, string> = {};
+  for (const name of [...FRONT_MODEL_PROCESS_VARIABLES, ...extra]) {
+    const value = env[name];
+    if (value !== undefined) picked[name] = value;
+  }
+  return picked;
+};
+
 /** A provider instance's own model as a voice front model, on the user's sign-in. */
 export interface ProviderFrontModel {
   readonly model: string; // the slug usage windows are matched against

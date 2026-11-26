@@ -8,6 +8,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import {
+  pickFrontModelProcessEnv,
   FrontModelError,
   type FrontModelRoute,
   type ProviderFrontModel,
@@ -55,40 +56,7 @@ const FRONT_MODEL_SLUG =
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[ProviderDriverKind.make("claudeAgent")] ??
   "claude-haiku-5-5";
 
-// What the CLI needs to start, sign in and reach the network. Nothing here configures Claude.
-const PROCESS_VARIABLES = [
-  "PATH",
-  "HOME",
-  "USER",
-  "LOGNAME",
-  "SHELL",
-  "TMPDIR",
-  "TMP",
-  "TEMP",
-  "LANG",
-  "LC_ALL",
-  "LC_CTYPE",
-  "TZ",
-  "XDG_RUNTIME_DIR",
-  "SystemRoot",
-  "windir",
-  "ComSpec",
-  "PATHEXT",
-  "APPDATA",
-  "LOCALAPPDATA",
-  "USERPROFILE",
-  "HOMEDRIVE",
-  "HOMEPATH",
-  "ProgramData",
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "no_proxy",
-  "NODE_EXTRA_CA_CERTS",
-  "SSL_CERT_FILE",
-  "SSL_CERT_DIR",
+const CLAUDE_PROCESS_VARIABLES = [
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_SECURESTORAGE_CONFIG_DIR",
   "CLAUDE_CODE_ENTRYPOINT",
@@ -115,11 +83,10 @@ export const claudeFrontModelEnv = Effect.fn("claudeFrontModelEnv")(function* (
   for (const dir of [env.CLAUDE_CONFIG_DIR, env.CLAUDE_SECURESTORAGE_CONFIG_DIR]) {
     if (dir?.trim() && !path.isAbsolute(dir)) return undefined;
   }
-  const spawn: Record<string, string> = { ...FIXED_VARIABLES };
-  for (const name of PROCESS_VARIABLES) {
-    const value = env[name];
-    if (value !== undefined) spawn[name] = value;
-  }
+  const spawn: Record<string, string> = {
+    ...FIXED_VARIABLES,
+    ...pickFrontModelProcessEnv(env, CLAUDE_PROCESS_VARIABLES),
+  };
   const userEnv = (yield* readClaudeUserSettings(config, undefined, env))?.env;
   const oauth =
     (typeof userEnv === "object" && userEnv !== null && "CLAUDE_CODE_OAUTH_TOKEN" in userEnv

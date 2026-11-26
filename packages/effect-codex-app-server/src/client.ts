@@ -25,12 +25,19 @@ export interface CodexAppServerClientOptions {
   readonly logger?: (
     event: CodexProtocol.CodexAppServerProtocolLogEvent,
   ) => Effect.Effect<void, never>;
+  /** Sees every server notification and request before its payload is decoded. */
+  readonly onServerMessage?: (
+    message:
+      | CodexProtocol.CodexAppServerIncomingNotification
+      | CodexProtocol.CodexAppServerIncomingRequest,
+  ) => Effect.Effect<void>;
 }
 
 interface CodexAppServerClientRaw {
   readonly notifications: CodexProtocol.CodexAppServerPatchedProtocol["incomingNotifications"];
   readonly requests: CodexProtocol.CodexAppServerPatchedProtocol["incomingRequests"];
   readonly request: CodexProtocol.CodexAppServerPatchedProtocol["request"];
+  readonly send: CodexProtocol.CodexAppServerPatchedProtocol["send"];
   readonly notify: CodexProtocol.CodexAppServerPatchedProtocol["notify"];
   readonly respond: CodexProtocol.CodexAppServerPatchedProtocol["respond"];
   readonly respondError: CodexProtocol.CodexAppServerPatchedProtocol["respondError"];
@@ -177,7 +184,14 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
     );
   };
 
+  const observe = options.onServerMessage ?? (() => Effect.void);
+
   const dispatchNotification = (
+    notification: CodexProtocol.CodexAppServerIncomingNotification,
+  ): Effect.Effect<void, never> =>
+    observe(notification).pipe(Effect.andThen(decodeAndDispatch(notification)));
+
+  const decodeAndDispatch = (
     notification: CodexProtocol.CodexAppServerIncomingNotification,
   ): Effect.Effect<void, never> => {
     const schema =
@@ -204,6 +218,11 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
   };
 
   const dispatchRequest = (
+    request: CodexProtocol.CodexAppServerIncomingRequest,
+  ): Effect.Effect<unknown, CodexError.CodexAppServerError> =>
+    observe(request).pipe(Effect.andThen(handleRequest(request)));
+
+  const handleRequest = (
     request: CodexProtocol.CodexAppServerIncomingRequest,
   ): Effect.Effect<unknown, CodexError.CodexAppServerError> => {
     if (request.method in CodexRpc.SERVER_REQUEST_PARAMS) {
@@ -264,6 +283,7 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
       notifications: transport.incomingNotifications,
       requests: transport.incomingRequests,
       request: transport.request,
+      send: transport.send,
       notify: transport.notify,
       respond: transport.respond,
       respondError: transport.respondError,
