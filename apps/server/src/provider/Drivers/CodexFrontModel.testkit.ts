@@ -77,6 +77,7 @@ export const makeFakeCodexAppServer = Effect.fn("test.makeFakeCodexAppServer")(f
   const turns = yield* Queue.unbounded<FakeCodexTurn>();
   const heldThreadStarts = yield* Queue.unbounded<() => void>();
   let threads = 0;
+  const mcpRuntime = new Map<string, ReadonlyArray<{ name: string; runtimeStatus: string }>>();
 
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
@@ -142,10 +143,16 @@ export const makeFakeCodexAppServer = Effect.fn("test.makeFakeCodexAppServer")(f
             const answer = () => {
               // Codex starts every configured server the thread's config does not disable.
               const disabled = (start.config as Json | undefined)?.mcp_servers as Json | undefined;
-              for (const name of Object.keys((app.userConfig.mcp_servers as Json) ?? {})) {
-                if ((disabled?.[name] as Json | undefined)?.enabled !== false)
-                  child.notify("mcpServer/startupStatus/updated", { name, status: "starting" });
-              }
+              mcpRuntime.set(
+                threadId,
+                Object.keys((app.userConfig.mcp_servers as Json) ?? {}).map((name) => ({
+                  name,
+                  runtimeStatus:
+                    (disabled?.[name] as Json | undefined)?.enabled === false
+                      ? "disabled"
+                      : "starting",
+                })),
+              );
               child.threads.push(threadId);
               respond(id, {
                 thread: { id: threadId, ephemeral: start.ephemeral, turns: [] },
@@ -163,6 +170,16 @@ export const makeFakeCodexAppServer = Effect.fn("test.makeFakeCodexAppServer")(f
             if (app.holdThreadStarts) Queue.offerUnsafe(heldThreadStarts, answer);
             else answer();
             return;
+          }
+          case "mcpServerStatus/list": {
+            const { threadId, cursor } = params as Json;
+            const servers = mcpRuntime.get(String(threadId)) ?? [];
+            // One server per page, so a reader that stops at the first page misses the rest.
+            const index = typeof cursor === "string" ? Number(cursor) : 0;
+            return respond(id, {
+              data: servers.slice(index, index + 1),
+              nextCursor: index + 1 < servers.length ? String(index + 1) : null,
+            });
           }
           case "thread/unsubscribe": {
             respond(id, { status: "unsubscribed" });
@@ -189,6 +206,15 @@ export const makeFakeCodexAppServer = Effect.fn("test.makeFakeCodexAppServer")(f
                 child.notify("turn/completed", on({ turn: { id: turnId, items: [], ...result } })),
             };
             if (!app.holdTurnStarts) answer();
+            // Recorded replays report a server's startup only after the turn is sent.
+            for (const { name, runtimeStatus } of mcpRuntime.get(threadId) ?? []) {
+              if (runtimeStatus !== "disabled")
+                child.notify("mcpServer/startupStatus/updated", {
+                  threadId,
+                  name,
+                  status: "starting",
+                });
+            }
             Queue.offerUnsafe(turns, turn);
             return;
           }

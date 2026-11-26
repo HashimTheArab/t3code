@@ -195,7 +195,6 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
   // Retiring the instance closes this scope, and with it every app-server it started.
   const instanceScope = yield* Effect.scope;
   const cwd = path.join(input.stateDir, "voice-front");
-  const catalog = path.join(cwd, "codex-models.json");
   const env = codexFrontModelEnv(input);
   const failedError = () => new FrontModelError({ reason: "failed" });
   // A route or isolation that does not read back as pinned; Retry cannot fix it.
@@ -203,16 +202,20 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
 
   const openSession = Effect.fnUntraced(
     function* (system: string) {
-      yield* fileSystem.makeDirectory(cwd, { recursive: true }).pipe(Effect.mapError(failedError));
-      const staged = `${catalog}.${yield* DateTime.now.pipe(Effect.map(DateTime.toEpochMillis))}`;
-      yield* encodeJson(lunaCatalog(system)).pipe(
-        Effect.flatMap((text) => fileSystem.writeFileString(staged, text)),
-        Effect.andThen(fileSystem.rename(staged, catalog)),
-        Effect.mapError(failedError),
-      );
-
       const processScope = yield* Scope.fork(instanceScope);
       yield* Effect.addFinalizer(() => Scope.close(processScope, Exit.void));
+      // The app-server's own catalog, removed once it has exited.
+      const catalog = yield* fileSystem.makeDirectory(cwd, { recursive: true }).pipe(
+        Effect.andThen(fileSystem.makeTempDirectoryScoped({ directory: cwd, prefix: "session-" })),
+        Scope.provide(processScope),
+        Effect.map((directory) => path.join(directory, "codex-models.json")),
+        Effect.tap((file) =>
+          encodeJson(lunaCatalog(system)).pipe(
+            Effect.flatMap((text) => fileSystem.writeFileString(file, text)),
+          ),
+        ),
+        Effect.mapError(failedError),
+      );
       let clean = true;
       let tripped = false;
       const trip = Effect.sync(() => {
@@ -266,7 +269,6 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
       const rpc = (method: string, params: unknown) =>
         client.raw.request(method, params).pipe(Effect.mapError(failedError));
 
-      // A server that starts anyway, added since this read, trips the session.
       const startThread = Effect.gen(function* () {
         const config = at(yield* rpc("config/read", { cwd }), "config");
         const pinned = pins(catalog).every(
@@ -298,6 +300,23 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
           at(started, "approvalPolicy") === "never" &&
           at(started, "cwd") === cwd;
         if (!isolated) return yield* unverified();
+        // A server added since that read has already started, and Codex can report it only after
+        // a turn is sent; the thread's own MCP runtime must read back all disabled first.
+        let cursor: unknown = null;
+        do {
+          const page = yield* rpc("mcpServerStatus/list", {
+            threadId,
+            detail: "toolsAndAuthOnly",
+            cursor,
+          });
+          const listed = at(page, "data");
+          if (
+            !Array.isArray(listed) ||
+            listed.some((server) => at(server, "runtimeStatus") !== "disabled")
+          )
+            return yield* unverified();
+          cursor = at(page, "nextCursor") ?? null;
+        } while (cursor !== null);
         return threadId;
       });
 
@@ -337,7 +356,6 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
             // Reused only once this turn ends clean.
             clean = false;
             const threadId = yield* Deferred.await(thread);
-            // An MCP server that started with this thread: no turn goes out on it.
             if (tripped) return yield* failedError();
             const turnScope = yield* Effect.scope;
             let handOff:
@@ -416,7 +434,7 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
       }),
   );
 
-  const launch = [input.binaryPath, ...Object.entries(env).sort().flat()].join("\0");
+  const spawned = [input.binaryPath, ...Object.entries(env).sort().flat()];
   const frontModel: ProviderFrontModel = {
     model: FRONT_MODEL_SLUG,
     authorize: () =>
@@ -434,8 +452,11 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
           return {
             destination: CHATGPT_ORIGIN,
             label: `${input.displayName ?? "Codex"} (${new URL(CHATGPT_ORIGIN).host})`,
-            // Neither a path nor an environment value can hold NUL, so this key is unambiguous.
-            launch,
+            // No part can hold NUL, so the key is unambiguous. The sign-in lives in auth.json, not
+            // the environment; that file's watch refreshes this snapshot.
+            launch: [...spawned, snapshot.auth.email ?? "", snapshot.auth.workspaceId ?? ""].join(
+              "\0",
+            ),
             open: ({ system }: { readonly threadId: ThreadId; readonly system: string }) =>
               openSession(system),
           } satisfies FrontModelRoute;

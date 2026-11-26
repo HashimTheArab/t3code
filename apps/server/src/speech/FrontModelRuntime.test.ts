@@ -1338,6 +1338,7 @@ interface CodexSubscription {
   readonly service: VoiceSession.VoiceSessionService["Service"];
   readonly settings: ServerSettings.ServerSettingsService["Service"];
   readonly app: FakeCodexAppServer;
+  readonly snapshot: Ref.Ref<ServerProvider>;
 }
 
 /** The real voice sessions, cascade engine, Codex front model and app-server client, over a fake app-server. */
@@ -1354,10 +1355,10 @@ const codexSubscription = <A, E>(
     const app = yield* makeFakeCodexAppServer();
     const fileSystem = yield* FileSystem.FileSystem;
     const stateDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-voice-state-" });
-    const { instance } = yield* makeTestCodexInstance({
-      stateDir,
-      snapshot: yield* Ref.make(readyCodexSnapshot(options.snapshot)),
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, app.spawner));
+    const snapshot = yield* Ref.make(readyCodexSnapshot(options.snapshot));
+    const { instance } = yield* makeTestCodexInstance({ stateDir, snapshot }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, app.spawner),
+    );
     const context = yield* Layer.build(
       layerVoice(
         ServerSettings.layerTest({
@@ -1381,6 +1382,7 @@ const codexSubscription = <A, E>(
       service: Context.get(context, VoiceSession.VoiceSessionService),
       settings: Context.get(context, ServerSettings.ServerSettingsService),
       app,
+      snapshot,
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
@@ -1484,6 +1486,32 @@ describe("warm Codex front model", () => {
           assert.strictEqual(yield* h.app.pendingTurns, 0);
         }),
       ),
+  );
+
+  it.effect("a sign-in to another account restarts the app-server before the next turn", () =>
+    codexSubscription((h) =>
+      Effect.gen(function* () {
+        const session = yield* open(h, [], { runtime: CODEX_SUBSCRIPTION });
+        yield* session.send(say("u1", "status"));
+        finalAnswer(yield* h.app.nextTurn, "m1", "Fine.");
+        yield* session.next;
+        yield* session.next;
+
+        // What the auth.json watch does after `codex login` to another account.
+        yield* Ref.update(h.snapshot, (current) => ({
+          ...current,
+          auth: { status: "authenticated" as const, type: "chatgpt", email: "other@example.com" },
+        }));
+        yield* session.send(say("u2", "and now"));
+        const second = yield* h.app.nextTurn;
+        assert.isTrue(h.app.children[0]!.exited);
+        assert.strictEqual(second.child, h.app.children[1]);
+        assert.include(
+          second.child.requests.map(({ method }) => method),
+          "account/read",
+        );
+      }),
+    ),
   );
 
   it.effect("a Codex instance without Luna or consent, or another driver, starts nothing", () =>

@@ -94,6 +94,13 @@ const failureOf = (exit: Exit.Exit<unknown, FrontModelError>) =>
 const methods = (app: FakeCodexAppServer) =>
   app.children.flatMap((child) => child.requests.map(({ method }) => method));
 
+const catalogOf = (child: FakeCodexAppServer["children"][number]) =>
+  JSON.parse(
+    child.args
+      .find((arg) => arg.startsWith("model_catalog_json="))!
+      .slice("model_catalog_json=".length),
+  ) as string;
+
 describe("Codex front model session", () => {
   it.effect(
     "one app-server serves several turns, each on a fresh read-only thread with no tools or MCP",
@@ -103,7 +110,9 @@ describe("Codex front model session", () => {
           Effect.gen(function* () {
             const session = yield* openSession(frontModel);
             const child = app.children[0]!;
-            const catalog = `${cwd}/codex-models.json`;
+            const path = yield* Path.Path;
+            const catalog = catalogOf(child);
+            assert.strictEqual(path.dirname(path.dirname(catalog)), cwd);
             // No user launch args: the instance's own and T3CODE_CODEX_LAUNCH_ARGS are never read.
             assert.deepStrictEqual(child.args, codexFrontModelArgs(catalog));
             assert.notInclude(child.args.join(" "), "--enable");
@@ -112,6 +121,7 @@ describe("Codex front model session", () => {
             assert.deepStrictEqual(child.env, {
               PATH: "/usr/bin",
               HOME: "/home/me",
+              __MISE_DIFF: "mise-diff",
               CODEX_HOME: "/home/me/.codex-work",
               CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "T3 Code",
             });
@@ -157,19 +167,32 @@ describe("Codex front model session", () => {
             }
             assert.strictEqual(app.children.length, 1);
             // Each finished thread is unsubscribed before the next one starts.
-            assert.deepStrictEqual(methods(app).slice(4, 9), [
+            assert.deepStrictEqual(methods(app).slice(4, 13), [
+              "mcpServerStatus/list",
+              "mcpServerStatus/list",
               "turn/start",
               "thread/unsubscribe",
               "config/read",
               "thread/start",
+              "mcpServerStatus/list",
+              "mcpServerStatus/list",
               "turn/start",
             ]);
+            // Every page of each thread's MCP runtime is read before its turn.
+            assert.deepStrictEqual(
+              child.requests
+                .filter(({ method }) => method === "mcpServerStatus/list")
+                .map(({ params }) => (params as { cursor: unknown }).cursor),
+              [null, "1", null, "1"],
+            );
           }),
         {
           homePath: "/home/me/.codex-work",
           processEnv: {
             PATH: "/usr/bin",
             HOME: "/home/me",
+            // Paired with PATH so a same-named `mise x` wrapper does not resolve itself.
+            __MISE_DIFF: "mise-diff",
             OPENAI_API_KEY: "sk-secret",
             OPENAI_BASE_URL: "https://proxy.example",
             CODEX_API_KEY: "secret",
@@ -272,19 +295,29 @@ describe("Codex front model session", () => {
     }),
   );
 
-  it.effect("an MCP server added before thread/start fails the first turn before it is sent", () =>
-    withApp(({ app, frontModel }) =>
-      Effect.gen(function* () {
-        app.onThreadStart = () => {
-          app.userConfig = { mcp_servers: { late: { command: "x" } } };
-        };
-        const session = yield* openSession(frontModel);
-        const turn = yield* runTurn(session, "status");
-        assert.strictEqual(failureOf(yield* turn.done), "failed");
-        assert.notInclude(methods(app), "turn/start");
-        assert.isFalse(session.reusable());
-      }),
-    ),
+  it.effect(
+    "an MCP server added between config/read and thread/start refuses before any turn, though Codex reports it late",
+    () =>
+      withApp(
+        ({ app, frontModel }) =>
+          Effect.gen(function* () {
+            app.onThreadStart = () => {
+              app.userConfig = {
+                ...app.userConfig,
+                mcp_servers: { ...(app.userConfig.mcp_servers as object), late: { command: "x" } },
+              };
+            };
+            const exit = yield* openSession(frontModel).pipe(Effect.scoped, Effect.exit);
+            assert.strictEqual(failureOf(exit), "policy-blocked");
+            assert.notInclude(methods(app), "turn/start");
+            assert.isTrue(app.children[0]!.exited);
+          }),
+        {
+          app: (app) => {
+            app.userConfig = { model_provider: "openai", mcp_servers: { alpha: { command: "a" } } };
+          },
+        },
+      ),
   );
 
   it.effect(
@@ -449,6 +482,22 @@ describe("Codex front model session", () => {
     ),
   );
 
+  it.effect("each app-server reads its own catalog, removed when its session closes", () =>
+    withApp(({ app, frontModel }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const first = yield* Scope.make();
+        yield* openSession(frontModel).pipe(Scope.provide(first));
+        yield* openSession(frontModel);
+        const [one, two] = app.children.map(catalogOf);
+        assert.notStrictEqual(one, two);
+        yield* Scope.close(first, Exit.void);
+        assert.isFalse(yield* fileSystem.exists(one!));
+        assert.isTrue(yield* fileSystem.exists(two!));
+      }),
+    ),
+  );
+
   it.effect("closing the session waits for the app-server to exit", () =>
     withApp(({ app, frontModel }) =>
       Effect.gen(function* () {
@@ -463,6 +512,40 @@ describe("Codex front model session", () => {
 });
 
 describe("Codex front model eligibility", () => {
+  it.effect("a sign-in to another account gives a new launch, so F6 reopens the app-server", () =>
+    withApp(
+      ({ frontModel, snapshot }) =>
+        Effect.gen(function* () {
+          const before = yield* routeOf(frontModel);
+          yield* Ref.update(snapshot, (current) => ({ ...current }));
+          assert.strictEqual((yield* routeOf(frontModel)).launch, before.launch);
+          const signIns: ReadonlyArray<ServerProvider["auth"]> = [
+            { status: "authenticated", type: "chatgpt", email: "other@example.com" },
+            {
+              status: "authenticated",
+              type: "chatgpt",
+              email: "me@example.com",
+              workspaceId: "w2",
+            },
+          ];
+          for (const auth of signIns) {
+            yield* Ref.update(snapshot, (current) => ({ ...current, auth }));
+            assert.notStrictEqual((yield* routeOf(frontModel)).launch, before.launch, auth.email);
+          }
+        }),
+      {
+        snapshot: {
+          auth: {
+            status: "authenticated",
+            type: "chatgpt",
+            email: "me@example.com",
+            workspaceId: "w1",
+          },
+        },
+      },
+    ),
+  );
+
   it.effect(
     "only an unmanaged ChatGPT sign-in on 0.171.0 or later that lists Luna is offered",
     () =>
