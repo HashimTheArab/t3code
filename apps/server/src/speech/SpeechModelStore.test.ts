@@ -8,6 +8,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -166,6 +167,11 @@ it.effect("cleans only download partials on cancellation or restart", () =>
     const turn = h.stale.replace(/\.gguf$/, ".onnx");
     yield* h.fs.writeFile(turn, bytes);
     yield* h.fs.writeFile(`${turn}.0b6a3f0e-77c2-4d7e-9a51-3c1f0d2e4b6a.part`, bytes);
+    for (const extension of ["json", "safetensors"])
+      yield* h.fs.writeFile(
+        h.stale.replace(/gguf$/, `${extension}.0b6a3f0e-77c2-4d7e-9a51-3c1f0d2e4b6a.part`),
+        bytes,
+      );
     yield* h.openStore;
     expect((yield* h.fs.readDirectory(h.directory)).sort()).toEqual([
       "model.gguf",
@@ -223,4 +229,54 @@ it.effect("installs from a Hugging Face cache copy instead of downloading", () =
     expect(yield* store.linkedFrom(h.model)).toBe(cached);
     expect(h.requests).toHaveLength(0);
   }).pipe(Effect.scoped, Effect.provide(dependencies)),
+);
+
+it.effect("fetches the upstream path into the local filename", () =>
+  Effect.gen(function* () {
+    const h = yield* harness;
+    const model = { ...h.model, path: "nested/upstream.gguf" };
+    h.bodies.current = () => Stream.succeed(bytes);
+
+    expect(yield* h.store.download(model)).toBe(h.stale);
+    expect(h.requests.map((request) => request.url)).toEqual([
+      `https://huggingface.co/${model.id}/resolve/${model.revision}/nested/upstream.gguf`,
+    ]);
+    expect((yield* h.fs.readDirectory(h.directory)).sort()).toEqual([
+      "model.gguf",
+      "model.gguf.verified",
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(dependencies)),
+);
+
+it.effect("opens only a file its marker vouches for, and never writes a marker itself", () =>
+  Effect.gen(function* () {
+    const h = yield* harness;
+    h.bodies.current = () => Stream.succeed(bytes);
+    const drain = (opened: { readonly file: FileSystem.File; readonly size: number }) =>
+      opened.file.readAlloc(opened.size).pipe(Effect.map((chunk) => [...Option.getOrThrow(chunk)]));
+    // The stale same-size file has no marker: refused, and left for a download to verify.
+    expect(yield* h.store.openVerified(h.model).pipe(Effect.scoped)).toBeUndefined();
+    expect(yield* h.fs.exists(`${h.stale}.verified`)).toBe(false);
+
+    yield* h.store.download(h.model);
+    yield* Effect.gen(function* () {
+      const opened = yield* h.store.openVerified(h.model);
+      expect(opened?.size).toBe(bytes.length);
+      // Remove wins the race: the open handle still reads the verified bytes, nothing is re-marked.
+      yield* h.store.remove(h.model);
+      expect(yield* drain(opened!)).toEqual([...bytes]);
+    }).pipe(Effect.scoped);
+    expect(yield* h.fs.readDirectory(h.directory)).toEqual([]);
+    expect(yield* h.store.openVerified(h.model).pipe(Effect.scoped)).toBeUndefined();
+
+    yield* h.store.download(h.model);
+    yield* h.fs.remove(`${h.stale}.verified`);
+    expect(yield* h.store.openVerified(h.model).pipe(Effect.scoped)).toBeUndefined();
+    expect(yield* h.fs.exists(`${h.stale}.verified`)).toBe(false);
+
+    yield* h.store.download(h.model);
+    yield* h.fs.writeFile(h.stale, new Uint8Array(bytes.length));
+    yield* h.fs.utimes(h.stale, 0, 0);
+    expect(yield* h.store.openVerified(h.model).pipe(Effect.scoped)).toBeUndefined();
+  }).pipe(Effect.provide(dependencies)),
 );

@@ -1,5 +1,6 @@
-import { beforeEach, expect, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, vi } from "vite-plus/test";
 import { it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -10,12 +11,19 @@ import * as Result from "effect/Result";
 import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Stream from "effect/Stream";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { SPEECH_VOICES } from "./model.ts";
 import { listNativeSpeechGpuDevices } from "./native.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
+import { fixtureBytes, makeFakeHub } from "./SpeechModelStore.testkit.ts";
 import * as SpeechService from "./SpeechService.ts";
 import { SILERO_VAD } from "./silero.ts";
 import { SMART_TURN } from "./smartTurn.ts";
@@ -73,6 +81,9 @@ const readyModels = vi.hoisted(() => new Set(["test-model", "fallback-model"]));
 const modelDefinitions = vi.hoisted(() => [
   {
     id: "test-model",
+    revision: "a".repeat(40),
+    filename: "test.gguf",
+    sha256: "0".repeat(64),
     name: "test",
     description: "test",
     size: 4,
@@ -90,6 +101,9 @@ const modelDefinitions = vi.hoisted(() => [
   },
   {
     id: "fallback-model",
+    revision: "a".repeat(40),
+    filename: "fallback.gguf",
+    sha256: "0".repeat(64),
     name: "fallback",
     description: "fallback",
     size: 8,
@@ -103,6 +117,9 @@ const modelDefinitions = vi.hoisted(() => [
   },
   {
     id: "linked-model",
+    revision: "a".repeat(40),
+    filename: "linked.gguf",
+    sha256: "0".repeat(64),
     name: "linked",
     description: "linked",
     size: 2,
@@ -121,16 +138,26 @@ vi.mock("./native.ts", () => ({
   loadNativeTurn: loadTurn,
   listNativeSpeechGpuDevices: vi.fn(async () => [{ id: '["vulkan","gpu-1"]', name: "Test GPU" }]),
 }));
-vi.mock("./model.ts", () => ({
-  DEFAULT_SPEECH_MODEL_ID: "test-model",
-  SPEECH_MODELS: modelDefinitions,
-  getSpeechModel: (modelId: string) => modelDefinitions.find((model) => model.id === modelId),
-  effectiveSpeechLanguage: (model: { languages: string[] }, intent: string) =>
-    intent !== "auto" && model.languages.includes(intent) ? intent : "en",
-}));
-const download = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["download"]>(() =>
-  Effect.succeed("test.gguf"),
-);
+vi.mock("./model.ts", async (importOriginal) => {
+  const { SPEECH_VOICES } = await importOriginal<typeof import("./model.ts")>();
+  const { withFixtureFiles } = await import("./SpeechModelStore.testkit.ts");
+  const voices = SPEECH_VOICES.map(withFixtureFiles);
+  return {
+    DEFAULT_SPEECH_MODEL_ID: "test-model",
+    SPEECH_MODELS: modelDefinitions,
+    getSpeechModel: (modelId: string) => modelDefinitions.find((model) => model.id === modelId),
+    SPEECH_VOICES: voices,
+    getSpeechVoice: (voiceId: string) => voices.find((voice) => voice.id === voiceId),
+    effectiveSpeechLanguage: (model: { languages: string[] }, intent: string) =>
+      intent !== "auto" && model.languages.includes(intent) ? intent : "en",
+  };
+});
+const fetchFile: SpeechModelStore.SpeechModelStore["Service"]["download"] = (model) =>
+  Effect.sync(() => {
+    readyModels.add(model.id);
+    return "test.gguf";
+  });
+const download = vi.fn(fetchFile);
 const link = vi.fn<SpeechModelStore.SpeechModelStore["Service"]["link"]>(() => Effect.succeed([]));
 const store = Layer.succeed(
   SpeechModelStore.SpeechModelStore,
@@ -141,6 +168,13 @@ const store = Layer.succeed(
     download,
     link: (...args) => link(...args),
     linkedFrom: () => Effect.undefined,
+    // Only presence matters to the service; serving is covered with the real store.
+    openVerified: (model) =>
+      Effect.sync(() =>
+        readyModels.has(model.id)
+          ? { file: Object.create(null) as FileSystem.File, size: model.size }
+          : undefined,
+      ),
     remove: (model) =>
       Effect.sync(() => {
         readyModels.delete(model.id);
@@ -163,6 +197,7 @@ const afterSlotWait = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 
 beforeEach(() => {
   vi.clearAllMocks();
+  download.mockImplementation(fetchFile);
   loadNative.mockReset();
   loadTurn.mockReset().mockRejectedValue(new Error("unset"));
   native.finish.mockReset();
@@ -402,6 +437,38 @@ it.effect("keeps a detached download exclusive until the transfer finishes", () 
     expect(helperStartedDuringInstall).toBe(true);
     yield* speech.removeModel("test-model");
     expect(readyModels.has("test-model")).toBe(false);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("voice downloads and native speech never make each other busy", () =>
+  Effect.gen(function* () {
+    const speech = yield* SpeechService.SpeechService;
+    const voiceId = SPEECH_VOICES[0]!.id;
+    const started = yield* Deferred.make<void>();
+    download.mockImplementation((model, progress) =>
+      model.id === voiceId
+        ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+        : fetchFile(model, progress),
+    );
+    const request = yield* Effect.gen(function* () {
+      const stream = yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS);
+      expect(Result.isSuccess(yield* afterSlotWait(speech.removeModel(voiceId)))).toBe(true);
+      const request = yield* speech.downloadModel(voiceId).pipe(Effect.forkChild);
+      yield* Effect.raceFirst(Deferred.await(started), Fiber.join(request).pipe(Effect.asVoid));
+      expect(yield* stream.finish).toBe("hello");
+      return request;
+    }).pipe(Effect.scoped);
+    native.finish.mockResolvedValueOnce("again");
+    const dictated = yield* speech.startStream(DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS).pipe(
+      Effect.flatMap((stream) => stream.finish),
+      Effect.scoped,
+      Effect.result,
+    );
+    expect(dictated).toMatchObject({ _tag: "Success", success: "again" });
+    const removed = yield* Effect.result(speech.removeModel(voiceId));
+    expect(Result.isFailure(removed) && removed.failure).toMatchObject({ _tag: "SpeechBusyError" });
+    yield* speech.cancelDownload(voiceId);
+    expect(yield* Fiber.join(request)).toMatchObject({ cancelled: true });
   }).pipe(Effect.provide(layer)),
 );
 
@@ -777,6 +844,8 @@ it.effect("reports unsupported hosts without wrapping a synthetic cause", () =>
     const upload = vi.fn(() => Effect.succeed("uploaded"));
     const { status, failure, endpointing } = yield* Effect.gen(function* () {
       const speech = yield* SpeechService.SpeechService;
+      // Clients synthesize voices, so this host still downloads them.
+      yield* speech.downloadModel(SPEECH_VOICES[0]!.id);
       return {
         status: yield* speech.status,
         failure: yield* Effect.flip(speech.transcribe(pcm(), DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS)),
@@ -797,7 +866,9 @@ it.effect("reports unsupported hosts without wrapping a synthetic cause", () =>
       architecture: "arm64",
     });
     expect(endpointing).toBeUndefined();
-    expect(download).not.toHaveBeenCalled();
+    expect(download.mock.calls).toEqual(
+      SPEECH_VOICES[0]!.files.map((file) => [file, expect.any(Object)]),
+    );
     expect(upload).not.toHaveBeenCalled();
   }),
 );
@@ -1274,3 +1345,139 @@ it.effect("bounds a stalled Smart Turn download and waits 10 minutes before tryi
     expect(loadTurn).not.toHaveBeenCalled();
   }).pipe(Effect.provide(layer)),
 );
+
+describe("voices", () => {
+  const PINNED =
+    "https://huggingface.co/gradium/phonon-31m-en/resolve/8f7a37c94a4c58b04c8287300c53f11d2e208eae";
+  const voice = SPEECH_VOICES[0]!;
+  const [first, second] = voice.files as [(typeof voice.files)[0], (typeof voice.files)[0]];
+  // The real store over a temporary state directory; only Hugging Face is faked.
+  const voiceLayer = (hub: ReturnType<typeof makeFakeHub>) =>
+    SpeechService.layer.pipe(
+      Layer.provide(SpeechModelStore.layer.pipe(Layer.provide(hub.layer))),
+      Layer.provideMerge(ServerSettings.layerTest({ speechModelId: "test-model" })),
+      Layer.provideMerge(ServerConfig.layerTest("/tmp", { prefix: "speech-voices-" })),
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+  const modelFiles = Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const names = yield* fs.readDirectory(path.join(config.stateDir, "speech", "models"));
+    return names.sort();
+  });
+  const listedVoice = (speech: SpeechService.SpeechService["Service"]) =>
+    speech.models(false).pipe(Effect.map(({ voices }) => voices?.[0]));
+
+  it.effect("downloads every file from the pinned repository, then serves only those", () => {
+    const hub = makeFakeHub();
+    return Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      const held = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const bytes = fixtureBytes(second.path);
+      hub.bodies.set(
+        second.path,
+        Stream.concat(
+          Stream.succeed(bytes.subarray(0, 3)),
+          Stream.fromEffect(
+            Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          ).pipe(Stream.drain),
+        ).pipe(Stream.concat(Stream.succeed(bytes.subarray(3)))),
+      );
+      const request = yield* speech.downloadModel(voice.id).pipe(Effect.forkChild);
+      yield* Deferred.await(held);
+      expect(yield* listedVoice(speech)).toMatchObject({
+        state: "downloading",
+        downloaded: first.size + 3,
+      });
+      yield* Deferred.succeed(release, undefined);
+      const { voices } = yield* Fiber.join(request);
+      expect(voices).toEqual([
+        {
+          id: "gradium/phonon-31m-en",
+          name: voice.name,
+          description: voice.description,
+          languages: ["en"],
+          license: "Apache-2.0",
+          state: "installed",
+          files: voice.files.map(({ path, size, sha256 }) => ({ name: path, size, sha256 })),
+        },
+      ]);
+      expect(hub.requests).toEqual(
+        ["model.q8.gguf", "tokenizer.json", "config.json", "default-voice.safetensors"].map(
+          (path) => `${PINNED}/${path}`,
+        ),
+      );
+      for (const file of voice.files) {
+        const served = yield* speech.voiceFile(file.sha256).pipe(
+          Effect.flatMap((opened) => opened!.file.readAlloc(opened!.size)),
+          Effect.scoped,
+        );
+        expect([...Option.getOrThrow(served)]).toEqual([...fixtureBytes(file.path)]);
+      }
+      expect(yield* speech.voiceFile("f".repeat(64)).pipe(Effect.scoped)).toBeUndefined();
+      const selected = yield* Effect.result(speech.selectModel(voice.id));
+      expect(Result.isFailure(selected) && selected.failure).toMatchObject({
+        _tag: "SpeechModelNotFoundError",
+      });
+    }).pipe(Effect.provide(voiceLayer(hub)));
+  });
+
+  it.effect("fails the install when a file's verified marker cannot be written", () => {
+    const hub = makeFakeHub();
+    return Effect.gen(function* () {
+      const speech = yield* SpeechService.SpeechService;
+      const config = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      // A directory in the marker's place makes its write fail, like a full disk.
+      const marker = path.join(config.stateDir, "speech", "models", `${first.filename}.verified`);
+      yield* fs.makeDirectory(marker, { recursive: true });
+      const result = yield* Effect.result(speech.downloadModel(voice.id));
+      expect(result).toMatchObject({ _tag: "Failure", failure: { _tag: "SpeechOperationError" } });
+      expect(hub.requests).toEqual([`${PINNED}/${first.path}`]);
+      expect(yield* listedVoice(speech)).toMatchObject({ state: "downloadable" });
+    }).pipe(Effect.provide(voiceLayer(hub)));
+  });
+
+  it.effect.each(["mismatched bytes", "a short body", "cancellation"] as const)(
+    "keeps verified files after %s on a later file, and Remove frees them",
+    (failure) => {
+      const hub = makeFakeHub();
+      return Effect.gen(function* () {
+        const speech = yield* SpeechService.SpeechService;
+        const started = yield* Deferred.make<void>();
+        const bytes = fixtureBytes(second.path);
+        hub.bodies.set(
+          second.path,
+          failure === "mismatched bytes"
+            ? Stream.succeed(new Uint8Array(bytes.length))
+            : failure === "a short body"
+              ? Stream.succeed(bytes.subarray(1))
+              : Stream.fromEffect(Deferred.succeed(started, undefined)).pipe(
+                  Stream.drain,
+                  Stream.concat(Stream.never),
+                ),
+        );
+        const request = yield* speech
+          .downloadModel(voice.id)
+          .pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+        if (failure === "cancellation") {
+          yield* Deferred.await(started);
+          yield* speech.cancelDownload(voice.id);
+        }
+        const result = yield* Fiber.join(request);
+        expect(result).toMatchObject(
+          failure === "cancellation"
+            ? { _tag: "Success", success: { cancelled: true } }
+            : { _tag: "Failure", failure: { _tag: "SpeechOperationError" } },
+        );
+        expect(yield* modelFiles).toEqual([first.filename, `${first.filename}.verified`]);
+        expect(yield* listedVoice(speech)).toMatchObject({ state: "downloadable" });
+        yield* speech.removeModel(voice.id);
+        expect(yield* modelFiles).toEqual([]);
+      }).pipe(Effect.provide(voiceLayer(hub)));
+    },
+  );
+});

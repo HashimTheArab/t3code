@@ -16,6 +16,20 @@
       ]
     },
     {
+      "bundles": ["desktop", "server", "web"],
+      "license": "Apache-2.0",
+      "name": "Phonon 31m English text-to-speech model by Gradium",
+      "sourceUrl": "https://huggingface.co/gradium/phonon-31m-en/tree/8f7a37c94a4c58b04c8287300c53f11d2e208eae",
+      "generatedNotices": [
+        {
+          "licenseId": "Apache-2.0",
+          "preamble": [
+            "The environment downloads the Phonon 31m English weights, tokenizer, config and default voice from Hugging Face when the voice is chosen, and serves them to its clients; they are not bundled.\nPhonon builds on Kyutai's Pocket TTS and Mimi."
+          ]
+        }
+      ]
+    },
+    {
       "bundles": ["desktop", "mobile"],
       "license": "MIT",
       "name": "Apple Speech engine (adapted from @react-native-ai/apple)",

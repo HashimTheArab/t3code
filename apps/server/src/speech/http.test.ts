@@ -1,9 +1,10 @@
 import { encodeSpeechPcmRequest } from "@t3tools/shared/speech";
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off globalFetchInEffect:off - real HTTP streaming boundary test.
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
-import { expect, vi } from "vite-plus/test";
+import { describe, expect, vi } from "vite-plus/test";
 import {
   AuthSessionId,
   AuthOrchestrationOperateScope,
@@ -21,7 +22,9 @@ import {
   EnvironmentVoiceHttpApi,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -30,11 +33,26 @@ import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type * as NetAddress from "effect/net/NetAddress";
 import * as SpeechService from "./SpeechService.ts";
+import * as SpeechModelStore from "./SpeechModelStore.ts";
+import { fixtureBytes, makeFakeHub } from "./SpeechModelStore.testkit.ts";
+import { SPEECH_VOICES } from "./model.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { speechHttpApiLayer } from "./http.ts";
+
+vi.mock("./model.ts", async (importOriginal) => {
+  const model = await importOriginal<typeof import("./model.ts")>();
+  const { withFixtureFiles } = await import("./SpeechModelStore.testkit.ts");
+  const voices = model.SPEECH_VOICES.map(withFixtureFiles);
+  return {
+    ...model,
+    SPEECH_VOICES: voices,
+    getSpeechVoice: (voiceId: string) => voices.find((voice) => voice.id === voiceId),
+  };
+});
 
 const decodeSessionId = Schema.decodeUnknownSync(AuthSessionId);
 
@@ -94,6 +112,7 @@ effectIt.live("rejects oversized chunked audio without invoking transcription", 
           startStream: () => Effect.die("not used"),
           startEndpointingStream: () => Effect.die("not used"),
           removeModel: () => Effect.succeed({ models: [] }),
+          voiceFile: () => Effect.undefined,
         }),
       ),
     );
@@ -348,6 +367,7 @@ effectIt.effect.each([
         startStream: () => Effect.fail(error),
         startEndpointingStream: () => Effect.fail(error),
         removeModel: () => Effect.fail(error),
+        voiceFile: () => Effect.undefined,
       });
       const api = HttpApi.make("environment").add(EnvironmentVoiceHttpApi);
       const { handler, dispose } = HttpRouter.toWebHandler(
@@ -453,3 +473,112 @@ effectIt.effect("tells the client why transcript cleanup failed", () =>
     expect(yield* Effect.promise(() => response.text())).toContain(detail);
   }),
 );
+
+describe("voice files", () => {
+  effectIt.effect("serves only verified voice files to operators, addressed by SHA-256", () => {
+    const hub = makeFakeHub();
+    return Effect.gen(function* () {
+      const scopes = new Set<AuthEnvironmentScope>([
+        AuthOrchestrationOperateScope,
+        AuthSettingsWriteScope,
+      ]);
+      const environment = yield* Layer.build(
+        ServerConfig.layerTest("/tmp", { prefix: "speech-voice-files-" }).pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      );
+      // The real service and store; only Hugging Face and authentication are faked.
+      const speech = SpeechService.layer.pipe(
+        Layer.provide(SpeechModelStore.layer.pipe(Layer.provide(hub.layer))),
+        Layer.provide(Layer.succeedContext(environment)),
+        Layer.provide(dependencies),
+      );
+      const { handler, dispose } = HttpRouter.toWebHandler(
+        HttpApiBuilder.layer(HttpApi.make("environment").add(EnvironmentVoiceHttpApi)).pipe(
+          Layer.provide(speechHttpApiLayer),
+          Layer.provide(principalWith(scopes)),
+          Layer.provide(speech),
+          Layer.provide(dependencies),
+          Layer.provide(HttpServer.layerServices),
+          Layer.provide(NodeServices.layer),
+        ),
+        { disableLogger: true },
+      );
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const context = yield* Layer.build(Layer.mergeAll(dependencies, NodeServices.layer));
+      const call = (path: string, init?: RequestInit) =>
+        Effect.promise(() =>
+          handler(new Request(`http://localhost/api/voice/${path}`, init), context),
+        );
+      const command = (path: string) =>
+        call(`models/${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ modelId: voice.id }),
+        });
+      const fetchFile = (sha256: string) => call(`models/files/${sha256}`);
+      const bytesOf = (response: Response) =>
+        Effect.promise(() => response.arrayBuffer()).pipe(
+          Effect.map((body) => [...new Uint8Array(body)]),
+        );
+      const listing = call("models").pipe(
+        Effect.flatMap((response) => Effect.promise(() => response.json())),
+      );
+      const voice = SPEECH_VOICES[0]!;
+      const [weights] = voice.files;
+      const etag = `"${weights!.sha256}"`;
+
+      // Nothing is served before the store has downloaded and verified it.
+      expect((yield* fetchFile(weights!.sha256)).status).toBe(404);
+      const downloaded = yield* command("download");
+      expect(yield* Effect.promise(() => downloaded.json())).toMatchObject({
+        voices: [{ id: voice.id, state: "installed" }],
+      });
+      for (const file of voice.files) {
+        const response = yield* fetchFile(file.sha256);
+        expect(response.status).toBe(200);
+        expect(yield* bytesOf(response)).toEqual([...fixtureBytes(file.path)]);
+      }
+      const served = yield* fetchFile(weights!.sha256);
+      expect(Object.fromEntries(served.headers)).toMatchObject({
+        etag,
+        "content-type": "application/octet-stream",
+        "content-length": String(weights!.size),
+        "cache-control": "private, max-age=31536000, immutable, no-transform",
+        "x-content-type-options": "nosniff",
+      });
+      expect(served.headers.has("last-modified")).toBe(false);
+      expect((yield* fetchFile("A".repeat(64))).status).toBe(400);
+      const unknown = yield* fetchFile("f".repeat(64));
+      expect(unknown.status).toBe(404);
+      expect(yield* Effect.promise(() => unknown.json())).toMatchObject({
+        reason: "voice_file_not_found",
+      });
+      scopes.delete(AuthOrchestrationOperateScope);
+      expect((yield* fetchFile(weights!.sha256)).status).toBe(403);
+      scopes.add(AuthOrchestrationOperateScope);
+
+      // A missing marker is never rebuilt by a read; only the download reverifies, without refetching.
+      const config = ServerConfig.ServerConfig.pipe(Effect.provide(environment));
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const weightsPath = path.join(
+        (yield* config).stateDir,
+        "speech",
+        "models",
+        weights!.filename,
+      );
+      yield* fs.remove(`${weightsPath}.verified`);
+      expect((yield* fetchFile(weights!.sha256)).status).toBe(404);
+      expect(yield* listing).toMatchObject({ voices: [{ state: "downloadable" }] });
+      const requests = hub.requests.length;
+      yield* command("download");
+      expect(hub.requests).toHaveLength(requests);
+      expect((yield* fetchFile(weights!.sha256)).status).toBe(200);
+
+      yield* command("remove");
+      expect((yield* fetchFile(weights!.sha256)).status).toBe(404);
+      expect(yield* listing).toMatchObject({ voices: [{ state: "downloadable" }] });
+    }).pipe(Effect.provide(NodeServices.layer));
+  });
+});

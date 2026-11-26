@@ -19,14 +19,17 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import {
   annotateEnvironmentRequest,
   failEnvironmentInternal,
   failEnvironmentInvalidRequest,
+  failEnvironmentNotFound,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import { streamStaticFile } from "../http.ts";
 import * as SpeechPostProcessing from "./postProcessing.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as SpeechService from "./SpeechService.ts";
@@ -167,6 +170,26 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
           return yield* speech
             .models(args.query.benchmarks === "1")
             .pipe(mapSpeechError, Effect.flatMap(withoutHostPaths));
+        }),
+      )
+      .handle(
+        "voiceFile",
+        Effect.fn("environment.voice.voiceFile")(function* (args) {
+          yield* guard(args.endpoint.name);
+          const { sha256 } = args.params;
+          // Opened in the request scope, which closes it after the body or an error.
+          const opened = yield* speech.voiceFile(sha256);
+          if (!opened) return yield* failEnvironmentNotFound("voice_file_not_found");
+          return HttpServerResponse.stream(streamStaticFile(opened.file, BigInt(opened.size)), {
+            contentType: "application/octet-stream",
+            contentLength: opened.size,
+            headers: {
+              etag: `"${sha256}"`,
+              // The URL is the digest, so its bytes never change; no-transform keeps compression off.
+              "cache-control": "private, max-age=31536000, immutable, no-transform",
+              "x-content-type-options": "nosniff",
+            },
+          });
         }),
       )
       .handle(
