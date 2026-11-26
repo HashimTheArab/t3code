@@ -1,7 +1,8 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
-import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { SPOKEN_HEARD_MAX_CHARS } from "./composerContext.ts";
 
 export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
   Schema.isMaxLength(4096),
@@ -409,3 +410,141 @@ export const FrontModelHistory = Schema.Array(FrontModelExchange).check(
   Schema.isMaxLength(FRONT_MODEL_HISTORY_MAX_EXCHANGES),
 );
 export type FrontModelHistory = typeof FrontModelHistory.Type;
+
+/** UTF-16 units; the reserved parts fit in about 5,200, so activity always keeps room. */
+export const STATE_BLOCK_MAX_CHARS = 8_000;
+
+/** Why a reply sends nothing although it may have meant to; the client shows the unsent row. */
+export const FrontModelProblem = Schema.Literals(["incomplete", "malformed", "empty-speech"]);
+export type FrontModelProblem = typeof FrontModelProblem.Type;
+
+const VoiceId = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
+const VoiceTranscript = TrimmedNonEmptyString.check(Schema.isMaxLength(SPOKEN_HEARD_MAX_CHARS));
+// Milliseconds after the client's endpoint.
+const VoiceTraceMs = Schema.Finite.check(
+  Schema.isGreaterThanOrEqualTo(0),
+  Schema.isLessThanOrEqualTo(120_000),
+);
+
+export const VoiceEngineCapabilities = Schema.Struct({
+  input: Schema.Literals(["transcript", "realtime-audio"]),
+  output: Schema.Literals(["text", "audio"]),
+  bargeIn: Schema.Literals(["client", "engine"]),
+});
+export type VoiceEngineCapabilities = typeof VoiceEngineCapabilities.Type;
+
+export const VoiceSessionStart = Schema.Struct({
+  threadId: ThreadId,
+  engine: VoiceId,
+  history: FrontModelHistory,
+});
+export type VoiceSessionStart = typeof VoiceSessionStart.Type;
+
+export const VoiceSessionClientMessage = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("context"),
+    stateBlock: Schema.String.check(Schema.isMaxLength(STATE_BLOCK_MAX_CHARS)),
+  }),
+  // An id is usable once per session. Without a transcript, the next media stream may bind it.
+  Schema.Struct({
+    type: Schema.Literal("utterance"),
+    utteranceId: VoiceId,
+    transcript: Schema.optionalKey(VoiceTranscript),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("interrupt"),
+    replyId: VoiceId,
+    heardChars: NonNegativeInt,
+  }),
+  // The reply ended and played in full.
+  Schema.Struct({ type: Schema.Literal("played"), replyId: VoiceId }),
+  // Capture closed without End; the engine stays warm for a short grace.
+  Schema.Struct({ type: Schema.Literal("standby") }),
+  Schema.Struct({ type: Schema.Literal("resume") }),
+  Schema.Struct({
+    type: Schema.Literal("trace"),
+    utteranceId: VoiceId,
+    transcriptMs: Schema.optionalKey(VoiceTraceMs),
+    firstDeltaMs: Schema.optionalKey(VoiceTraceMs),
+    firstClauseMs: Schema.optionalKey(VoiceTraceMs),
+    // Includes the output device's latency.
+    firstAudioMs: Schema.optionalKey(VoiceTraceMs),
+  }),
+  Schema.Struct({ type: Schema.Literal("end") }),
+]);
+export type VoiceSessionClientMessage = typeof VoiceSessionClientMessage.Type;
+
+export const VoiceSessionSend = Schema.Struct({
+  sessionId: VoiceId,
+  message: VoiceSessionClientMessage,
+});
+
+export const VoiceSessionEvent = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("ready"),
+    sessionId: VoiceId,
+    capabilities: VoiceEngineCapabilities,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("reply.delta"),
+    replyId: VoiceId,
+    utteranceId: VoiceId,
+    text: Schema.String,
+  }),
+  // A turn's last event.
+  Schema.Struct({
+    type: Schema.Literal("reply.end"),
+    replyId: VoiceId,
+    utteranceId: VoiceId,
+    problem: Schema.optionalKey(FrontModelProblem),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("delegate"),
+    delegationId: VoiceId,
+    utteranceId: VoiceId,
+    mode: Schema.Literal("verbatim"),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("delegate"),
+    delegationId: VoiceId,
+    utteranceId: VoiceId,
+    mode: Schema.Literal("rewrite"),
+    text: TrimmedNonEmptyString.check(Schema.isMaxLength(4_000)),
+  }),
+  // Non-fatal: the session survives and the client shows the transcript as not sent.
+  Schema.Struct({
+    type: Schema.Literal("error"),
+    code: Schema.Literal("turn-failed"),
+    utteranceId: VoiceId,
+  }),
+  // The last event before the stream completes.
+  Schema.Struct({
+    type: Schema.Literal("closed"),
+    reason: Schema.Literals(["ended", "idle", "engine-closed"]),
+  }),
+]);
+export type VoiceSessionEvent = typeof VoiceSessionEvent.Type;
+
+export class VoiceSessionError extends Schema.TaggedError<VoiceSessionError>()(
+  "VoiceSessionError",
+  {
+    code: Schema.Literals([
+      // The principal already has two sessions, counting ones still opening or closing.
+      "session-limit",
+      "thread-busy",
+      "engine-unavailable",
+      "engine-failed",
+      // Missing, closed or another principal's.
+      "unknown-session",
+      "utterance-claimed",
+      // A turn is still replying or its reply's playback outcome is outstanding.
+      "turn-busy",
+      // An outcome for a reply that is not awaiting one.
+      "not-current",
+    ]),
+  },
+) {
+  override get message() {
+    return `Voice session request refused: ${this.code}.`;
+  }
+}

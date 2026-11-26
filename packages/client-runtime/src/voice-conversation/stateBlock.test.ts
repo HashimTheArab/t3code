@@ -5,6 +5,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2PendingRuntimeRequestSummary,
   RuntimeRequestId,
+  STATE_BLOCK_MAX_CHARS,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -15,7 +16,6 @@ import {
   appendFrontModelExchange,
   buildThreadStateBlock,
   createThreadEventReducer,
-  STATE_BLOCK_MAX_CHARS,
   type PendingRequestKinds,
 } from "@t3tools/client-runtime/voice-conversation";
 import { v2Now } from "../state/orchestrationV2TestFixtures.ts";
