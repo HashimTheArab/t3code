@@ -6,6 +6,7 @@ import {
   SecretProviderId,
   type TextGeneratorConfig,
 } from "@t3tools/contracts";
+import type { FrontModelError } from "@t3tools/provider-core/server/frontModel";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -19,11 +20,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { expect, vi } from "vite-plus/test";
 
 import { anthropicSse, makeFakeModelApi, openAISse } from "./FakeModelApi.testkit.ts";
-import {
-  FRONT_MODEL_TURN_BYTES,
-  FRONT_MODEL_TURN_DEADLINE,
-  type FrontModelError,
-} from "./textGeneratorDrivers.ts";
+import { FRONT_MODEL_TURN_BYTES, FRONT_MODEL_TURN_DEADLINE } from "./textGeneratorDrivers.ts";
 
 import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
@@ -261,6 +258,7 @@ describe("front model streaming", () => {
     },
   };
 
+  type Api = Effect.Success<ReturnType<typeof makeFakeModelApi>>;
   /** Runs `program` against a fake model API at the fetch boundary. */
   const withApi = <A, E>(
     program: (
@@ -567,40 +565,90 @@ describe("front model streaming", () => {
     ),
   );
 
-  it.effect("a prefix below the model's cache minimum stops its pre-warms", () =>
-    withApi((fake) =>
+  describe("pre-warm cache detection", () => {
+    const warm = (
+      fake: Api,
+      front: TextGenerators.FrontModelEndpoint,
+      body: string | { readonly written: number; readonly read: number },
+    ) =>
       Effect.gen(function* () {
-        const warm = (front: TextGenerators.FrontModelEndpoint, written: number) =>
-          Effect.gen(function* () {
-            const warming = yield* front
-              .prewarm({ system: SYSTEM, recheck: Effect.void })
-              .pipe(Effect.forkScoped);
-            const call = yield* fake.next;
-            call.respond();
-            call.send(
-              JSON.stringify({
+        const warming = yield* front
+          .prewarm({ system: SYSTEM, recheck: Effect.void })
+          .pipe(Effect.forkScoped);
+        const call = yield* fake.next;
+        call.respond();
+        call.send(
+          typeof body === "string"
+            ? body
+            : JSON.stringify({
                 content: [],
                 stop_reason: "max_tokens",
-                usage: { input_tokens: 9, cache_creation_input_tokens: written },
+                usage: {
+                  input_tokens: 9,
+                  cache_creation_input_tokens: body.written,
+                  cache_read_input_tokens: body.read,
+                },
               }),
-            );
-            call.end();
-            yield* Fiber.join(warming);
-          });
-        const cached = yield* endpoint({ kind: "anthropic", apiKey: "k" }, "cache/writes");
-        yield* warm(cached, 700);
-        yield* warm(cached, 0);
-
-        const uncached = yield* endpoint({ kind: "anthropic", apiKey: "k" }, "cache/too-short");
-        yield* warm(uncached, 0);
-        const again = yield* Effect.race(
-          uncached.prewarm({ system: SYSTEM, recheck: Effect.void }).pipe(Effect.as("skipped")),
-          fake.next.pipe(Effect.as("sent")),
         );
-        expect(again).toBe("skipped");
-      }),
-    ),
-  );
+        call.end();
+        expect(yield* Fiber.join(warming)).toBe(true);
+      });
+    const nextPrewarm = (fake: Api, front: TextGenerators.FrontModelEndpoint) =>
+      Effect.race(
+        front.prewarm({ system: SYSTEM, recheck: Effect.void }).pipe(Effect.as("skipped")),
+        fake.next.pipe(Effect.as("sent")),
+      );
+
+    it.effect("a prefix below the model's cache minimum stops its pre-warms", () =>
+      withApi((fake) =>
+        Effect.gen(function* () {
+          const cached = yield* endpoint({ kind: "anthropic", apiKey: "k" }, "cache/writes");
+          yield* warm(fake, cached, { written: 700, read: 0 });
+          yield* warm(fake, cached, { written: 0, read: 700 });
+
+          const uncached = yield* endpoint({ kind: "anthropic", apiKey: "k" }, "cache/too-short");
+          yield* warm(fake, uncached, { written: 0, read: 0 });
+          expect(yield* nextPrewarm(fake, uncached)).toBe("skipped");
+          // A skipped pre-warm reports that it sent nothing.
+          expect(yield* uncached.prewarm({ system: SYSTEM, recheck: Effect.void })).toBe(false);
+        }),
+      ),
+    );
+
+    it.effect("an unreadable or partial pre-warm body leaves pre-warming on", () =>
+      withApi((fake) =>
+        Effect.gen(function* () {
+          const front = yield* endpoint({ kind: "anthropic", apiKey: "k" }, "cache/unreadable");
+          yield* warm(fake, front, "not json");
+          yield* warm(fake, front, JSON.stringify({ usage: { cache_creation_input_tokens: 0 } }));
+          const call = yield* nextPrewarm(fake, front);
+          expect(call).toBe("sent");
+        }),
+      ),
+    );
+
+    it.effect("a reply that reads the cache turns pre-warming back on", () =>
+      withApi((fake) =>
+        Effect.gen(function* () {
+          const front = yield* endpoint({ kind: "anthropic", apiKey: "k" }, "cache/recovers");
+          yield* warm(fake, front, { written: 0, read: 0 });
+          expect(yield* nextPrewarm(fake, front)).toBe("skipped");
+
+          const reply = yield* pump(front.stream(ask));
+          const call = yield* fake.next;
+          call.respond();
+          call.send(
+            anthropicSse.start({ cache_creation_input_tokens: 0, cache_read_input_tokens: 2_100 }),
+            anthropicSse.text("Hi"),
+            anthropicSse.stop(),
+          );
+          expect(yield* reply.next).toBe("Hi");
+          yield* reply.done;
+          expect(yield* nextPrewarm(fake, front)).toBe("sent");
+        }),
+      ),
+    );
+  });
 
   it.effect("only a policy-allowed generator with a usable key is a front model", () =>
     withApi((fake) =>

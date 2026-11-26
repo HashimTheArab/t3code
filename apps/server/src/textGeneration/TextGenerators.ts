@@ -23,8 +23,8 @@ import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
+import type { FrontModelError } from "@t3tools/provider-core/server/frontModel";
 import {
-  type FrontModelError,
   type FrontModelRequest,
   TEXT_GENERATOR_DRIVERS,
   type TextGeneratorConnection,
@@ -38,9 +38,10 @@ export interface FrontModelEndpoint {
   readonly stream: (
     request: Omit<FrontModelRequest, "model"> & { readonly message: string },
   ) => Stream.Stream<string, FrontModelError>;
+  /** False when it sent nothing. */
   readonly prewarm: (
     request: Omit<FrontModelRequest, "model">,
-  ) => Effect.Effect<void, FrontModelError>;
+  ) => Effect.Effect<boolean, FrontModelError>;
 }
 
 /** Text generators configured in settings: model APIs that generate text but cannot run agents. */

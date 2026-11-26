@@ -18,7 +18,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
-import { FrontModelError } from "../textGeneration/textGeneratorDrivers.ts";
+import { FrontModelError } from "@t3tools/provider-core/server/frontModel";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import { createReplyParser, FRONT_MODEL_PROMPT, frontModelTurn } from "./frontModel.ts";
 import * as VoiceEngine from "./VoiceEngine.ts";
@@ -54,12 +54,13 @@ export interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGra
 export interface FrontModelRuntimeSession<Grant extends FrontModelGrant = FrontModelGrant> {
   /** One reply's text deltas, dispatched with `grant`; ending the stream early aborts it. */
   turn(grant: Grant, message: string): Stream.Stream<string, FrontModelError>;
-  prewarm(grant: Grant): Effect.Effect<void, FrontModelError>;
+  /** Whether it sent a request. */
+  prewarm(grant: Grant): Effect.Effect<boolean, FrontModelError>;
 }
 
 /** Runtime turns before it is closed and reopened, so a long conversation never grows one. */
 export const FRONT_MODEL_TURNS_PER_RUNTIME = 20;
-// Under the 5-minute prompt cache, so a pre-warm after a recent turn would only cost a write.
+// Under the 5-minute prompt cache, so a pre-warm after a recent dispatch would only cost a write.
 const PREWARM_SKIP = Duration.minutes(4);
 
 /** Text generators from settings, over their API keys. */
@@ -71,13 +72,15 @@ const textGeneratorRuntime = (
     generators.frontModel(settings, selection.instanceId, selection.model),
   open: (_grant, system, recheck) =>
     Effect.sync(() => {
+      // Only a request that went out keeps the cache warm, so only one moves the window.
       let dispatched = Number.NEGATIVE_INFINITY;
       const stamp = Clock.currentTimeMillis.pipe(
         Effect.map((now) => {
-          const recent = now - dispatched < Duration.toMillis(PREWARM_SKIP);
           dispatched = now;
-          return recent;
         }),
+      );
+      const recent = Clock.currentTimeMillis.pipe(
+        Effect.map((now) => now - dispatched < Duration.toMillis(PREWARM_SKIP)),
       );
       return {
         turn: (grant, message) =>
@@ -85,9 +88,13 @@ const textGeneratorRuntime = (
             stamp.pipe(Effect.as(grant.stream({ system, message, recheck: recheck(grant) }))),
           ),
         prewarm: (grant) =>
-          stamp.pipe(
-            Effect.flatMap((recent) =>
-              recent ? Effect.void : grant.prewarm({ system, recheck: recheck(grant) }),
+          recent.pipe(
+            Effect.flatMap((skip) =>
+              skip
+                ? Effect.succeed(false)
+                : grant
+                    .prewarm({ system, recheck: recheck(grant) })
+                    .pipe(Effect.tap((sent) => (sent ? stamp : Effect.void))),
             ),
           ),
       };

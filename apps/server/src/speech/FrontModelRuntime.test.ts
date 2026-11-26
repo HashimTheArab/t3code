@@ -21,6 +21,7 @@ import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerSettings from "../serverSettings.ts";
 import { anthropicSse, makeFakeModelApi } from "../textGeneration/FakeModelApi.testkit.ts";
@@ -101,12 +102,18 @@ const approved = <A, E>(test: (h: Harness) => Effect.Effect<A, E, Scope.Scope>) 
   cascade(test, layerVoice(ServerSettings.layerTest(configured)));
 
 const open = Effect.fn("test.open")(function* (
-  { service }: Harness,
+  { service }: Pick<Harness, "service">,
   history: FrontModelHistory = [],
+  options: { readonly runtime?: FrontModelRuntimeSelection; readonly threadId?: ThreadId } = {},
 ) {
   const events = yield* Queue.unbounded<VoiceSessionEvent>();
   yield* service
-    .open(alice, { threadId: ThreadId.make("thread-a"), engine: "cascade", history, runtime })
+    .open(alice, {
+      threadId: options.threadId ?? ThreadId.make("thread-a"),
+      engine: "cascade",
+      history,
+      runtime: options.runtime ?? runtime,
+    })
     .pipe(
       Stream.runForEach((event) => Queue.offer(events, event)),
       Effect.forkScoped,
@@ -441,7 +448,7 @@ it.effect("the runtime is recycled after its turn count, keeping the history", (
               messages.push(message);
               return Stream.make("Okay.");
             },
-            prewarm: () => Effect.void,
+            prewarm: () => Effect.succeed(false),
           }),
         ),
     };
@@ -471,4 +478,68 @@ it.effect("the runtime is recycled after its turn count, keeping the history", (
       layerVoice(ServerSettings.layerTest(configured), engines),
     );
   }),
+);
+
+const warmBody = (written: number, read: number) =>
+  JSON.stringify({
+    content: [],
+    stop_reason: "max_tokens",
+    usage: { input_tokens: 9, cache_creation_input_tokens: written, cache_read_input_tokens: read },
+  });
+type Call = Effect.Success<Api["next"]>;
+const answerWarm = (call: Call, written: number, read: number) => {
+  assert.strictEqual(call.json.max_tokens, 0);
+  call.respond();
+  call.send(warmBody(written, read));
+  call.end();
+};
+
+it.effect("an onset skipped inside the pre-warm window does not extend it", () =>
+  approved((h) =>
+    Effect.gen(function* () {
+      const session = yield* open(h);
+      yield* session.onset;
+      answerWarm(yield* h.api.next, 2_100, 0);
+      yield* TestClock.adjust("3 minutes");
+      // Inside the 4-minute window: nothing is sent, and the window still runs from the warm.
+      yield* session.onset;
+      yield* TestClock.adjust("61 seconds");
+      yield* session.onset;
+      yield* session.send(say("u1", "status"));
+      const next = yield* h.api.next;
+      assert.strictEqual(next.json.max_tokens, 0, "the onset past the window warms again");
+    }),
+  ),
+);
+
+it.effect("a pre-warm the driver skipped does not hold back the next once caching works", () =>
+  approved((h) =>
+    Effect.gen(function* () {
+      // Its own model: what the driver learns about a model lasts for the server's lifetime.
+      const selection = { ...runtime, model: "cache/recovers" };
+      const session = yield* open(h, [], { runtime: selection });
+      yield* session.onset;
+      answerWarm(yield* h.api.next, 0, 0);
+      yield* TestClock.adjust("5 minutes");
+      // The driver now skips this model's pre-warms and sends nothing.
+      yield* session.onset;
+
+      const other = yield* open(h, [], { runtime: selection, threadId: ThreadId.make("thread-b") });
+      yield* other.send(say("o1", "hi"));
+      const turn = yield* h.api.next;
+      turn.respond();
+      turn.send(
+        anthropicSse.start({ cache_creation_input_tokens: 0, cache_read_input_tokens: 2_100 }),
+        anthropicSse.text("Hi."),
+        anthropicSse.stop(),
+      );
+      yield* other.next;
+      yield* other.next;
+
+      yield* session.onset;
+      yield* session.send(say("u1", "status"));
+      const next = yield* h.api.next;
+      assert.strictEqual(next.json.max_tokens, 0, "caching works again, so the onset warms");
+    }),
+  ),
 );

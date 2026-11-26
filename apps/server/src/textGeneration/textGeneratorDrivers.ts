@@ -1,8 +1,5 @@
-import {
-  FrontModelFailure,
-  type TextGeneratorKind,
-  type TextGeneratorModel,
-} from "@t3tools/contracts";
+import type { TextGeneratorKind, TextGeneratorModel } from "@t3tools/contracts";
+import { FrontModelError } from "@t3tools/provider-core/server/frontModel";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Sse from "effect/encoding/Sse";
@@ -31,15 +28,6 @@ export class TextGeneratorRequestError extends Schema.TaggedError<TextGeneratorR
   { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {}
 
-/**
- * Why a front-model request failed, as a code only: vendor text and request details can echo the
- * key or the user's words. `incomplete` is a reply cut short (output limit, refusal, no end).
- */
-export class FrontModelError extends Schema.TaggedError<FrontModelError>()("FrontModelError", {
-  reason: Schema.Literals([...FrontModelFailure.literals, "incomplete"]),
-  status: Schema.optional(Schema.Number),
-}) {}
-
 export interface FrontModelRequest {
   readonly model: string;
   readonly system: string;
@@ -53,11 +41,14 @@ export interface TextGeneratorDriver {
     connection: TextGeneratorConnection,
     request: FrontModelRequest & { readonly message: string },
   ) => Stream.Stream<string, FrontModelError, HttpClient.HttpClient>;
-  /** Warms the connection and the cached system prompt without sending any of the user's words. */
+  /**
+   * Warms the connection and the cached system prompt without sending any of the user's words;
+   * false when it sent nothing.
+   */
   readonly prewarm: (
     connection: TextGeneratorConnection,
     request: FrontModelRequest,
-  ) => Effect.Effect<void, FrontModelError, HttpClient.HttpClient>;
+  ) => Effect.Effect<boolean, FrontModelError, HttpClient.HttpClient>;
   readonly generate: (
     connection: TextGeneratorConnection,
     model: string,
@@ -286,7 +277,7 @@ const replyText = <E>(
   );
 
 /** The whole request's budget from dispatch, keepalives and retried attempts included. */
-const withDeadline = <A, R>(stream: Stream.Stream<A, FrontModelError, R>) =>
+export const withDeadline = <A, R>(stream: Stream.Stream<A, FrontModelError, R>) =>
   stream.pipe(
     Stream.interruptWhen(
       Effect.sleep(FRONT_MODEL_TURN_DEADLINE).pipe(
@@ -378,7 +369,7 @@ const openAICompatible: TextGeneratorDriver = {
       ),
     );
   },
-  prewarm: () => Effect.void,
+  prewarm: () => Effect.succeed(false),
   generate: (connection, model, prompt) => {
     const { label } = connection;
     let request = HttpClientRequest.post(endpoint(connection, "/chat/completions")).pipe(
@@ -460,22 +451,24 @@ const modelKey = (connection: TextGeneratorConnection, request: FrontModelReques
   JSON.stringify([connection.baseUrl, request.model]);
 // Per base URL and model, for the server's lifetime: the first shape its endpoint has not rejected.
 const knownShapes = new Map<string, number>();
-// Per base URL and model: a pre-warm wrote no cache, as for a prompt under the model's minimum.
+// Per base URL and model: a pre-warm confirmed it writes no cache, as for a prompt under the
+// model's minimum, until a reply reports cache use again.
 const uncacheable = new Set<string>();
 
-const AnthropicCacheUsage = Schema.Struct({
-  usage: Schema.Struct({
-    cache_creation_input_tokens: Schema.optional(Schema.NullOr(Schema.Number)),
-    cache_read_input_tokens: Schema.optional(Schema.NullOr(Schema.Number)),
-  }),
+const CacheUsage = Schema.Struct({
+  cache_creation_input_tokens: Schema.optional(Schema.NullOr(Schema.Number)),
+  cache_read_input_tokens: Schema.optional(Schema.NullOr(Schema.Number)),
 });
-const decodeAnthropicCacheUsage = Schema.decodeUnknownOption(AnthropicCacheUsage);
-const usedCache = (body: unknown) => {
-  const parsed = decodeAnthropicCacheUsage(body);
-  if (parsed._tag === "None") return false;
-  const { cache_creation_input_tokens: written, cache_read_input_tokens: read } =
-    parsed.value.usage;
-  return (written ?? 0) + (read ?? 0) > 0;
+const decodeAnthropicCacheUsage = Schema.decodeUnknownOption(Schema.Struct({ usage: CacheUsage }));
+// `undefined` when the usage does not say both counters: an unreadable body proves nothing.
+const cacheUse = (usage: typeof CacheUsage.Type | undefined) => {
+  const written = usage?.cache_creation_input_tokens;
+  const read = usage?.cache_read_input_tokens;
+  return typeof written === "number" && typeof read === "number" ? written + read > 0 : undefined;
+};
+const noteCacheUse = (key: string, used: boolean | undefined) => {
+  if (used === false) uncacheable.add(key);
+  if (used === true) uncacheable.delete(key);
 };
 
 /** `attempt` from the model's known shape down; each attempt closes before the next opens. */
@@ -500,6 +493,7 @@ const withShapeLadder = <A>(
 
 const AnthropicStreamEvent = Schema.Struct({
   type: Schema.String,
+  message: Schema.optional(Schema.Struct({ usage: Schema.optional(CacheUsage) })),
   delta: Schema.optional(
     Schema.Struct({
       type: Schema.optional(Schema.String),
@@ -518,7 +512,7 @@ const anthropicStreamError = (type: string | undefined) =>
       ? frontModelError("rejected-key")
       : frontModelError("failed");
 
-const anthropicReader = (): ReplyReader => {
+const anthropicReader = (onCacheUse: (used: boolean | undefined) => void): ReplyReader => {
   let stopReason: string | null | undefined;
   let stopped = false;
   return {
@@ -527,6 +521,7 @@ const anthropicReader = (): ReplyReader => {
       if (parsed._tag === "None") return {};
       const { type, delta, error } = parsed.value;
       if (type === "error") return { error: anthropicStreamError(error?.type) };
+      if (type === "message_start" && cacheUse(parsed.value.message?.usage)) onCacheUse(true);
       if (type === "content_block_delta" && delta?.type === "text_delta" && delta.text) {
         return { text: delta.text };
       }
@@ -580,14 +575,15 @@ const anthropic: TextGeneratorDriver = {
           }),
           reject,
         ),
-        anthropicReader(),
+        // A cache hit proves the prompt caches after all, so pre-warming resumes.
+        anthropicReader((used) => noteCacheUse(modelKey(connection, request), used)),
       ),
     ),
   // `max_tokens: 0` writes the prompt cache and answers nothing; it rejects `stream`.
   prewarm: (connection, request) =>
     Effect.suspend(() => {
       const key = modelKey(connection, request);
-      if (uncacheable.has(key)) return Effect.void;
+      if (uncacheable.has(key)) return Effect.succeed(false);
       return withShapeLadder(connection, request, (at, reject) =>
         Stream.unwrap(
           send(
@@ -599,12 +595,13 @@ const anthropic: TextGeneratorDriver = {
           ).pipe(
             Effect.flatMap(readHead),
             Effect.map((body) => {
-              if (!usedCache(body)) uncacheable.add(key);
+              const parsed = decodeAnthropicCacheUsage(body);
+              noteCacheUse(key, parsed._tag === "Some" ? cacheUse(parsed.value.usage) : undefined);
               return Stream.empty;
             }),
           ),
         ),
-      ).pipe(Stream.runDrain);
+      ).pipe(Stream.runDrain, Effect.as(true));
     }),
   generate: (connection, model, prompt) => {
     const { label } = connection;
