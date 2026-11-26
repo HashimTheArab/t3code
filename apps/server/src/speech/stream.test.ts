@@ -638,13 +638,10 @@ const withRoute = Effect.fn("test.speech.withRoute")(
       ) => ReturnType<typeof client>;
       /** Held work the harness lets go on teardown, so a failing test cannot hang it. */
       readonly gate: () => PromiseWithResolvers<void>;
-      /** The real voice sessions over a fake transcript engine and a fake realtime one. */
+      /** The real voice sessions over a fake transcript engine. */
       readonly voice: {
         readonly fake: Effect.Success<ReturnType<typeof makeFakeVoiceEngine>>;
-        readonly open: (
-          principal: AuthSessionId,
-          engine?: string,
-        ) => Effect.Effect<{
+        readonly open: (principal: AuthSessionId) => Effect.Effect<{
           readonly sessionId: string;
           readonly events: Queue.Queue<VoiceSessionEvent>;
           readonly service: VoiceSession.VoiceSessionService["Service"];
@@ -656,11 +653,10 @@ const withRoute = Effect.fn("test.speech.withRoute")(
     const sessions = yield* SessionStore.SessionStore;
     const scope = yield* Effect.scope;
     const fake = yield* makeFakeVoiceEngine();
-    const realtime = yield* makeFakeVoiceEngine({ id: "realtime", input: "realtime-audio" });
     const voice = yield* VoiceSession.VoiceSessionService.pipe(
       Effect.provide(
         VoiceSession.layer.pipe(
-          Layer.provide(layerEngines(fake.engine, realtime.engine)),
+          Layer.provide(layerEngines(fake.engine)),
           Layer.provide(NodePlatformCrypto.layer),
         ),
       ),
@@ -714,13 +710,13 @@ const withRoute = Effect.fn("test.speech.withRoute")(
       },
       voice: {
         fake,
-        open: (principal, engine = "fake") =>
+        open: (principal) =>
           Effect.gen(function* () {
             const events = yield* Queue.unbounded<VoiceSessionEvent>();
             yield* voice
               .open(principal, {
                 threadId: ThreadId.make(`thread-${++threads}`),
-                engine,
+                engine: "fake",
                 history: [],
               })
               .pipe(
@@ -1588,38 +1584,25 @@ it.live("a bound stream hands its screened transcript to the engine with no clie
   ),
 );
 
-it.live.each([
-  { case: "another principal's session", owner: "other", engine: "fake", ended: false },
-  { case: "an unknown session", owner: "missing", engine: "fake", ended: false },
-  { case: "a realtime-audio session", owner: "self", engine: "realtime", ended: false },
-  { case: "an ended session", owner: "self", engine: "fake", ended: true },
-] as const)(
-  "a stream asking for $case stays unbound and hands nothing off",
-  ({ owner, engine, ended }) =>
-    withRoute((route) =>
-      Effect.gen(function* () {
-        const [principal, other] = [yield* route.pair, yield* route.pair];
-        const voice = yield* route.voice.open(
-          owner === "other" ? other.sessionId : principal.sessionId,
-          engine,
-        );
-        if (ended)
-          yield* voice.service
-            .send(principal.sessionId, voice.sessionId, { type: "end" })
-            .pipe(Effect.orDie);
-        const a = route.connect(yield* principal.url, true, undefined, {
-          sessionId: owner === "missing" ? "missing" : voice.sessionId,
-          utteranceId: "u1",
-        });
-        expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
-        expect((yield* streamUntilFinished(a, [speech, endpointChunk])).at(-1)).toEqual({
-          type: "finished",
-          text: "utterance",
-        });
-        const calls = yield* takeAll(route.voice.fake.calls);
-        expect(calls.map((call) => call.type)).not.toContain("turn");
-      }),
-    ),
+// The other refusals are VoiceSession's `bind`; this proves the stream binds as its own principal.
+it.live("a stream asking for another principal's session stays unbound and hands nothing off", () =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      const [principal, other] = [yield* route.pair, yield* route.pair];
+      const voice = yield* route.voice.open(other.sessionId);
+      const a = route.connect(yield* principal.url, true, undefined, {
+        sessionId: voice.sessionId,
+        utteranceId: "u1",
+      });
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
+      expect((yield* streamUntilFinished(a, [speech, endpointChunk])).at(-1)).toEqual({
+        type: "finished",
+        text: "utterance",
+      });
+      const calls = yield* takeAll(route.voice.fake.calls);
+      expect(calls.map((call) => call.type)).not.toContain("turn");
+    }),
+  ),
 );
 
 it.live("a stream without endpointing ignores its session and hands nothing off", () =>

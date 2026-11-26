@@ -32,7 +32,6 @@ import * as Stream from "effect/Stream";
 import { compileClaudeModelSelection } from "../../claudeModelOptions.ts";
 import {
   ClaudeAgentSdkQueryRunner,
-  type ClaudeAgentSdkQueryOptions,
   ClaudeManagedHooksError,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import {
@@ -96,34 +95,6 @@ export const claudeFrontModelEnv = Effect.fn("claudeFrontModelEnv")(function* (
   return spawn;
 });
 
-/** The isolated query: no setting sources, tools, MCP servers, hooks, memory or persistence. */
-const claudeFrontModelOptions = (input: {
-  readonly model: string;
-  readonly system: string;
-  readonly sessionId: string;
-  readonly cwd: string;
-  readonly env: Readonly<Record<string, string>>;
-  readonly executable: string;
-}): ClaudeAgentSdkQueryOptions => ({
-  model: input.model,
-  sessionId: input.sessionId,
-  cwd: input.cwd,
-  env: { ...input.env },
-  pathToClaudeCodeExecutable: input.executable,
-  systemPrompt: input.system,
-  settingSources: [],
-  persistSession: false,
-  settings: { autoMemoryEnabled: false, disableAllHooks: true },
-  tools: [],
-  allowedTools: [],
-  permissionMode: "dontAsk",
-  // No `mcpServers`: the CLI then starts none, and the runner skips its MCP registration wait.
-  strictMcpConfig: true,
-  includePartialMessages: true,
-  thinking: { type: "disabled" },
-  effort: "low",
-});
-
 // Claude Code reports Haiku by alias or full id; either proves this route serves it.
 const reportsModel = (reported: ClaudeCapabilitiesProbe["models"], ids: ReadonlyArray<string>) => {
   const wanted = new Set(ids.map((id) => id.toLowerCase()));
@@ -180,7 +151,6 @@ const resultFailure = (
 
 export interface ClaudeFrontModelInput {
   readonly instanceId: ProviderInstanceId;
-  readonly displayName: string | undefined;
   readonly config: Pick<ClaudeSettings, "binaryPath" | "homePath">;
   readonly processEnv: NodeJS.ProcessEnv;
   readonly stateDir: string;
@@ -265,14 +235,26 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
       .open({
         threadId,
         providerSessionId: ProviderSessionId.make(`voice-front-${sessionId}`),
-        options: claudeFrontModelOptions({
+        // Isolated: no setting sources, tools, MCP servers, hooks, memory or persistence.
+        options: {
           model: apiModelId,
-          system,
           sessionId,
           cwd,
-          env,
-          executable,
-        }),
+          env: { ...env },
+          pathToClaudeCodeExecutable: executable,
+          systemPrompt: system,
+          settingSources: [],
+          persistSession: false,
+          settings: { autoMemoryEnabled: false, disableAllHooks: true },
+          tools: [],
+          allowedTools: [],
+          permissionMode: "dontAsk",
+          // No `mcpServers`: the CLI then starts none, and the runner skips its MCP registration wait.
+          strictMcpConfig: true,
+          includePartialMessages: true,
+          thinking: { type: "disabled" },
+          effort: "low",
+        },
         privatePayloads: true,
         awaitExit: true,
       })
@@ -388,7 +370,6 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
         if (env === undefined) return { unavailable: "not-configured" } as const;
         return {
           destination: ANTHROPIC_ORIGIN,
-          label: `${input.displayName ?? "Claude"} (${new URL(ANTHROPIC_ORIGIN).host})`,
           // Neither a path nor an environment value can hold NUL, so this key is unambiguous.
           launch: [input.config.binaryPath, ...Object.entries(env).sort().flat()].join("\0"),
           open: ({ threadId, system }) => openSession(env, threadId, system),

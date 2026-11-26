@@ -77,12 +77,10 @@ export class VoiceSessionService extends Context.Service<
 interface Turn {
   readonly utteranceId: string;
   readonly startedAt: number;
-  replyId: string | null;
-  spoke: boolean;
-  ended: boolean;
+  replyId: string | null; // the reply a cut may name; null before its first event and once cut
+  phase: "replying" | "cutting" | "ended"; // busy while cutting, so the next turn sees only heard words
   delegated: boolean;
-  cut: "applying" | "applied" | null; // busy while applying, so the next turn sees only heard words
-  fiber: Fiber.Fiber<void> | null; // the engine's reply; a cut cancels it before it counts as applied
+  fiber: Fiber.Fiber<void> | null; // the engine's reply; a cut cancels it before the cut ends
 }
 
 interface Session {
@@ -200,7 +198,7 @@ const make = Effect.gen(function* () {
     const turn = session.turn;
     const current =
       turn !== null &&
-      !turn.ended &&
+      turn.phase === "replying" &&
       turn.utteranceId === event.utteranceId &&
       (event.type === "delegate" || turn.replyId === null || turn.replyId === event.replyId);
     // At most one delegate per utterance, and only while its own turn is replying.
@@ -210,20 +208,17 @@ const make = Effect.gen(function* () {
         utteranceId: event.utteranceId,
       });
     }
-    const now = yield* Clock.currentTimeMillis;
+    // Updated before anything yields, so an interrupt in between sees this event applied.
     if (event.type === "delegate") {
       turn.delegated = true;
-    } else {
-      if (event.type === "reply.delta" && !turn.spoke) {
-        turn.spoke = true;
-        yield* record(session, Metrics.voiceTurnEngineFirstDelta, now - turn.startedAt);
-      }
-      turn.replyId = event.replyId;
-      if (event.type === "reply.end") {
-        turn.ended = true;
-        yield* record(session, Metrics.voiceTurnEngineReply, now - turn.startedAt);
-      }
+      return yield* enqueue(session, event);
     }
+    const first = event.type === "reply.delta" && turn.replyId === null;
+    turn.replyId = event.replyId;
+    if (event.type === "reply.end") turn.phase = "ended";
+    const elapsed = (yield* Clock.currentTimeMillis) - turn.startedAt;
+    if (first) yield* record(session, Metrics.voiceTurnEngineFirstDelta, elapsed);
+    if (event.type === "reply.end") yield* record(session, Metrics.voiceTurnEngineReply, elapsed);
     yield* enqueue(session, event);
   });
 
@@ -296,7 +291,7 @@ const make = Effect.gen(function* () {
       startSession(principal, start, events),
     );
 
-  const busy = ({ turn }: Session) => turn !== null && (!turn.ended || turn.cut === "applying");
+  const busy = ({ turn }: Session) => turn !== null && turn.phase !== "ended";
 
   // `heard`: the server supplied the transcript, so the client learns it before the turn's events.
   const startTurn = Effect.fnUntraced(function* (
@@ -316,10 +311,8 @@ const make = Effect.gen(function* () {
       utteranceId,
       startedAt: now,
       replyId: null,
-      spoke: false,
-      ended: false,
+      phase: "replying",
       delegated: false,
-      cut: null,
       fiber: null,
     };
     session.turn = turn;
@@ -339,8 +332,9 @@ const make = Effect.gen(function* () {
               Effect.andThen(
                 Effect.suspend(() => {
                   if (session.turn?.utteranceId !== utteranceId) return Effect.void;
-                  // Ended, not cleared: the client may still cut it at what it played.
-                  session.turn.ended = true;
+                  // Ended, not cleared: the client may still cut it at what it played. A cut in
+                  // progress keeps it busy until it ends.
+                  if (session.turn.phase === "replying") session.turn.phase = "ended";
                   const reason = Option.getOrUndefined(Cause.findErrorOption(cause))?.failure;
                   return enqueue(session, {
                     type: "error",
@@ -429,23 +423,21 @@ const make = Effect.gen(function* () {
         return yield* startTurn(session, engine, message.utteranceId, message.transcript, false);
       case "interrupt": {
         const turn = session.turn;
-        if (turn === null || turn.replyId !== message.replyId || turn.cut !== null)
-          return yield* refuse("not-current");
-        // The rest of a cut reply is dropped, and the engine stops making it before the next turn
-        // may start. A cut that fails or is cancelled leaves the engine's history unknown, so the
-        // session closes and the client reopens with its own.
-        turn.ended = true;
-        turn.cut = "applying";
+        if (turn === null || turn.replyId !== message.replyId) return yield* refuse("not-current");
+        // The engine stops the reply before the next turn may start. A cut that fails leaves its
+        // history unknown, so the session closes and the client reopens with its own.
+        turn.replyId = null;
+        turn.phase = "cutting";
         return yield* inSession(
           session,
           engine
-            .interrupt({ replyId: message.replyId, heardChars: message.heardChars })
+            .interrupt(message.heardChars)
             .pipe(Effect.andThen(turn.fiber === null ? Effect.void : Fiber.interrupt(turn.fiber))),
         ).pipe(
           Effect.onExit((exit) =>
             Exit.isSuccess(exit)
               ? Effect.sync(() => {
-                  turn.cut = "applied";
+                  turn.phase = "ended";
                 })
               : close(session, "engine-closed"),
           ),

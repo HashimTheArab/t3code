@@ -12,7 +12,7 @@ export type FakeVoiceEngineCall =
   | { readonly type: "open"; readonly threadId: ThreadId; readonly history: FrontModelHistory }
   | { readonly type: "turn"; readonly utteranceId: string; readonly transcript: string }
   | { readonly type: "context"; readonly stateBlock: string }
-  | { readonly type: "interrupt"; readonly replyId: string; readonly heardChars: number }
+  | { readonly type: "interrupt"; readonly heardChars: number }
   // A gated call that was interrupted before its gate opened.
   | { readonly type: "cancelled"; readonly call: "context" | "interrupt" | "turn" }
   | { readonly type: "prewarm" }
@@ -87,8 +87,8 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
           Queue.offer(calls, { type: "context", stateBlock }).pipe(
             Effect.andThen(gated("context", options.contextGate)),
           ),
-        interrupt: (input) =>
-          Queue.offer(calls, { type: "interrupt", ...input }).pipe(
+        interrupt: (heardChars) =>
+          Queue.offer(calls, { type: "interrupt", heardChars }).pipe(
             Effect.andThen(gated("interrupt", options.interruptGate)),
           ),
         prewarm: Queue.offer(calls, { type: "prewarm" }).pipe(Effect.asVoid),

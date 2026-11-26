@@ -311,11 +311,8 @@ export function createFrontModel(host: FrontModelHost) {
     send(target, { type: "trace", utteranceId: entry.id, ...marks }).catch(() => undefined);
   }
 
-  /**
-   * Once the reply ended, every clause left the queue and its delegate was decided; or at a cut.
-   * The exchange keeps its whole reply only when all of it reached the user; otherwise the engine
-   * is told what was heard, so both sides settle it alike.
-   */
+  // Once the reply ended, played out and its delegate was decided, or at a cut. A reply not heard
+  // whole is kept, and told to the engine, at what was heard, so both sides settle it alike.
   function settle(entry: Turn) {
     if (turn !== entry) return;
     if (!entry.cut && (!entry.ended || entry.clauses.size > 0 || entry.held || entry.preview))
@@ -351,10 +348,8 @@ export function createFrontModel(host: FrontModelHost) {
     trace(entry);
   }
 
-  /**
-   * Ends the awaited turn: its audio stops and a delegate not yet admitted is dropped. Offered back
-   * as `row` when one was held, when the front model never had it, or (`open`) its reply was open.
-   */
+  // Stops the awaited turn's audio and drops a delegate not yet admitted; offered back as `row` when
+  // one was held, the front model never had it, or (`open`) its reply was open.
   function cut(entry: Turn, row: SpokenRecoveryReason | null, open: boolean) {
     if (turn !== entry || entry.cut) return;
     const offered =

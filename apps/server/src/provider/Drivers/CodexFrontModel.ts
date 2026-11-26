@@ -1,4 +1,3 @@
-import type { ThreadId } from "@t3tools/contracts";
 import {
   FrontModelError,
   type FrontModelRoute,
@@ -23,7 +22,6 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as CodexClient from "effect-codex-app-server/client";
-import type * as CodexError from "effect-codex-app-server/errors";
 import type * as CodexProtocol from "effect-codex-app-server/protocol";
 
 import { makeCodexAppServerSpawnCommand } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -165,7 +163,6 @@ const turnFailure = (turn: unknown, spoke: boolean): FrontModelError["reason"] |
 };
 
 export interface CodexFrontModelInput {
-  readonly displayName: string | undefined;
   readonly binaryPath: string;
   readonly homePath: string; // resolved; empty for Codex's default home
   readonly processEnv: NodeJS.ProcessEnv;
@@ -363,10 +360,7 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
             if (tripped) return yield* failedError();
             yield* verifyAccount;
             const turnScope = yield* Effect.scope;
-            let handOff:
-              | Exit.Exit<Effect.Effect<unknown, CodexError.CodexAppServerError>, unknown>
-              | undefined;
-            yield* guard(
+            const answered = yield* guard(
               client.raw
                 .send("turn/start", {
                   threadId,
@@ -374,17 +368,10 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
                   effort: "low",
                   summary: "none",
                 })
-                .pipe(
-                  Scope.provide(turnScope),
-                  Effect.exit,
-                  Effect.map((exit) => {
-                    handOff = exit;
-                  }),
-                ),
+                .pipe(Scope.provide(turnScope), Effect.exit),
             );
-            if (handOff === undefined || Exit.isFailure(handOff)) return yield* failedError();
             // Awaited outside the guard, so a slow answer never holds the settings.
-            yield* handOff.value.pipe(Effect.mapError(failedError));
+            yield* answered.pipe(Effect.flatten, Effect.mapError(failedError));
             const speaking = new Set<unknown>();
             let done = false;
             const pull: Effect.Effect<string, FrontModelError | Cause.Done> = Effect.gen(
@@ -456,14 +443,12 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
           if (!runnable) return { unavailable: "not-configured" } as const;
           return {
             destination: CHATGPT_ORIGIN,
-            label: `${input.displayName ?? "Codex"} (${new URL(CHATGPT_ORIGIN).host})`,
             // No part can hold NUL, so the key is unambiguous. The sign-in lives in auth.json, not
             // the environment; that file's watch refreshes this snapshot.
             launch: [...spawned, snapshot.auth.email ?? "", snapshot.auth.workspaceId ?? ""].join(
               "\0",
             ),
-            open: ({ system }: { readonly threadId: ThreadId; readonly system: string }) =>
-              openSession(system),
+            open: ({ system }) => openSession(system),
           } satisfies FrontModelRoute;
         }),
       ),

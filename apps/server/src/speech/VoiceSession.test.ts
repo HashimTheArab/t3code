@@ -6,6 +6,7 @@ import {
   type VoiceSessionClientMessage,
   type VoiceSessionEvent,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -85,10 +86,9 @@ const openSession = Effect.fn("test.openSession")(function* (
     next: Queue.take(events),
     send: (message: VoiceSessionClientMessage) => service.send(principal, sessionId, message),
     refused: (message: VoiceSessionClientMessage) =>
-      service.send(principal, sessionId, message).pipe(
-        Effect.flip,
-        Effect.map((error) => error.code),
-      ),
+      service
+        .send(principal, sessionId, message)
+        .pipe(Effect.match({ onFailure: (error) => error.code, onSuccess: () => "accepted" })),
   };
 });
 
@@ -216,9 +216,9 @@ it.effect(
       assert.deepStrictEqual(yield* session.next, delta("r3", "u3", "Stopping."));
       assert.deepStrictEqual((yield* takeCalls(fake.calls, 6)).slice(1), [
         { type: "turn", utteranceId: "u1", transcript: "status" },
-        { type: "interrupt", replyId: "r1", heardChars: 4 },
+        { type: "interrupt", heardChars: 4 },
         { type: "turn", utteranceId: "u2", transcript: "which ones" },
-        { type: "interrupt", replyId: "r2", heardChars: 2 },
+        { type: "interrupt", heardChars: 2 },
         { type: "turn", utteranceId: "u3", transcript: "stop" },
       ]);
     }).pipe(Effect.scoped),
@@ -307,18 +307,38 @@ it.effect("a cut keeps the turn busy until the engine applied it, and a lost cut
     const interruptGate = yield* Deferred.make<void>();
     const fake = yield* makeFakeVoiceEngine({ interruptGate });
     const service = yield* serviceWith(fake.engine);
-    const session = yield* openSession(service);
+    // The engine's events fiber stalls at its next clock read, so the cut lands mid reply.end.
+    const [clockRead, clockGo] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()];
+    const clock = yield* Clock.Clock;
+    let stall = false;
+    const stalling: Clock.Clock = {
+      ...clock,
+      currentTimeMillis: Effect.suspend(() => {
+        if (!stall) return clock.currentTimeMillis;
+        stall = false;
+        return Deferred.succeed(clockRead, undefined).pipe(
+          Effect.andThen(Deferred.await(clockGo)),
+          Effect.andThen(clock.currentTimeMillis),
+        );
+      }),
+    };
+    const session = yield* openSession(service).pipe(Effect.provideService(Clock.Clock, stalling));
     yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "status" });
-    yield* fake.emit(delta("r1", "u1", "Two tests fail."), end("r1", "u1"));
-    yield* takeN(session.events, 2);
-    // Cut after reply.end: the next turn waits for heardChars, so its history holds only heard words.
+    yield* fake.emit(delta("r1", "u1", "Two tests fail."));
+    yield* session.next;
+    stall = true;
+    yield* fake.emit(end("r1", "u1"));
+    yield* Deferred.await(clockRead);
+    // The next turn waits for heardChars, so its history holds only heard words.
     const cutting = yield* session
       .send({ type: "interrupt", replyId: "r1", heardChars: 4 })
       .pipe(Effect.forkScoped);
     assert.deepStrictEqual((yield* takeCalls(fake.calls, 3)).slice(1), [
       { type: "turn", utteranceId: "u1", transcript: "status" },
-      { type: "interrupt", replyId: "r1", heardChars: 4 },
+      { type: "interrupt", heardChars: 4 },
     ]);
+    yield* Deferred.succeed(clockGo, undefined);
+    assert.deepStrictEqual(yield* session.next, end("r1", "u1"));
     assert.strictEqual(
       yield* session.refused({ type: "utterance", utteranceId: "u2", transcript: "which ones" }),
       "turn-busy",
@@ -396,7 +416,7 @@ it.effect(
       yield* session.send({ type: "interrupt", replyId: "r1", heardChars: 3 });
       assert.deepStrictEqual((yield* takeCalls(fake.calls, 4)).slice(1), [
         { type: "turn", utteranceId: "u1", transcript: "read it" },
-        { type: "interrupt", replyId: "r1", heardChars: 3 },
+        { type: "interrupt", heardChars: 3 },
         cancelled("turn"),
       ]);
       yield* session.send({ type: "utterance", utteranceId: "u2", transcript: "the second" });

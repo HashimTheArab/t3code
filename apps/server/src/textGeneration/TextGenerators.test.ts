@@ -249,7 +249,8 @@ it.effect("checks unsaved settings, keeping the saved key behind a redaction mar
 
 describe("front model streaming", () => {
   const SYSTEM = "You are the voice front.";
-  const ask = { system: SYSTEM, message: "The user just said: hi", recheck: Effect.void };
+  const warmup = { system: SYSTEM, guard: <A>(send: Effect.Effect<A>) => send };
+  const ask = { ...warmup, message: "The user just said: hi" };
   const MANAGED: ManagedPolicySummary = {
     organization: "Example Corp",
     lockedSettings: [],
@@ -547,9 +548,7 @@ describe("front model streaming", () => {
         expect(yield* Fiber.join(other)).toBe("failed");
 
         // The pre-warm writes the same cached prefix, with none of the user's words.
-        const warming = yield* front
-          .prewarm({ system: SYSTEM, recheck: Effect.void })
-          .pipe(Effect.forkScoped);
+        const warming = yield* front.prewarm(warmup).pipe(Effect.forkScoped);
         const warm = yield* fake.next;
         expect(warm.json).toMatchObject({
           max_tokens: 0,
@@ -572,9 +571,7 @@ describe("front model streaming", () => {
       body: string | { readonly written: number; readonly read: number },
     ) =>
       Effect.gen(function* () {
-        const warming = yield* front
-          .prewarm({ system: SYSTEM, recheck: Effect.void })
-          .pipe(Effect.forkScoped);
+        const warming = yield* front.prewarm(warmup).pipe(Effect.forkScoped);
         const call = yield* fake.next;
         call.respond();
         call.send(
@@ -595,7 +592,7 @@ describe("front model streaming", () => {
       });
     const nextPrewarm = (fake: Api, front: TextGenerators.FrontModelEndpoint) =>
       Effect.race(
-        front.prewarm({ system: SYSTEM, recheck: Effect.void }).pipe(Effect.as("skipped")),
+        front.prewarm(warmup).pipe(Effect.as("skipped")),
         fake.next.pipe(Effect.as("sent")),
       );
 
@@ -610,7 +607,7 @@ describe("front model streaming", () => {
           yield* warm(fake, uncached, { written: 0, read: 0 });
           expect(yield* nextPrewarm(fake, uncached)).toBe("skipped");
           // A skipped pre-warm reports that it sent nothing.
-          expect(yield* uncached.prewarm({ system: SYSTEM, recheck: Effect.void })).toBe(false);
+          expect(yield* uncached.prewarm(warmup)).toBe(false);
         }),
       ),
     );

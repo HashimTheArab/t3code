@@ -5,8 +5,7 @@ import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
 /**
- * Why a front-model request failed, as a code only: vendor text and request details can echo the
- * key or the user's words. `incomplete` is a reply cut short (output limit, refusal, no end);
+ * A code only: vendor text can echo the key or the user's words. `incomplete` is a reply cut short;
  * `usage-limit`, `auth-failed` and `policy-blocked` mean the instance can no longer run it.
  */
 export class FrontModelError extends Schema.TaggedError<FrontModelError>()("FrontModelError", {
@@ -17,8 +16,10 @@ export class FrontModelError extends Schema.TaggedError<FrontModelError>()("Fron
     "auth-failed",
     "policy-blocked",
   ]),
-  status: Schema.optional(Schema.Number),
 }) {}
+
+/** Runs `send`, the hand-off of the user's words, under the consent check, or stops the call. */
+export type FrontModelGuard = <A>(send: Effect.Effect<A>) => Effect.Effect<A, FrontModelError>;
 
 // What a front-model CLI needs to start, sign in and reach the network. Nothing here configures it.
 const FRONT_MODEL_PROCESS_VARIABLES = [
@@ -83,7 +84,6 @@ export interface ProviderFrontModel {
 /** One resolved route; its launch credentials stay inside `open`. */
 export interface FrontModelRoute {
   readonly destination: string; // the origin the user's words go to
-  readonly label: string;
   readonly launch: string; // the launch environment, credentials included; never shown or logged
   /** Closing the scope ends the session and waits for its process to exit. */
   open(input: {
@@ -93,13 +93,10 @@ export interface FrontModelRoute {
 }
 
 export interface ProviderFrontModelSession {
-  /**
-   * One reply's text deltas. `send` runs the hand-off of the user's words, and the caller wraps
-   * it in its consent check. Ending the stream early leaves the session not `reusable`.
-   */
+  /** One reply's text deltas; ending the stream early leaves the session not `reusable`. */
   turn(input: {
     readonly message: string;
-    readonly guard: (send: Effect.Effect<void>) => Effect.Effect<void, FrontModelError>;
+    readonly guard: FrontModelGuard;
   }): Stream.Stream<string, FrontModelError>;
   /** False once it may still hold an earlier turn, so the caller replaces it. */
   reusable(): boolean;

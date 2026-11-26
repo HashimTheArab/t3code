@@ -34,7 +34,6 @@ import {
 /** A text generator model a voice front model may stream from, holding the key it was granted with. */
 export interface FrontModelEndpoint {
   readonly destination: string; // the origin the user's words go to
-  readonly label: string;
   readonly stream: (
     request: Omit<FrontModelRequest, "model"> & { readonly message: string },
   ) => Stream.Stream<string, FrontModelError>;
@@ -78,14 +77,6 @@ const generatorLabel = (config: TextGeneratorConfig) => {
     return new URL(config.baseUrl).host;
   } catch {
     return "The model API";
-  }
-};
-
-const originOf = (baseUrl: string) => {
-  try {
-    return new URL(baseUrl).origin;
-  } catch {
-    return undefined;
   }
 };
 
@@ -228,7 +219,7 @@ export const make = Effect.gen(function* () {
     if (allowListed) return { unavailable: "policy-blocked" } as const;
     const config = textGeneratorForSelection(settings, id);
     if (config === undefined || !config.enabled) return { unavailable: "not-configured" } as const;
-    const destination = originOf(config.baseUrl);
+    const destination = URL.parse(config.baseUrl)?.origin;
     if (destination === undefined) return { unavailable: "not-configured" } as const;
     // An unreadable secret never falls back to no key; only a keyless OpenAI-compatible host may
     // have none.
@@ -238,12 +229,14 @@ export const make = Effect.gen(function* () {
     if (apiKey === undefined || (apiKey === "" && config.kind === "anthropic")) {
       return { unavailable: "not-configured" } as const;
     }
-    const label = generatorLabel(config);
-    const connection = { baseUrl: config.baseUrl, apiKey, label } satisfies TextGeneratorConnection;
+    const connection = {
+      baseUrl: config.baseUrl,
+      apiKey,
+      label: generatorLabel(config),
+    } satisfies TextGeneratorConnection;
     const driver = TEXT_GENERATOR_DRIVERS[config.kind];
     return {
       destination,
-      label,
       stream: (request) =>
         driver
           .stream(connection, { ...request, model })

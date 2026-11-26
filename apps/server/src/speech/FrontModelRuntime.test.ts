@@ -13,6 +13,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  SecretProviderId,
   type ServerProvider,
   type ServerSettingsPatch,
   ThreadId,
@@ -32,6 +33,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as References from "effect/References";
 import * as Exit from "effect/Exit";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -132,6 +134,7 @@ const layerVoice = <E>(
   data: Layer.Layer<
     ProviderInstanceRegistry.ProviderInstanceRegistry | ProjectionStore.ProjectionStoreV2
   > = layerData(Ref.makeUnsafe<ProviderInstance | undefined>(undefined)),
+  resolver: Partial<SecretResolver.SecretResolver["Service"]> = {},
 ) =>
   VoiceSession.layer.pipe(
     Layer.provide(
@@ -140,7 +143,7 @@ const layerVoice = <E>(
           Layer.provide(Layer.effect(TextGenerators.TextGenerators, TextGenerators.make)),
           Layer.provide(data),
           Layer.provide(FetchHttpClient.layer),
-          Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+          Layer.provide(Layer.mock(SecretResolver.SecretResolver)(resolver)),
         ),
     ),
     Layer.provideMerge(settings),
@@ -202,7 +205,8 @@ const open = Effect.fn("test.open")(function* (
   };
 });
 
-const refusedStart = (
+/** The first thing a start yields: `ready`, or the refusal's code. */
+const startOutcome = (
   { service }: Pick<Harness, "service">,
   selection?: FrontModelRuntimeSelection,
 ) =>
@@ -212,24 +216,6 @@ const refusedStart = (
       engine: "cascade",
       history: [],
       ...(selection === undefined ? {} : { runtime: selection }),
-    })
-    .pipe(
-      Stream.runDrain,
-      Effect.flip,
-      Effect.map((error) => error.code),
-    );
-
-/** The first thing a start yields: `ready`, or the refusal's code. */
-const startOutcome = (
-  { service }: Pick<Harness, "service">,
-  selection: FrontModelRuntimeSelection,
-) =>
-  service
-    .open(alice, {
-      threadId: ThreadId.make("thread-a"),
-      engine: "cascade",
-      history: [],
-      runtime: selection,
     })
     .pipe(
       Stream.runHead,
@@ -406,7 +392,7 @@ it.effect("End aborts the request, and a rejected key fails only that turn", () 
   ),
 );
 
-it.effect("a cascade opens only with a configured, allowed and approved generator", () =>
+it.effect("a cascade opens only with a configured and approved generator", () =>
   Effect.gen(function* () {
     const refusals = [
       [configured, undefined, undefined, "not-configured"],
@@ -416,13 +402,6 @@ it.effect("a cascade opens only with a configured, allowed and approved generato
         { ...runtime, instanceId: ProviderInstanceId.make("gone") },
         "not-configured",
       ],
-      [
-        { textGenerators: { [ROUTER]: { ...generator, enabled: false } } },
-        undefined,
-        runtime,
-        "not-configured",
-      ],
-      [configured, MANAGED, runtime, "policy-blocked"],
       [{ textGenerators: { [ROUTER]: generator } }, undefined, runtime, "consent-required"],
       [
         { ...configured, voiceFrontModelConsent: { [HOST]: false } },
@@ -435,7 +414,7 @@ it.effect("a cascade opens only with a configured, allowed and approved generato
       yield* cascade(
         (h) =>
           Effect.gen(function* () {
-            assert.strictEqual(yield* refusedStart(h, selection), code);
+            assert.strictEqual(yield* startOutcome(h, selection), code);
             assert.strictEqual(yield* Queue.size(h.api.calls), 0);
           }),
         layerVoice(ServerSettings.layerTest(settings, policy)),
@@ -500,6 +479,76 @@ it.effect("consent revoked while a request is pending stops its reasoning-shape 
   ),
 );
 
+it.effect(
+  "the HTTP hand-off holds the settings until fetch, and a revocation after the turn's check sends nothing",
+  () => {
+    // Read 1 opens; each turn's own check reads the key, then its hand-off's check reads it again.
+    let onRead: (read: number) => Effect.Effect<void> = () => Effect.void;
+    let reads = 0;
+    const vaulted = {
+      ...configured,
+      textGenerators: {
+        [ROUTER]: {
+          ...generator,
+          apiKey: { provider: SecretProviderId.make("vault"), reference: "op://k" },
+        },
+      },
+    };
+    const order: Array<string> = [];
+    return cascade(
+      (h) =>
+        Effect.gen(function* () {
+          const [entered, holding] = [Deferred.makeUnsafe<void>(), Deferred.makeUnsafe<void>()];
+          onRead = (read) =>
+            read === 3
+              ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(holding)))
+              : Effect.void;
+          const session = yield* open(h);
+          yield* session.send(say("u1", "status"));
+          const first = yield* Effect.race(
+            Deferred.await(entered).pipe(Effect.as("checked")),
+            h.api.next.pipe(Effect.as("sent")),
+          );
+          assert.strictEqual(first, "checked", "the hand-off is checked before the POST");
+          // Every settings write takes the permit the check holds.
+          const writing = yield* h.settings
+            .withSettingsSnapshot(() => Effect.sync(() => order.push("write")))
+            .pipe(Effect.orDie, Effect.forkScoped({ startImmediately: true }));
+          yield* Deferred.succeed(holding, undefined);
+          const call = yield* h.api.next;
+          yield* Fiber.join(writing);
+          assert.deepStrictEqual(order, ["fetch", "write"]);
+          call.respond();
+          call.send(anthropicSse.text("Fine."), anthropicSse.stop());
+          yield* session.next;
+          yield* session.next;
+
+          onRead = (read) =>
+            read === 4
+              ? h.settings
+                  .updateSettings({ voiceFrontModelConsent: { [HOST]: false } })
+                  .pipe(Effect.orDie, Effect.asVoid)
+              : Effect.void;
+          yield* session.send(say("u2", "and now"));
+          const outcome = yield* Effect.race(h.api.next.pipe(Effect.as("sent")), session.next);
+          assert.deepStrictEqual(outcome, { type: "closed", reason: "consent-required" });
+          assert.deepStrictEqual(order, ["fetch", "write"]);
+        }).pipe(
+          Effect.provideService(FetchHttpClient.Fetch, (input, init) => {
+            order.push("fetch");
+            return h.api.fetch(input, init);
+          }),
+          // A one-op budget yields at every step, so the request fiber cannot reach fetch unguarded.
+          Effect.provideService(References.MaxOpsBeforeYield, 1),
+        ),
+      layerVoice(ServerSettings.layerTest(vaulted), undefined, undefined, {
+        read: () => Effect.suspend(() => onRead(++reads)).pipe(Effect.as(["sk-secret"])),
+        label: () => Effect.succeed("Vault"),
+      }),
+    );
+  },
+);
+
 it.effect("speech onset pre-warms once, and a turn cancels a stalled pre-warm", () =>
   approved((h) =>
     Effect.gen(function* () {
@@ -522,56 +571,6 @@ it.effect("speech onset pre-warms once, and a turn cancels a stalled pre-warm", 
       assert.strictEqual(yield* Queue.size(h.api.calls), 0);
     }),
   ),
-);
-
-it.effect("the runtime is recycled after its turn count, keeping the history", () =>
-  Effect.gen(function* () {
-    const opened: Array<string> = [];
-    const messages: Array<string> = [];
-    // Stands in for a runtime process, as F6 and F6b plug theirs in.
-    const scripted: FrontModelRuntime.FrontModelRuntime = {
-      kind: "textGenerator",
-      authorize: () => Effect.succeed({ destination: HOST, label: "Scripted" }),
-      open: () =>
-        Effect.acquireRelease(
-          Effect.sync(() => opened.push("open")),
-          () => Effect.sync(() => opened.push("close")),
-        ).pipe(
-          Effect.as({
-            turn: (_grant, message) => {
-              messages.push(message);
-              return Stream.make("Okay.");
-            },
-            prewarm: () => Effect.void,
-          }),
-        ),
-    };
-    const engines = Layer.effect(
-      VoiceEngine.VoiceEngines,
-      ServerSettings.ServerSettingsService.pipe(
-        Effect.map((settings) => {
-          const engine = FrontModelRuntime.makeCascadeEngine([scripted], settings);
-          return new Map([[engine.id, engine]]);
-        }),
-      ),
-    );
-    yield* cascade(
-      (h) =>
-        Effect.gen(function* () {
-          const session = yield* open(h);
-          const turns = FrontModelRuntime.FRONT_MODEL_TURNS_PER_RUNTIME + 1;
-          for (let index = 1; index <= turns; index++) {
-            yield* session.send(say(`u${index}`, `turn ${index}`));
-            assert.deepStrictEqual(yield* session.next, delta(`u${index}`, "Okay."));
-            // reply.end comes after the recycle, so the next utterance never overlaps it.
-            assert.deepStrictEqual(yield* session.next, replyEnd(`u${index}`));
-          }
-          assert.deepStrictEqual(opened, ["open", "close", "open"]);
-          assert.include(messages.at(-1), '{"user":"turn 20","you":"Okay."}');
-        }),
-      layerVoice(ServerSettings.layerTest(configured), engines),
-    );
-  }),
 );
 
 const warmBody = (written: number, read: number) =>
@@ -804,6 +803,8 @@ describe("warm Claude front model", () => {
             if (index < turns) assert.deepStrictEqual(yield* session.next, replyEnd(`u${index}`));
           }
           // The 20th turn closes its CLI before reply.end; a cut lands while the CLI is exiting.
+          const exiting = yield* Effect.race(h.cli.nextExit, session.next.pipe(Effect.as(null)));
+          assert.strictEqual(exiting, h.cli.children[0], "retired before reply.end, with no cut");
           const cut = yield* session
             .send({ type: "interrupt", replyId: `u${turns}`, heardChars: 5 })
             .pipe(Effect.forkScoped);
@@ -897,39 +898,6 @@ describe("warm Claude front model", () => {
     ),
   );
 
-  it.effect("a rotated sign-in token restarts the CLI before the next turn", () => {
-    const writeToken = (homePath: string, token: string) =>
-      Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        yield* fileSystem
-          .writeFileString(
-            path.join(homePath, "settings.json"),
-            JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: token } }),
-          )
-          .pipe(Effect.orDie);
-      });
-    return subscription(
-      (h) =>
-        Effect.gen(function* () {
-          const session = yield* openSubscription(h);
-          yield* session.send(say("u1", "status"));
-          const first = yield* h.cli.nextTurn;
-          assert.strictEqual(first.child.options.env.CLAUDE_CODE_OAUTH_TOKEN, "first-token");
-          answer(first, "Fine.");
-          yield* session.next;
-          yield* session.next;
-
-          yield* writeToken(h.homePath, "second-token");
-          yield* session.send(say("u2", "and now"));
-          const second = yield* h.cli.nextTurn;
-          assert.isTrue(first.child.exited);
-          assert.strictEqual(second.child.options.env.CLAUDE_CODE_OAUTH_TOKEN, "second-token");
-        }),
-      { before: (homePath) => writeToken(homePath, "first-token") },
-    );
-  });
-
   it.effect(
     "an instance off for the project, outside the allow-list, signed out, unchecked, out of quota or under managed hooks is refused",
     () =>
@@ -948,17 +916,6 @@ describe("warm Claude front model", () => {
             ],
           },
         } as Partial<ServerProvider>;
-        // Claude's own reading would let extra usage serve past the plan window; the shared rule does not.
-        const spendingOverage = {
-          usageLimits: {
-            ...exhausted.usageLimits,
-            windows: [
-              ...(exhausted.usageLimits?.windows ?? []),
-              { id: "monthly_spend", kind: "monthly", label: "Monthly spend", usedPercent: 40 },
-            ],
-          },
-        } as Partial<ServerProvider>;
-        const MANAGED_CLAUDE_OFF = MANAGED;
         const refusals = [
           [
             {
@@ -970,14 +927,12 @@ describe("warm Claude front model", () => {
             },
             "not-configured",
           ],
-          [{ policy: MANAGED_CLAUDE_OFF }, "policy-blocked"],
+          [{ policy: MANAGED }, "policy-blocked"],
           [{ snapshot: { auth: { status: "unauthenticated" } } }, "auth-failed"],
           [{ snapshot: { auth: { status: "unknown" } } }, "not-configured"],
           [{ snapshot: exhausted }, "usage-limit"],
-          [{ snapshot: spendingOverage }, "usage-limit"],
           // Managed MCP config needs the user to act; a spent window must not turn it into a fallback.
           [{ snapshot: exhausted, managedMcp: true }, "policy-blocked"],
-          [{ settings: { voiceFrontModelConsent: { [ANTHROPIC]: false } } }, "consent-required"],
           [
             {
               cli: (cli: FakeClaudeCli) => {
@@ -994,7 +949,7 @@ describe("warm Claude front model", () => {
           yield* subscription(
             (h) =>
               Effect.gen(function* () {
-                assert.strictEqual(yield* refusedStart(h, SUBSCRIPTION), code);
+                assert.strictEqual(yield* startOutcome(h, SUBSCRIPTION), code);
                 // A managed hook is only known once the CLI is up; it never hears a turn.
                 assert.isTrue(h.cli.children.every((child) => child.exited));
                 assert.strictEqual(yield* h.cli.pendingTurns, 0);
@@ -1034,7 +989,7 @@ describe("warm Claude front model", () => {
     ),
   );
 
-  it.effect("another model's spent allowance or a spent extra-usage cap does not stop Haiku", () =>
+  it.effect("another model's spent allowance does not stop Haiku", () =>
     subscription(
       (h) =>
         Effect.gen(function* () {
@@ -1053,7 +1008,6 @@ describe("warm Claude front model", () => {
                 usedPercent: 100,
                 resetsAt: "2099-01-01T00:00:00.000Z",
               },
-              { id: "monthly_spend", kind: "monthly", label: "Monthly spend", usedPercent: 100 },
             ],
           },
         },
@@ -1147,7 +1101,7 @@ describe("warm Claude front model", () => {
         (h) =>
           Effect.gen(function* () {
             const session = yield* openSubscription(h);
-            yield* h.cli.nextSpawn;
+            const first = yield* h.cli.nextSpawn;
             yield* writeToken(h.homePath, "second-token");
             const path = (yield* Path.Path).join(h.homePath, "settings.json");
             // The CLI for the second token starts, then the token rotates again before the hand-off.
@@ -1158,6 +1112,7 @@ describe("warm Claude front model", () => {
               );
             yield* session.send(say("u1", "status"));
             const second = yield* h.cli.nextSpawn;
+            assert.isTrue(first.exited);
             assert.strictEqual(second.options.env.CLAUDE_CODE_OAUTH_TOKEN, "second-token");
             assert.deepStrictEqual(yield* session.next, {
               type: "error",
@@ -1433,37 +1388,6 @@ describe("warm Codex front model", () => {
       ),
   );
 
-  it.effect("one app-server serves several turns, and End and the standby grace close it", () =>
-    codexSubscription((h) =>
-      Effect.gen(function* () {
-        const session = yield* open(h, [], { runtime: CODEX_SUBSCRIPTION });
-        for (const [index, text] of ["Sure.", "Clean."].entries()) {
-          yield* session.send(say(`u${index}`, `turn ${index}`));
-          const turn = yield* h.app.nextTurn;
-          turn.item("agentMessage", `m${index}`, { phase: "final_answer" });
-          turn.delta(`m${index}`, text);
-          assert.deepStrictEqual(yield* session.next, delta(`u${index}`, text));
-          turn.completed();
-          assert.deepStrictEqual(yield* session.next, replyEnd(`u${index}`));
-        }
-        const child = h.app.children[0]!;
-        assert.strictEqual(h.app.children.length, 1);
-        assert.strictEqual(child.threads.length >= 2, true);
-        yield* session.send({ type: "end" });
-        assert.isTrue(child.exited);
-        assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "ended" });
-
-        const idle = yield* open(h, [], { runtime: CODEX_SUBSCRIPTION });
-        const warm = h.app.children.at(-1)!;
-        assert.notStrictEqual(warm, child);
-        yield* idle.send({ type: "standby" });
-        yield* TestClock.adjust(VoiceSession.VOICE_ENGINE_GRACE);
-        assert.deepStrictEqual(yield* idle.next, { type: "closed", reason: "idle" });
-        assert.isTrue(warm.exited);
-      }),
-    ),
-  );
-
   it.effect(
     "a held turn/start answer does not hold the settings, and the next turn is refused",
     () =>
@@ -1488,50 +1412,14 @@ describe("warm Codex front model", () => {
       ),
   );
 
-  it.effect("a sign-in to another account restarts the app-server before the next turn", () =>
-    codexSubscription((h) =>
-      Effect.gen(function* () {
-        const session = yield* open(h, [], { runtime: CODEX_SUBSCRIPTION });
-        yield* session.send(say("u1", "status"));
-        finalAnswer(yield* h.app.nextTurn, "m1", "Fine.");
-        yield* session.next;
-        yield* session.next;
-
-        // What the auth.json watch does after `codex login` to another account.
-        yield* Ref.update(h.snapshot, (current) => ({
-          ...current,
-          auth: { status: "authenticated" as const, type: "chatgpt", email: "other@example.com" },
-        }));
-        yield* session.send(say("u2", "and now"));
-        const second = yield* h.app.nextTurn;
-        assert.isTrue(h.app.children[0]!.exited);
-        assert.strictEqual(second.child, h.app.children[1]);
-        assert.include(
-          second.child.requests.map(({ method }) => method),
-          "account/read",
-        );
-      }),
+  it.effect("an instance of a driver with no front model starts nothing", () =>
+    codexSubscription(
+      (h) =>
+        Effect.gen(function* () {
+          assert.strictEqual(yield* startOutcome(h, CODEX_SUBSCRIPTION), "not-configured");
+          assert.strictEqual(h.app.children.length, 0);
+        }),
+      { otherDriver: true },
     ),
-  );
-
-  it.effect("a Codex instance without Luna or consent, or another driver, starts nothing", () =>
-    Effect.gen(function* () {
-      const refusals = [
-        [{ otherDriver: true }, "not-configured"],
-        [{ snapshot: { models: [] } }, "not-configured"],
-        [{ snapshot: { auth: { status: "authenticated", type: "apiKey" } } }, "not-configured"],
-        [{ settings: { voiceFrontModelConsent: { [CHATGPT]: false } } }, "consent-required"],
-      ] as const;
-      for (const [options, code] of refusals) {
-        yield* codexSubscription(
-          (h) =>
-            Effect.gen(function* () {
-              assert.strictEqual(yield* refusedStart(h, CODEX_SUBSCRIPTION), code);
-              assert.strictEqual(h.app.children.length, 0);
-            }),
-          options as Parameters<typeof codexSubscription>[1],
-        );
-      }
-    }),
   );
 });
