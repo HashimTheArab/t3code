@@ -176,7 +176,7 @@ export function beginDeviceConversation(thread: ScopedThreadRef) {
 export function createDeviceSpeechOutput(onAudioStart: () => void = () => {}): SpeechOutput {
   return {
     kind: "device",
-    async speak(segment, { voice, rate, signal }) {
+    async speak(segment, { voice, rate, signal, onStart }) {
       const device = await loadDeviceVoice(voice, signal);
       if ("notice" in device) throw new Error(device.notice);
       const { speech, voice: chosen } = device;
@@ -196,7 +196,11 @@ export function createDeviceSpeechOutput(onAudioStart: () => void = () => {}): S
           reject(error);
         };
         const abort = () => finish(signal.reason);
-        utterance.onstart = onAudioStart;
+        // System speech reports no output latency.
+        utterance.onstart = () => {
+          onAudioStart();
+          onStart?.();
+        };
         utterance.onend = () => finish();
         utterance.onerror = (event) => finish(new Error(`System speech failed: ${event.error}`));
         signal.addEventListener("abort", abort, { once: true });

@@ -18,14 +18,17 @@ export {
   type UtteranceStart,
   type UtteranceTranscript,
 } from "./controller.ts";
+export { type ConversationEngine, type EngineLink, type FrontModelState } from "./frontModel.ts";
 export {
   type ConversationThreadView,
   createSpokenSendLedger,
+  type SpokenCorrection,
   type SpokenRecoveryReason,
   type SpokenRefusal,
   type SpokenSendItem,
   type SpokenLatest,
   type SpokenSendLedger,
+  type SpokenSettlement,
   type SpokenSubmit,
   type SpokenSubmitOutcome,
 } from "./ledger.ts";
@@ -37,6 +40,7 @@ export {
 export { createOnsetGate, type EnergyFrame, type Onset, type OnsetGate } from "./onset.ts";
 export { isStopPhrase, type TranscriptLanguage } from "@t3tools/shared/voicePhrases";
 export {
+  type SpeechClause,
   type SpeechCue,
   type SpeechDeps,
   type SpeechOutput,

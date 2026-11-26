@@ -59,6 +59,20 @@ describe("spoken sends", () => {
     },
   );
 
+  it("carry what was heard only when the front model rewrote it", () => {
+    const input = spokenTurnInput(
+      { runtimeMode: "approval-required", interactionMode: "plan" },
+      { ...send, text: "Rename foo to bar", spokenHeard: "do the second one" },
+      "queue",
+    );
+    expect(input.message.context).toStrictEqual({
+      version: 1,
+      spoken: true,
+      spokenHeard: "do the second one",
+      records: [],
+    });
+  });
+
   it.each([
     ["sent", AsyncResult.success(true), { kind: "sent" }],
     [

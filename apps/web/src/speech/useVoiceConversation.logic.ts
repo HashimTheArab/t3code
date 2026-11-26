@@ -25,7 +25,12 @@ export function spokenTurnInput(
       role: "user",
       text: send.text,
       attachments: [],
-      context: { version: 1, spoken: true, records: [] },
+      context: {
+        version: 1,
+        spoken: true,
+        ...(send.spokenHeard === undefined ? {} : { spokenHeard: send.spokenHeard }),
+        records: [],
+      },
     },
     runtimeMode: thread.runtimeMode,
     interactionMode: thread.interactionMode,
