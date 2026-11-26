@@ -3931,7 +3931,6 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
-              // Sessions outlive a socket, so a reconnected client can end its old one.
               Layer.provide(Layer.succeed(VoiceSession.VoiceSessionService, voiceSessions)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(

@@ -127,10 +127,8 @@ it("front model history round-trips through the client-held form and rejects an 
 
 const voiceClientMessages: ReadonlyArray<VoiceSessionClientMessage> = [
   { type: "context", stateBlock: "Thread state: running." },
-  { type: "utterance", utteranceId: "u1" },
   { type: "utterance", utteranceId: "u1", transcript: "run the tests" },
   { type: "interrupt", replyId: "r1", heardChars: 12 },
-  { type: "played", replyId: "r1" },
   { type: "standby" },
   { type: "resume" },
   { type: "trace", utteranceId: "u1", transcriptMs: 120.5, firstAudioMs: 700 },
@@ -172,9 +170,11 @@ it("voice session messages round-trip and unknown or out-of-bounds ones are reje
 
   for (const invalid of [
     { type: "audio", utteranceId: "u1" },
+    { type: "played", replyId: "r1" },
+    { type: "utterance", utteranceId: "u1" },
     { type: "context", stateBlock: "x".repeat(STATE_BLOCK_MAX_CHARS + 1) },
     { type: "utterance", utteranceId: "u1", transcript: "x".repeat(4_001) },
-    { type: "utterance", utteranceId: "x".repeat(129) },
+    { type: "utterance", utteranceId: "x".repeat(129), transcript: "hi" },
     { type: "interrupt", replyId: "r1", heardChars: -1 },
     { type: "trace", utteranceId: "u1", firstDeltaMs: 120_001 },
   ]) {

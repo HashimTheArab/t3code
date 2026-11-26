@@ -445,19 +445,17 @@ export const VoiceSessionClientMessage = Schema.Union([
     type: Schema.Literal("context"),
     stateBlock: Schema.String.check(Schema.isMaxLength(STATE_BLOCK_MAX_CHARS)),
   }),
-  // An id is usable once per session. Without a transcript, the next media stream may bind it.
+  // An id is usable once per session.
   Schema.Struct({
     type: Schema.Literal("utterance"),
     utteranceId: VoiceId,
-    transcript: Schema.optionalKey(VoiceTranscript),
+    transcript: VoiceTranscript,
   }),
   Schema.Struct({
     type: Schema.Literal("interrupt"),
     replyId: VoiceId,
     heardChars: NonNegativeInt,
   }),
-  // The reply ended and played in full.
-  Schema.Struct({ type: Schema.Literal("played"), replyId: VoiceId }),
   // Capture closed without End; the engine stays warm for a short grace.
   Schema.Struct({ type: Schema.Literal("standby") }),
   Schema.Struct({ type: Schema.Literal("resume") }),
@@ -537,9 +535,9 @@ export class VoiceSessionError extends Schema.TaggedError<VoiceSessionError>()(
       // Missing, closed or another principal's.
       "unknown-session",
       "utterance-claimed",
-      // A turn is still replying or its reply's playback outcome is outstanding.
+      // A turn is still replying.
       "turn-busy",
-      // An outcome for a reply that is not awaiting one.
+      // An interrupt for a reply other than the latest one.
       "not-current",
     ]),
   },

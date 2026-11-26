@@ -1,4 +1,4 @@
-import type { FrontModelHistory, ThreadId, VoiceEngineCapabilities } from "@t3tools/contracts";
+import type { FrontModelHistory, ThreadId } from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -17,7 +17,6 @@ export type FakeVoiceEngineCall =
 
 export interface FakeVoiceEngineOptions {
   readonly id?: string;
-  readonly capabilities?: VoiceEngineCapabilities;
   /** Each gate stalls that call until the test completes it. */
   readonly openGate?: Deferred.Deferred<void>;
   readonly closeGate?: Deferred.Deferred<void>;
@@ -39,11 +38,7 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
 
   const engine: VoiceEngine.VoiceEngine = {
     id,
-    capabilities: options.capabilities ?? {
-      input: "transcript",
-      output: "text",
-      bargeIn: "client",
-    },
+    capabilities: { input: "transcript", output: "text", bargeIn: "client" },
     open: Effect.fn("FakeVoiceEngine.open")(function* ({ threadId, history }) {
       yield* Queue.offer(calls, { type: "open", threadId, history });
       if (options.openGate) yield* Deferred.await(options.openGate);

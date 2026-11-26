@@ -969,7 +969,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
   ),
   Layer.provide(CloudSpeech.layer.pipe(Layer.provide(SecretResolver.layer))),
-  // One registry for every connection: /ws and the media socket resolve the same sessions.
+  // One registry shared by every connection.
   Layer.provide(VoiceSession.layer.pipe(Layer.provide(VoiceEngine.layer))),
   Layer.provide(layerServerSettings),
   Layer.provide(PreviewAutomationBroker.layer),
