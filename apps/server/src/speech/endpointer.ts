@@ -14,7 +14,7 @@ const CONFIRM_POSITIVE_FRAMES = 8;
 const CONFIRM_WINDOW_FRAMES = 16;
 const HANGOVER_FRAMES = 22;
 // Smart Turn trained on 200 ms of trailing silence; an unfinished thought may hold the pause to ~2 s.
-const TURN_ASK_FRAMES = 6;
+export const TURN_ASK_FRAMES = 6;
 const UNFINISHED_HANGOVER_FRAMES = 62;
 // A finished verdict ends the pause provisionally at 288 ms, then holds it as long again.
 const PROVISIONAL_FRAMES = 9;
@@ -55,10 +55,14 @@ export function createEndpointer() {
         voicedMs: speech.positives * FRAME_MS,
       } as const;
       const silent = index - speech.silentFrom + 1;
+      // A late verdict's hold is cut short so the 22-frame rule still ends the pause on time.
+      const last = speech.silentFrom + HANGOVER_FRAMES - 1;
       if (speech.holdUntil === undefined && speech.earlyPause === speech.silentFrom) {
         if (silent < PROVISIONAL_FRAMES) return;
-        speech.holdUntil = index + HOLD_FRAMES;
-        return { ...endpoint, provisional: true };
+        if (index < last) {
+          speech.holdUntil = Math.min(index + HOLD_FRAMES, last);
+          return { ...endpoint, provisional: true };
+        }
       }
       const hangover =
         speech.extendedPause === speech.silentFrom ? UNFINISHED_HANGOVER_FRAMES : HANGOVER_FRAMES;
@@ -116,11 +120,6 @@ export function createEndpointer() {
       if (frame - speech.silentFrom < TURN_ASK_FRAMES) return;
       speech.askedPause = speech.silentFrom;
       return speech.silentFrom;
-    },
-    /** Silence the plain 22-frame rule still waits for before it ends the current pause. */
-    silenceLeftMs(): number {
-      if (done || speech?.silentFrom === undefined) return 0;
-      return (HANGOVER_FRAMES - (frame - speech.silentFrom)) * FRAME_MS;
     },
     /** Holds that pause for an unfinished thought; ignored once speech resumed or the turn ended. */
     extend(pause: number) {

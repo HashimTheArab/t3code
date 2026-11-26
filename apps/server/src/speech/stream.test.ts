@@ -5,7 +5,6 @@ import { it } from "@effect/vitest";
 import { beforeEach, expect, type Mock, vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as PlatformError from "effect/PlatformError";
@@ -1509,16 +1508,26 @@ it.live("drops the worker of an ask in flight at teardown and prepares a fresh o
 // Bound streams: the session's engine gets the screened transcript from the server.
 const notUpdates = (events: ReadonlyArray<SpeechStreamEvent>) =>
   events.filter((event) => event.type !== "update");
-/** Streams `chunks` one at a time until `finished`; returns every event but updates. */
+/**
+ * Streams `chunks`, each after the last one's acknowledgement, until `finished`; returns every
+ * event but updates. Each `answers` entry settles the next ask once its chunk is acknowledged.
+ */
 const streamUntilFinished = (
   connection: ReturnType<typeof client>,
   chunks: ReadonlyArray<Float32Array | string>,
-  answers: ReadonlyArray<number> = [],
+  answers: ReadonlyArray<readonly [chunk: number, probability: number]> = [],
 ) =>
   Effect.gen(function* () {
-    for (const chunk of chunks) connection.socket.send(chunk);
-    for (const [index, probability] of answers.entries()) yield* answer(0, index + 1, probability);
     const seen: SpeechStreamEvent[] = [];
+    const settled = () => ["update", "finished"].includes(seen.at(-1)?.type ?? "");
+    for (const [index, chunk] of chunks.entries()) {
+      connection.socket.send(chunk);
+      do seen.push(yield* wait(connection.next()));
+      while (!settled());
+      if (seen.at(-1)?.type === "finished") return notUpdates(seen);
+      for (const [ask, [after, probability]] of answers.entries())
+        if (after === index + 1) yield* answer(0, ask + 1, probability);
+    }
     while (seen.at(-1)?.type !== "finished") seen.push(yield* wait(connection.next()));
     return notUpdates(seen);
   });
@@ -1661,7 +1670,7 @@ it.live("a confident pause ends provisionally, then finally with the held transc
       const { a, voice } = yield* boundWithTurn(route);
       // Audio after the final endpoint starts no utterance of its own and is not merged.
       const chunks = [...Array<Float32Array>(6).fill(pauseChunk), afterEndpoint];
-      const sent = yield* streamUntilFinished(a, chunks, [0.9]);
+      const sent = yield* streamUntilFinished(a, chunks, [[2, 0.9]]);
       expect(sent).toEqual([
         provisionalCut,
         finalCut,
@@ -1712,7 +1721,7 @@ it.live.each([
     Effect.gen(function* () {
       native.transcribe.mockImplementation(async (pcm) => cutShort(pcm));
       const { a, voice } = yield* boundWithTurn(route);
-      const sent = yield* streamUntilFinished(a, chunks, [0.9, 0.6]);
+      const sent = yield* streamUntilFinished(a, chunks, [[2, 0.9]]);
       const audio = joined(speech, ...chunks);
       const merged = sent[1];
       expect(sent).toEqual([
@@ -1743,18 +1752,18 @@ it.live.each([
 );
 
 it.live.each([
-  { case: "one chunk", chunks: [samples(30 * 512, 0)] },
-  { case: "ten chunks", chunks: Array<Float32Array>(10).fill(pauseChunk) },
-])("Smart Turn judges the same scored audio and ends the same way in $case", ({ chunks }) =>
+  { case: "an 8-frame chunk", chunks: [samples(8 * 512, 0), samples(10 * 512, 0)], asksAt: 1 },
+  { case: "3-frame chunks", chunks: Array<Float32Array>(6).fill(pauseChunk), asksAt: 2 },
+])("Smart Turn judges the same audio and ends the same way after $case", ({ chunks, asksAt }) =>
   withRoute((route) =>
     Effect.gen(function* () {
       const { a } = yield* boundWithTurn(route);
-      expect(yield* streamUntilFinished(a, chunks, [0.9])).toEqual([
+      expect(yield* streamUntilFinished(a, chunks, [[asksAt, 0.9]])).toEqual([
         provisionalCut,
         finalCut,
         { type: "finished", text: "utterance", turn: "started" },
       ]);
-      // Only the frames scored when the sixth silent one was: never the unjudged rest of a chunk.
+      // Audio up to the sixth silent frame, never the rest of the chunk that asked.
       expect(turnWorkers[0]?.asked).toEqual([joined(speech, samples(6 * 512, 0))]);
       expect(transcribed()).toEqual([{ pcm: utterance, vadPath: "vad.onnx" }]);
     }),
@@ -1851,22 +1860,19 @@ it.live(
         });
         const { a } = yield* boundWithTurn(route);
         const held = [pauseChunk, pauseChunk, pauseChunk, resumed];
-        for (const chunk of [...held, ...held, tail]) a.socket.send(chunk);
-        yield* answer(0, 1, 0.9);
-        yield* answer(0, 2, 0.9);
         const seen: SpeechStreamEvent[] = [];
-        while (seen.length < 2) {
-          const event = yield* wait(a.next());
-          if (event.type === "endpoint") seen.push(event);
+        for (const [index, chunk] of [...held, ...held].entries()) {
+          a.socket.send(chunk);
+          seen.push(...notUpdates(yield* events(a, index % 4 === 2 ? 2 : 1)));
+          if (index % 4 === 1) yield* answer(0, index < 4 ? 1 : 2, 0.9);
         }
         expect(seen).toEqual([
           provisionalCut,
           { ...provisionalCut, endSample: 33 * 512 + 3200, voicedMs: 24 * 32 },
         ]);
         first.resolve();
-        yield* answer(0, 3, 0.6);
         const end = 46 * 512 + 3200;
-        expect(yield* streamUntilFinished(a, [])).toEqual([
+        expect(yield* streamUntilFinished(a, [tail])).toEqual([
           { type: "endpoint", endSample: end, voicedMs: 28 * 32 },
           { type: "finished", text: "utterance", turn: "started" },
         ]);
@@ -1877,15 +1883,15 @@ it.live(
 
 const directLayer = speechLayer.pipe(Layer.provide(NodeServices.layer));
 const silentFrames = (frames: number) => new Uint8Array(samples(frames * 512, 0).buffer);
-/** A stream opened on the service itself, with Smart Turn loaded and `speech` scored. */
-const openDirect = (provisional: boolean) =>
+/** A stream opened on the service itself, with Smart Turn worker `worker` loaded and `speech` scored. */
+const openDirect = (provisional: boolean, worker = 0) =>
   Effect.gen(function* () {
     const stream = (yield* (yield* SpeechService.SpeechService).startEndpointingStream(
       DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
       undefined,
       provisional,
     ))!;
-    yield* wait(journal.seen("turn-loaded:0"));
+    yield* wait(journal.seen(`turn-loaded:${worker}`));
     expect(yield* stream.feed(new Uint8Array(speech.buffer))).toEqual([
       { type: "speech-start", startSample: 0 },
     ]);
@@ -1900,37 +1906,28 @@ const asksAgain = Effect.gen(function* () {
   expect(loadTurn).toHaveBeenCalledOnce();
 }).pipe(Effect.scoped);
 
-it.effect("a stalled Smart Turn ask on a bound stream ends the pause by the 22-frame rule", () =>
-  Effect.gen(function* () {
-    loadTurn.mockImplementation(async () => fakeTurn());
-    yield* Effect.gen(function* () {
-      const stream = yield* openDirect(true);
-      // All 22 silent frames are already here; only the ask at the sixth can hold them back.
-      const feeding = yield* stream.feed(silentFrames(22)).pipe(Effect.forkChild);
-      yield* wait(journal.seen("turn-asked:0:1"));
-      yield* TestClock.adjust("511 millis");
-      expect(feeding.pollUnsafe()).toBeUndefined();
-      yield* TestClock.adjust("1 millis");
-      expect(yield* Fiber.join(feeding)).toEqual([finalCut]);
-    }).pipe(Effect.scoped);
-    // Missing the silence budget is not a worker fault: Smart Turn stays loaded and enabled.
-    turnWorkers[0]!.verdicts[0]!.resolve(0.9);
-    yield* asksAgain;
-  }).pipe(Effect.provide(directLayer)),
-);
-
-it.effect("a bound stream ignores a verdict that lands after its wait gave up", () =>
-  Effect.gen(function* () {
-    loadTurn.mockImplementation(async () => fakeTurn());
-    const stream = yield* openDirect(true);
-    const feeding = yield* stream.feed(silentFrames(6)).pipe(Effect.forkChild);
-    yield* wait(journal.seen("turn-asked:0:1"));
-    yield* TestClock.adjust("512 millis");
-    expect(yield* Fiber.join(feeding)).toEqual([]);
-    yield* answer(0, 1, 0.9);
-    // Scored late, the pause still ends on the 22-frame rule and never provisionally.
-    expect(yield* stream.feed(silentFrames(16))).toEqual([finalCut]);
-  }).pipe(Effect.scoped, Effect.provide(directLayer)),
+it.effect.each([
+  { kind: "bound", provisional: true },
+  { kind: "unbound", provisional: false },
+])(
+  "a stalled Smart Turn ask never delays the $kind stream's endpoint, and closing it reloads at once",
+  ({ provisional }) =>
+    Effect.gen(function* () {
+      loadTurn.mockImplementation(async () => fakeTurn());
+      yield* Effect.gen(function* () {
+        const stream = yield* openDirect(provisional);
+        expect(yield* stream.feed(silentFrames(6))).toEqual([]);
+        yield* wait(journal.seen("turn-asked:0:1"));
+        expect(yield* stream.feed(silentFrames(16))).toEqual([finalCut]);
+      }).pipe(Effect.scoped);
+      expect(turnWorkers[0]?.dispose).toHaveBeenCalledOnce();
+      yield* Effect.gen(function* () {
+        const stream = yield* openDirect(false, 1);
+        yield* stream.feed(silentFrames(6));
+        yield* wait(journal.seen("turn-asked:1:1"));
+      }).pipe(Effect.scoped);
+      expect(loadTurn).toHaveBeenCalledTimes(2);
+    }).pipe(Effect.provide(directLayer)),
 );
 
 it.effect("an unbound stream applies a verdict slower than 600 ms and keeps Smart Turn", () =>

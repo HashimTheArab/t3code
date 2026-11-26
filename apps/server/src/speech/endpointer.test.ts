@@ -167,3 +167,20 @@ it.each([
       : [pauseEnd],
   );
 });
+
+it.each([
+  { after: 14, provisional: 15 },
+  { after: 20, provisional: 21 },
+  { after: 21, provisional: undefined },
+])("a confident verdict after silent frame $after still ends the pause at 22", (expected) => {
+  const endpointer = createEndpointer();
+  endpointer.push([...frames(10, 0.9), ...frames(expected.after, 0)]);
+  endpointer.endEarly(endpointer.askTurn()!);
+  const ends: [number, unknown][] = [];
+  for (let silent = expected.after + 1; !endpointer.done; silent++)
+    for (const event of endpointer.push([0])) ends.push([silent, event]);
+  expect(ends).toEqual([
+    ...(expected.provisional ? [[expected.provisional, { ...pauseEnd, provisional: true }]] : []),
+    [22, pauseEnd],
+  ]);
+});

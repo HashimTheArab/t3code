@@ -40,7 +40,12 @@ import {
   SPEECH_MODELS,
   type SpeechModel,
 } from "./model.ts";
-import { createEndpointer, type EndpointerEvent, VAD_FRAME_SAMPLES } from "./endpointer.ts";
+import {
+  createEndpointer,
+  type EndpointerEvent,
+  TURN_ASK_FRAMES,
+  VAD_FRAME_SAMPLES,
+} from "./endpointer.ts";
 import {
   listNativeSpeechGpuDevices,
   loadNativeSpeechModel,
@@ -1118,9 +1123,7 @@ const make = Effect.gen(function* () {
     const endpointer = createEndpointer();
     const received: Float32Array[] = [];
     let byteLength = 0;
-    let scored = 0; // samples Silero has scored; Smart Turn judges only these
     let cutoff: number | undefined;
-    let ignoredPause: number | undefined; // its verdict came too late for a bound stream's wait
     // A local transcription of a held provisional endpoint, reused only for the same range. A
     // discarded one is awaited, not interrupted: interrupting kills the speech process.
     let prefetch:
@@ -1151,27 +1154,18 @@ const make = Effect.gen(function* () {
         Effect.andThen(transcribeRange(end)),
       );
     const applyVerdict = (pause: number) => (probability: number) => {
-      if (pause === ignoredPause) return;
       if (probability <= SMART_TURN_UNFINISHED) endpointer.extend(pause);
       if (provisional && probability >= SMART_TURN_FINISHED) endpointer.endEarly(pause);
     };
-    const ask = (end: number) => {
+    // Judges the audio up to the asking frame, so chunk boundaries never change what is scored.
+    const ask = () => {
       const worker = turn;
       const pause = worker ? endpointer.askTurn() : undefined;
       if (!worker || pause === undefined) return undefined;
+      const end = (pause + TURN_ASK_FRAMES) * VAD_FRAME_SAMPLES;
       const pcm = copyReceived(Math.max(0, end - SMART_TURN_SAMPLES), end);
-      return { pause, judging: judgePause(worker, pcm, applyVerdict(pause)) };
+      return judgePause(worker, pcm, applyVerdict(pause));
     };
-    // Scoring waits for the verdict only as long as the silence rule would; a later one is ignored
-    // for that pause, and the ask keeps running in the service scope, so its worker survives.
-    const judgeInline = Effect.fnUntraced(function* (end: number) {
-      const asked = ask(end);
-      if (!asked) return;
-      const budget = endpointer.silenceLeftMs();
-      const judging = yield* Effect.forkIn(asked.judging, scope);
-      if (Option.isNone(yield* Fiber.await(judging).pipe(Effect.timeoutOption(budget))))
-        ignoredPause = asked.pause;
-    });
     const stream: EndpointingStream = {
       feed: Effect.fnUntraced(function* (bytes) {
         if (cutoff !== undefined) return [];
@@ -1201,14 +1195,12 @@ const make = Effect.gen(function* () {
           });
         const events: EndpointerEvent[] = [];
         if (provisional) {
-          // Judged inline at the asking frame, so chunk boundaries never move a verdict.
+          // Frame by frame, so a hold that starts and resumes inside one chunk is still counted.
           for (const probability of probabilities.value) {
             const held = endpointer.held;
             events.push(...endpointer.push([probability]));
-            scored += VAD_FRAME_SAMPLES;
             if (held !== undefined && endpointer.held === undefined && !endpointer.done)
               yield* Metrics.increment(Metrics.voiceFalseCutoffs, { merged: "true" });
-            yield* judgeInline(scored);
           }
         } else events.push(...endpointer.push(probabilities.value));
         for (const event of events) {
@@ -1221,8 +1213,8 @@ const make = Effect.gen(function* () {
         if (held !== undefined && !transcribe && prefetch?.end !== held && idle) {
           prefetch = { end: held, fiber: yield* Effect.forkIn(transcribeRange(held), streamScope) };
         }
-        const asked = provisional ? undefined : ask(byteLength / 4);
-        if (asked) yield* Effect.forkIn(asked.judging, streamScope);
+        const judging = ask();
+        if (judging) yield* Effect.forkIn(judging, streamScope);
         return events;
       }),
       finish: (endSample) =>
