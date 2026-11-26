@@ -506,6 +506,7 @@ const modelStore = Layer.succeed(
     download: (model) => vadDownload(model),
     link: () => Effect.succeed([]),
     linkedFrom: () => Effect.undefined,
+    openVerified: () => Effect.undefined,
     remove: () => Effect.void,
   }),
 );

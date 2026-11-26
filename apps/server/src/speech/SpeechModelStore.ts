@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type { PlatformError } from "effect/PlatformError";
+import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -20,7 +21,10 @@ import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "../os-jank.ts";
 import type { SpeechModel } from "./model.ts";
 
-type ModelFile = Pick<SpeechModel, "id" | "filename" | "revision" | "size" | "sha256">;
+/** `path` is the file in the repository when it differs from the local `filename`. */
+type ModelFile = Pick<SpeechModel, "id" | "filename" | "revision" | "size" | "sha256"> & {
+  readonly path?: string;
+};
 
 class SpeechModelDownloadError extends Schema.TaggedError<SpeechModelDownloadError>()(
   "SpeechModelDownloadError",
@@ -35,9 +39,11 @@ class SpeechModelDownloadError extends Schema.TaggedError<SpeechModelDownloadErr
   }
 }
 
-type SpeechModelDownloadProgress = {
+type SpeechModelDownloadOptions = {
   readonly onProgress?: (downloaded: number) => void;
   readonly onVerificationStart?: () => void;
+  /** Always fetch into T3 Code's own folder, never link a copy another app keeps. */
+  readonly ownCopy?: boolean;
 };
 
 export class SpeechModelStore extends Context.Service<
@@ -50,7 +56,7 @@ export class SpeechModelStore extends Context.Service<
     /** Links a copy the Hugging Face cache or Handy already holds; fetches only without one. */
     readonly download: (
       model: ModelFile,
-      progress?: SpeechModelDownloadProgress,
+      options?: SpeechModelDownloadOptions,
     ) => Effect.Effect<
       string,
       SpeechModelDownloadError | PlatformError | HttpClientError.HttpClientError
@@ -65,6 +71,17 @@ export class SpeechModelStore extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<string>, PlatformError>;
     /** The outside file a linked model points at. */
     readonly linkedFrom: (model: ModelFile) => Effect.Effect<string | undefined>;
+    /**
+     * A handle on the installed file, open in the caller's scope, only while its identity matches
+     * the verified marker. Never hashes: only `download` verifies and writes markers.
+     */
+    readonly openVerified: (
+      model: ModelFile,
+    ) => Effect.Effect<
+      { readonly file: FileSystem.File; readonly size: number } | undefined,
+      never,
+      Scope.Scope
+    >;
     /** Removes T3 Code's file or link; a linked file itself is left in place. */
     readonly remove: (model: ModelFile) => Effect.Effect<void, PlatformError>;
   }
@@ -72,7 +89,7 @@ export class SpeechModelStore extends Context.Service<
 
 const DOWNLOAD_ATTEMPTS = 3;
 const PARTIAL_FILENAME =
-  /\.(?:gguf|onnx)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.part$/i;
+  /\.(?:gguf|onnx|json|safetensors|txt)\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.part$/i;
 
 const LINK_SEARCH_DEPTH = 5;
 const LINK_SEARCH_ENTRIES = 5_000;
@@ -292,12 +309,12 @@ const make = Effect.gen(function* () {
       const finalPath = modelPath(model);
       yield* fs.makeDirectory(directory, { recursive: true });
       if (yield* verifiedPath(model, finalPath, progress.onVerificationStart)) return finalPath;
-      for (const copy of knownCopies(model)) {
+      for (const copy of progress.ownCopy ? [] : knownCopies(model)) {
         const linked = yield* link([model], copy).pipe(Effect.orElseSucceed(() => []));
         if (linked.length > 0) return finalPath;
       }
       const partialPath = `${finalPath}.${yield* random.uuidV4()}.part`;
-      const url = `https://huggingface.co/${model.id}/resolve/${model.revision}/${model.filename}`;
+      const url = `https://huggingface.co/${model.id}/resolve/${model.revision}/${model.path ?? model.filename}`;
       return yield* Effect.gen(function* () {
         for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
           const offset = Number((yield* statFile(partialPath))?.size ?? 0);
@@ -358,6 +375,19 @@ const make = Effect.gen(function* () {
       verifiedPath(model, modelPath(model)),
     ),
     download,
+    openVerified: Effect.fn("SpeechModelStore.openVerified")(function* (model) {
+      const file = yield* fs
+        .open(modelPath(model), { flag: "r" })
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (!file) return undefined;
+      // The handle's own identity, so the bytes served are the inode the marker vouches for.
+      const info = yield* file.stat.pipe(Effect.orElseSucceed(() => undefined));
+      if (info?.type !== "File" || Number(info.size) !== model.size) return undefined;
+      const recorded = yield* fs
+        .readFileString(`${modelPath(model)}.verified`)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      return recorded === identity(model, info) ? { file, size: model.size } : undefined;
+    }),
     remove: Effect.fn("SpeechModelStore.remove")(function* (model) {
       const file = modelPath(model);
       yield* fs.remove(file, { force: true });

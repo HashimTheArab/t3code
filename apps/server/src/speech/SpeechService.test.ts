@@ -141,6 +141,7 @@ const store = Layer.succeed(
     download,
     link: (...args) => link(...args),
     linkedFrom: () => Effect.undefined,
+    openVerified: () => Effect.undefined,
     remove: (model) =>
       Effect.sync(() => {
         readyModels.delete(model.id);
