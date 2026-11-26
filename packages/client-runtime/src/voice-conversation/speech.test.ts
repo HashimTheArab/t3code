@@ -36,14 +36,14 @@ function fakePlayer() {
 }
 
 // System speech: each sound waits for the test; `next` resolves when the next one starts.
-function fakeDevice() {
+function fakeDevice(starts: boolean) {
   const spoken: Array<{ text: string; done(): void }> = [];
   let waiting = Promise.withResolvers<void>();
   const output: SpeechOutput = {
     kind: "device",
     speak: (text, { signal, onStart }) =>
       new Promise<void>((resolve, reject) => {
-        onStart?.();
+        if (starts) onStart?.();
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
         spoken.push({ text, done: resolve });
         waiting.resolve();
@@ -54,9 +54,9 @@ function fakeDevice() {
   return { output, spoken, next: () => waiting.promise };
 }
 
-function setup() {
+function setup({ deviceStarts = true } = {}) {
   const { player, plays } = fakePlayer();
-  const device = fakeDevice();
+  const device = fakeDevice(deviceStarts);
   const fallbacks: unknown[] = [];
   const output = createFallbackSpeechOutput({
     rendered: createRenderedSpeechOutput({
@@ -134,11 +134,11 @@ describe("createFallbackSpeechOutput", () => {
 });
 
 describe("speech queue with a rendered voice", () => {
-  function queueOn(h: ReturnType<typeof setup>) {
+  function queueOn(h: ReturnType<typeof setup>, language = ENGLISH.language) {
     const timers: Array<{ ms: number; run: () => void; live: boolean }> = [];
     const queue = createSpeechQueue({
       output: h.output,
-      voice: () => ({ ...ENGLISH, rate: 1 }),
+      voice: () => ({ id: null, language, rate: 1 }),
       requestSummary: () => undefined,
       uiLocale: () => "en",
       timer: (ms, run) => {
@@ -167,6 +167,29 @@ describe("speech queue with a rendered voice", () => {
     ]);
     timers[1]!.run();
     expect(done).toEqual([false]);
+  });
+
+  // A system engine that hangs never reports a start, so only the first bound ends its sound.
+  it("a sound sent straight to the device voice gets no model startup allowance", () => {
+    const h = setup({ deviceStarts: false });
+    const { queue, timers } = queueOn(h, "fr");
+    queue.clause({ text: "Sure.", audio() {}, done() {} });
+    expect(timers.map(({ ms, live }) => [ms, live])).toEqual([[7_000, true]]);
+  });
+
+  it("after a fallback, the next sound gets no model startup allowance", async () => {
+    const h = setup({ deviceStarts: false });
+    const { queue, timers } = queueOn(h);
+    queue.clause({ text: "Sure,", audio() {}, done() {} });
+    queue.clause({ text: "Ok.", audio() {}, done() {} });
+    const replay = h.device.next();
+    h.plays[0]!.fail(crash);
+    await replay;
+    const next = h.device.next();
+    h.device.spoken[0]!.done();
+    await next;
+    expect(h.device.spoken.map(({ text }) => text)).toEqual(["Sure,", "Ok."]);
+    expect(timers.filter(({ live }) => live).map(({ ms }) => ms)).toEqual([6_200]);
   });
 
   it("a clause cut by a failure after audio keeps what was heard, and the next goes to the device", async () => {

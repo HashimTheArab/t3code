@@ -37,6 +37,7 @@ export interface RenderedSpeechOutput
   extends SpeechOutputBase, Pick<PcmPlayer, "pause" | "resume"> {
   readonly kind: "rendered";
   playedMs(): number | undefined; // undefined: the last sound did not render
+  rendersNext(voice: SpeechVoice): boolean; // false: the sound goes to a device voice
 }
 
 export const PCM_SAMPLE_RATE = 24_000; // rendered voices deliver mono PCM16 at this rate
@@ -82,6 +83,7 @@ export function createRenderedSpeechOutput(deps: {
     pause: () => player.pause(),
     resume: () => player.resume(),
     playedMs: () => player.playedMs(),
+    rendersNext: () => true,
   };
 }
 
@@ -99,6 +101,7 @@ export function createFallbackSpeechOutput(deps: {
 }): RenderedSpeechOutput {
   let fallen = false;
   let last: "rendered" | "device" = "device";
+  const rendersNext = (voice: SpeechVoice) => !fallen && deps.renders(voice);
   return {
     kind: "rendered",
     async speak(segment, options) {
@@ -112,7 +115,7 @@ export function createFallbackSpeechOutput(deps: {
           onStart?.(latencyMs);
         },
       };
-      if (fallen || !deps.renders(options.voice)) {
+      if (!rendersNext(options.voice)) {
         last = "device";
         return deps.device.speak(segment, once);
       }
@@ -132,6 +135,7 @@ export function createFallbackSpeechOutput(deps: {
     pause: () => deps.rendered.pause(),
     resume: () => deps.rendered.resume(),
     playedMs: () => (last === "rendered" ? deps.rendered.playedMs() : undefined),
+    rendersNext,
   };
 }
 
@@ -228,7 +232,7 @@ export function createSpeechQueue(
       ? { id: agent.id, language: agent.language }
       : { id: null, language: deps.uiLocale() };
     const ms = WATCHDOG_MS + (Array.from(text).length * WATCHDOG_MS_PER_CODE_POINT) / agent.rate;
-    const rendered = deps.output.kind === "rendered";
+    const rendered = deps.output.kind === "rendered" && deps.output.rendersNext(voice);
     watch(rendered ? RENDERED_START_MS + ms : ms);
     const onStart =
       item.kind === "clause" || rendered
