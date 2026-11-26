@@ -67,6 +67,17 @@ export function exhaustedUsageWindow(
       );
       return exhausted.find((window) => window.id !== "individual" || !hasPlanWindows);
     }
+    case "claudeAgent": {
+      // Extra usage serves only past the plan windows, so its spend cap blocks only accounts without them.
+      const hasPlanWindows = windows.some(
+        (window) => window.id === "five_hour" || window.id === "seven_day",
+      );
+      return exhausted.find(
+        (window) =>
+          (window.id !== "monthly_spend" || !hasPlanWindows) &&
+          claudeWindowLimitsModel(window, model),
+      );
+    }
     case "opencode":
       return exhausted.find(
         (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),
@@ -932,6 +943,24 @@ export function instanceHubs(
 ): UsageLimitSourceSnapshots {
   const endpoint = provider.auth.endpoint;
   return endpoint === undefined ? [] : sources.filter((source) => source.origin === endpoint);
+}
+
+const CLAUDE_SCOPED_WINDOW_PREFIX = "seven_day_";
+const claudeScopeToken = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+
+export const claudeScopedWindowId = (displayName: string) =>
+  `${CLAUDE_SCOPED_WINDOW_PREFIX}${claudeScopeToken(displayName)}`;
+
+/** A Claude model-scoped weekly allowance blocks only its own model; an unknown model is not blocked. */
+export function claudeWindowLimitsModel(
+  window: Pick<ServerProviderUsageWindow, "id">,
+  model: string | null,
+): boolean {
+  if (!window.id.startsWith(CLAUDE_SCOPED_WINDOW_PREFIX)) return true;
+  return (
+    model !== null &&
+    claudeScopeToken(model).includes(window.id.slice(CLAUDE_SCOPED_WINDOW_PREFIX.length))
+  );
 }
 
 // Antigravity meters Gemini Argon, Gemini Carbon, other Gemini, and Claude/GPT models apart.

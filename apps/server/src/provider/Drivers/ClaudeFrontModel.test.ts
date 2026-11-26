@@ -21,10 +21,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import {
-  CLAUDE_HOOKS_LISTING_TIMEOUT,
-  type ClaudeAgentSdkQueryRunner,
-} from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import type { ClaudeAgentSdkQueryRunner } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { mergeClaudeProcessEnvironment } from "./ClaudeHome.ts";
 import { claudeFrontModelEnv } from "./ClaudeFrontModel.ts";
 import {
@@ -376,7 +373,7 @@ describe("Claude front model session", () => {
           Effect.forkScoped,
         );
         const child = yield* cli.nextUnanswered;
-        yield* TestClock.adjust(CLAUDE_HOOKS_LISTING_TIMEOUT);
+        yield* TestClock.adjust("10 seconds");
         assert.strictEqual(failureOf(yield* Fiber.join(opening)), "failed");
         yield* Scope.close(scope, Exit.void);
         assert.isTrue(child.exited);
@@ -548,11 +545,11 @@ describe("Claude front model spawn environment", () => {
       withHome((homePath) =>
         Effect.gen(function* () {
           yield* writeSettings(homePath, { env: { CLAUDE_CODE_OAUTH_TOKEN: "settings-oauth" } });
-          const inherited = (configDir: string) =>
+          const inherited = (configDir: string, storeDir = "/keychain/identity") =>
             mergeClaudeProcessEnvironment({ homePath: "" }, undefined, {
               PATH: "/usr/bin",
               CLAUDE_CONFIG_DIR: configDir,
-              CLAUDE_SECURESTORAGE_CONFIG_DIR: "/keychain/identity",
+              CLAUDE_SECURESTORAGE_CONFIG_DIR: storeDir,
             }).pipe(Effect.flatMap((env) => claudeFrontModelEnv({ homePath: "" }, env)));
           // Claude hashes this exact string, trailing slash included, to pick its Keychain entry.
           const env = yield* inherited(`${homePath}/`);
@@ -560,6 +557,10 @@ describe("Claude front model spawn environment", () => {
           assert.strictEqual(env?.CLAUDE_SECURESTORAGE_CONFIG_DIR, "/keychain/identity");
           assert.strictEqual(env?.CLAUDE_CODE_OAUTH_TOKEN, "settings-oauth");
           assert.isUndefined(yield* inherited("claude-home"));
+          // The file-backed credential store lives there too, so a relative one is refused as well.
+          assert.isUndefined(yield* inherited(homePath, "claude-store"));
+          // Empty means Claude's default Keychain entry, not a folder.
+          assert.strictEqual((yield* inherited(homePath, ""))?.CLAUDE_SECURESTORAGE_CONFIG_DIR, "");
         }),
       ),
   );

@@ -28,6 +28,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -207,6 +208,24 @@ const refusedStart = (
       Stream.runDrain,
       Effect.flip,
       Effect.map((error) => error.code),
+    );
+
+/** The first thing a start yields: `ready`, or the refusal's code. */
+const startOutcome = (
+  { service }: Pick<Harness, "service">,
+  selection: FrontModelRuntimeSelection,
+) =>
+  service
+    .open(alice, {
+      threadId: ThreadId.make("thread-a"),
+      engine: "cascade",
+      history: [],
+      runtime: selection,
+    })
+    .pipe(
+      Stream.runHead,
+      Effect.map((event) => Option.getOrUndefined(event)?.type),
+      Effect.catch((error) => Effect.succeed(error.code)),
     );
 
 const say = (utteranceId: string, transcript: string) =>
@@ -641,6 +660,7 @@ const subscription = <A, E>(
       read: number,
       settings: ServerSettings.ServerSettingsService["Service"],
     ) => Effect.Effect<void>;
+    readonly managedMcp?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -661,6 +681,13 @@ const subscription = <A, E>(
           ClaudeAdapterV2.ClaudeAgentSdkQueryRunner,
           Context.get(runners, ClaudeAdapterV2.ClaudeAgentSdkQueryRunner),
         ),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fileSystem,
+          exists: (path: string) =>
+            options.managedMcp && path.endsWith("managed-mcp.json")
+              ? Effect.succeed(true)
+              : fileSystem.exists(path),
+        }),
         Scope.provide(instanceScope),
       );
       return { instance, scope: instanceScope };
@@ -933,6 +960,8 @@ describe("warm Claude front model", () => {
           [{ snapshot: { auth: { status: "unknown" } } }, "not-configured"],
           [{ snapshot: exhausted }, "usage-limit"],
           [{ snapshot: spendingOverage }, "usage-limit"],
+          // Managed MCP config needs the user to act; a spent window must not turn it into a fallback.
+          [{ snapshot: exhausted, managedMcp: true }, "policy-blocked"],
           [{ settings: { voiceFrontModelConsent: { [ANTHROPIC]: false } } }, "consent-required"],
           [
             {
@@ -960,6 +989,33 @@ describe("warm Claude front model", () => {
           );
         }
       }),
+  );
+
+  it.effect("another model's spent allowance or a spent extra-usage cap does not stop Haiku", () =>
+    subscription(
+      (h) =>
+        Effect.gen(function* () {
+          assert.strictEqual(yield* startOutcome(h, SUBSCRIPTION), "ready");
+        }),
+      {
+        snapshot: {
+          usageLimits: {
+            checkedAt: "2026-11-26T00:00:00.000Z",
+            windows: [
+              { id: "five_hour", kind: "session", label: "Session", usedPercent: 20 },
+              {
+                id: "seven_day_sonnet",
+                kind: "weekly",
+                label: "Weekly · Sonnet",
+                usedPercent: 100,
+                resetsAt: "2099-01-01T00:00:00.000Z",
+              },
+              { id: "monthly_spend", kind: "monthly", label: "Monthly spend", usedPercent: 100 },
+            ],
+          },
+        },
+      },
+    ),
   );
 
   it.effect("a usage limit mid-conversation closes with its reason and hands nothing on", () =>

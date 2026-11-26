@@ -103,7 +103,7 @@ const FIXED_VARIABLES = {
 /**
  * The front model's whole spawn environment: process values only, plus a sign-in token from the
  * user's settings `env`, which `settingSources: []` would otherwise drop. Undefined for a relative
- * CLAUDE_CONFIG_DIR, which the neutral cwd would resolve elsewhere than the probe's did.
+ * config or credential-store folder, which the neutral cwd would resolve apart from the probe's.
  */
 export const claudeFrontModelEnv = Effect.fn("claudeFrontModelEnv")(function* (
   config: Pick<ClaudeSettings, "homePath">,
@@ -112,8 +112,9 @@ export const claudeFrontModelEnv = Effect.fn("claudeFrontModelEnv")(function* (
   const path = yield* Path.Path;
   const env = yield* makeClaudeEnvironment(config, processEnv);
   // Passed as the probe got it: Claude keys its macOS Keychain entry on this exact string.
-  const configDir = env.CLAUDE_CONFIG_DIR;
-  if (configDir?.trim() && !path.isAbsolute(configDir)) return undefined;
+  for (const dir of [env.CLAUDE_CONFIG_DIR, env.CLAUDE_SECURESTORAGE_CONFIG_DIR]) {
+    if (dir?.trim() && !path.isAbsolute(dir)) return undefined;
+  }
   const spawn: Record<string, string> = { ...FIXED_VARIABLES };
   for (const name of PROCESS_VARIABLES) {
     const value = env[name];

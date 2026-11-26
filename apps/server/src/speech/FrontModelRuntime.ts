@@ -157,10 +157,16 @@ const providerInstanceRuntime = (
     if (snapshot.auth.status !== "authenticated") {
       return { unavailable: "not-configured" } as const;
     }
-    if (start && exhaustedUsageWindow(snapshot, yield* Clock.currentTimeMillis, frontModel.model)) {
+    const route = yield* frontModel.authorize();
+    // After the route, so a refusal the user must act on is not hidden by a direct-relay fallback.
+    if (
+      "open" in route &&
+      start &&
+      exhaustedUsageWindow(snapshot, yield* Clock.currentTimeMillis, frontModel.model)
+    ) {
       return { unavailable: "usage-limit" } as const;
     }
-    return yield* frontModel.authorize();
+    return route;
   }),
   open: (grant, system, recheck, threadId) =>
     grant.open({ threadId, system }).pipe(

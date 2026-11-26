@@ -405,7 +405,7 @@ const CLAUDE_STDERR_TAIL_LENGTH = 2_048;
 const CLAUDE_STDERR_DRAIN_TIMEOUT = Duration.seconds(1);
 const CLAUDE_EXIT_TIMEOUT = Duration.seconds(10);
 // Counts from spawn, so it bounds boot too: a voice front model slower to start is of no use.
-export const CLAUDE_HOOKS_LISTING_TIMEOUT = Duration.seconds(10);
+const CLAUDE_HOOKS_LISTING_TIMEOUT = Duration.seconds(10);
 // How often a working CLI's process tree is recorded when no agent scope will stop what it leaves.
 const CLAUDE_DESCENDANT_POLL = "1 second";
 // Claude Code's refusal of bypassPermissions as root, which it explains only on stderr.
