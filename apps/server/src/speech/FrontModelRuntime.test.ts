@@ -661,6 +661,8 @@ const subscription = <A, E>(
       settings: ServerSettings.ServerSettingsService["Service"],
     ) => Effect.Effect<void>;
     readonly managedMcp?: boolean;
+    /** Runs as the front model checks for managed MCP config, inside its authorization. */
+    readonly duringAuthorize?: (snapshot: Ref.Ref<ServerProvider>) => Effect.Effect<void>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -684,9 +686,13 @@ const subscription = <A, E>(
         Effect.provideService(FileSystem.FileSystem, {
           ...fileSystem,
           exists: (path: string) =>
-            options.managedMcp && path.endsWith("managed-mcp.json")
-              ? Effect.succeed(true)
-              : fileSystem.exists(path),
+            !path.endsWith("managed-mcp.json")
+              ? fileSystem.exists(path)
+              : (options.duringAuthorize?.(snapshot) ?? Effect.void).pipe(
+                  Effect.andThen(
+                    options.managedMcp ? Effect.succeed(true) : fileSystem.exists(path),
+                  ),
+                ),
         }),
         Scope.provide(instanceScope),
       );
@@ -989,6 +995,34 @@ describe("warm Claude front model", () => {
           );
         }
       }),
+  );
+
+  it.effect("a window spent while the route is checked refuses the start before any spawn", () =>
+    subscription(
+      (h) =>
+        Effect.gen(function* () {
+          assert.strictEqual(yield* startOutcome(h, SUBSCRIPTION), "usage-limit");
+          assert.strictEqual(h.cli.children.length, 0);
+        }),
+      {
+        duringAuthorize: (snapshot) =>
+          Ref.update(snapshot, (current) => ({
+            ...current,
+            usageLimits: {
+              checkedAt: "2026-11-26T00:00:00.000Z",
+              windows: [
+                {
+                  id: "five_hour",
+                  kind: "session",
+                  label: "Session",
+                  usedPercent: 100,
+                  resetsAt: "2099-01-01T00:00:00.000Z",
+                },
+              ],
+            },
+          })),
+      },
+    ),
   );
 
   it.effect("another model's spent allowance or a spent extra-usage cap does not stop Haiku", () =>
