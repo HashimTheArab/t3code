@@ -808,7 +808,10 @@ function useVoiceModels(prepared: PreparedConnection | null) {
     };
   }, [downloading, prepared, refresh]);
 
-  /** The work's result; undefined when it could not run, failed (toasted) or its connection changed. */
+  /**
+   * The work's result; undefined when it could not run or failed (toasted). It still returns after
+   * the connection changed or Settings closed, so a caller acting on it checks its own source.
+   */
   const run = async <T,>(
     label: string,
     work: () => Promise<T>,
@@ -832,7 +835,7 @@ function useVoiceModels(prepared: PreparedConnection | null) {
               : String(error),
         });
     }
-    if (current !== epoch.current) return undefined;
+    if (current !== epoch.current) return result;
     if (downloadId) setRequestedDownload(null);
     else setBusy(false);
     await refresh(prepared, "foreground");
@@ -1393,8 +1396,20 @@ function TranscriptionTest(props: {
 
 const percent = (part: number, whole: number) => Math.min(100, Math.floor((part / whole) * 100));
 
+// Outlives the panel, so a download started in Settings still copies after it closes.
+const phononInstall = {
+  source: null as EnvironmentId | null,
+  switches: 0, // a download copies only if this did not move meanwhile
+  run: null as { cancelled: boolean } | null, // the environment download a Cancel marks
+};
+
 /** Phonon's device copy, from the source environment: download, progress, cancel and remove. */
-function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
+function PhononRow(props: {
+  readonly environmentId: EnvironmentId | null;
+  /** The panel's catalog, read from `catalogSource`; shared when it is this row's source. */
+  readonly catalog: VoiceModels;
+  readonly catalogSource: EnvironmentId | null;
+}) {
   const gt = useGT();
   const setting = useSearchableSetting();
   const device = useSyncExternalStore(phonon.subscribe, phonon.device);
@@ -1405,11 +1420,17 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
   const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
   const connection = Option.getOrNull(usePreparedConnection(props.environmentId));
   const prepared = canOperate ? connection : null;
-  const catalog = useVoiceModels(prepared);
+  const shared = prepared !== null && prepared.environmentId === props.catalogSource;
+  const own = useVoiceModels(shared ? null : prepared);
+  const catalog = shared ? props.catalog : own;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads this device's Cache Storage copy when Settings opens
   useEffect(() => void phonon.refresh(), []);
-  // The environment download this row started; Cancel marks it so its copy never starts.
-  const environmentRun = useRef<{ cancelled: boolean } | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a changed source stops a pending copy from the old one; closing Settings does not
+  useEffect(() => {
+    if (phononInstall.source === props.environmentId) return;
+    phononInstall.source = props.environmentId;
+    phononInstall.switches += 1;
+  }, [props.environmentId]);
   const listed = catalog.voices.find((voice) => voice.id === PHONON_VOICE.id);
   const release = listed && servesPhononRelease(listed) ? listed : undefined;
   const copy = device.copy ?? "none";
@@ -1434,13 +1455,19 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
     const bound = prepared;
     if (!onEnvironment) {
       const run = { cancelled: false };
-      environmentRun.current = run;
+      const switches = phononInstall.switches;
+      phononInstall.run = run;
       const result = await catalog.run(
         gt("Could not download Phonon"),
         () => runEnvironmentSpeech(downloadEnvironmentSpeechModel(bound, PHONON_VOICE.id)),
         PHONON_VOICE.id,
       );
-      if (run.cancelled || !result || !speechVoiceDownloadInstalled(result, PHONON_VOICE.id)) {
+      if (
+        run.cancelled ||
+        switches !== phononInstall.switches ||
+        !result ||
+        !speechVoiceDownloadInstalled(result, PHONON_VOICE.id)
+      ) {
         return;
       }
     }
@@ -1464,7 +1491,7 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
   const cancelEnvironment = () => {
     if (prepared === null) return;
     const bound = prepared;
-    if (environmentRun.current) environmentRun.current.cancelled = true;
+    if (phononInstall.run) phononInstall.run.cancelled = true;
     void catalog.run(gt("Could not cancel the download"), () =>
       runEnvironmentSpeech(cancelEnvironmentSpeechModelDownload(bound, PHONON_VOICE.id)),
     );
@@ -1597,7 +1624,11 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
 const PHONON_SAMPLE = "This is how replies will sound.";
 
 /** Listening mode and the voice and rate replies are read with. */
-function ConversationSettings(props: { readonly phononSource: EnvironmentId | null }) {
+function ConversationSettings(props: {
+  readonly phononSource: EnvironmentId | null;
+  readonly catalog: VoiceModels;
+  readonly catalogSource: EnvironmentId | null;
+}) {
   const gt = useGT();
   const messages = useMessages();
   const setting = useSearchableSetting();
@@ -1605,7 +1636,9 @@ function ConversationSettings(props: { readonly phononSource: EnvironmentId | nu
   const conversationActive = useVoiceConversationActive();
   const runnable = phononRunnable();
   const phononDevice = useSyncExternalStore(phonon.subscribe, phonon.device);
-  const phononReady = runnable && phononDevice.copy === "complete";
+  const [slow] = useLocalStorage(PHONON_SLOW_KEY, null, PhononSlowVerdict);
+  // A remembered slow verdict sends English replies to a device voice too.
+  const phononReady = runnable && phononDevice.copy === "complete" && slow === null;
   const [voices, setVoices] = useState<ReadonlyArray<SpeechSynthesisVoice>>([]);
   const [testing, setTesting] = useState<AbortController | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows the speech engine's installed voices while settings are open
@@ -1761,7 +1794,13 @@ function ConversationSettings(props: { readonly phononSource: EnvironmentId | nu
           </div>
         }
       />
-      {runnable ? <PhononRow environmentId={props.phononSource} /> : null}
+      {runnable ? (
+        <PhononRow
+          environmentId={props.phononSource}
+          catalog={props.catalog}
+          catalogSource={props.catalogSource}
+        />
+      ) : null}
       <SettingsRow
         {...setting("voice-conversation-rate")}
         title={gt("Speaking rate")}
@@ -1983,7 +2022,11 @@ export function VoiceSettingsPanel() {
         />
       </SettingsSection>
 
-      <ConversationSettings phononSource={phononSource} />
+      <ConversationSettings
+        phononSource={phononSource}
+        catalog={catalog}
+        catalogSource={prepared?.environmentId ?? null}
+      />
 
       <SettingsSection id="voice-transcription" title={gt("Transcription")}>
         <SettingsRow

@@ -169,9 +169,15 @@ export function createPhononVoice(deps: PhononDeps) {
   };
   const openCache = () => caches.open(deps.cacheName);
   // Pages on this origin share the copy, so one that changes it makes the others read it again.
-  const channel = new BroadcastChannel(deps.channel);
-  channel.onmessage = () => void refresh();
-  const changed = () => channel.postMessage(null);
+  let channel: BroadcastChannel | null = null;
+  try {
+    channel = new BroadcastChannel(deps.channel);
+    channel.onmessage = () => void refresh();
+  } catch {
+    // Without notifications each page still reads its own copy.
+  }
+  // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel is scoped to the origin
+  const changed = () => channel?.postMessage(null);
   const storedFiles = async () => {
     const cache = await openCache();
     const hits = await Promise.all(files.map((file) => cache.match(cacheKey(file.sha256))));
