@@ -270,6 +270,49 @@ it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
   );
 });
 
+const encodeFrame = (frame: unknown) => new TextEncoder().encode(`${JSON.stringify(frame)}\n`);
+
+it.effect("send returns once the request is queued, and its wait reads the later answer", () =>
+  Effect.gen(function* () {
+    const { stdio, input, output } = yield* makeInMemoryStdio();
+    const client = yield* CodexClient.make(stdio);
+    const response = yield* client.raw.send("thread/read", { threadId: "t" });
+    const written = JSON.parse(yield* Queue.take(output));
+    assert.deepStrictEqual(written, { id: 1, method: "thread/read", params: { threadId: "t" } });
+    yield* Queue.offer(input, encodeFrame({ id: 1, result: { ok: true } }));
+    assert.deepStrictEqual(yield* response, { ok: true });
+  }).pipe(Effect.scoped),
+);
+
+it.effect("onServerMessage sees an unhandled request and a notification that fails to decode", () =>
+  Effect.gen(function* () {
+    const { stdio, input, output } = yield* makeInMemoryStdio();
+    const seen = yield* Queue.unbounded<unknown>();
+    yield* CodexClient.make(stdio, { onServerMessage: (message) => Queue.offer(seen, message) });
+    yield* Queue.offer(
+      input,
+      encodeFrame({ method: "item/started", params: { item: { type: "x" } } }),
+    );
+    yield* Queue.offer(
+      input,
+      encodeFrame({ id: 7, method: "item/tool/requestUserInput", params: { questions: [] } }),
+    );
+    assert.deepStrictEqual(yield* Queue.take(seen), {
+      method: "item/started",
+      params: { item: { type: "x" } },
+    });
+    assert.deepStrictEqual(yield* Queue.take(seen), {
+      id: 7,
+      method: "item/tool/requestUserInput",
+      params: { questions: [] },
+    });
+    // The client still answers it, with an error.
+    const answer = JSON.parse(yield* Queue.take(output));
+    assert.strictEqual(answer.id, 7);
+    assert.isDefined(answer.error);
+  }).pipe(Effect.scoped),
+);
+
 it.live("reports the stderr error when the process exits before initialize", () =>
   Effect.gen(function* () {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;

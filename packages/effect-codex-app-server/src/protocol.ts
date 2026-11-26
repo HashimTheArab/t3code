@@ -63,6 +63,15 @@ export interface CodexAppServerPatchedProtocol {
     method: string,
     payload?: unknown,
   ) => Effect.Effect<unknown, CodexError.CodexAppServerError>;
+  /** Succeeds once the request is queued, with the wait for its response; the scope drops it. */
+  readonly send: (
+    method: string,
+    payload?: unknown,
+  ) => Effect.Effect<
+    Effect.Effect<unknown, CodexError.CodexAppServerError>,
+    CodexError.CodexAppServerError,
+    Scope.Scope
+  >;
   readonly notify: (
     method: string,
     payload?: unknown,
@@ -533,10 +542,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       Effect.forkScoped,
     );
 
-    const request = Effect.fn("CodexAppServerProtocol.request")(function* (
-      method: string,
-      payload?: unknown,
-    ) {
+    const send = Effect.fnUntraced(function* (method: string, payload?: unknown) {
       const requestId = yield* Ref.modify(
         nextRequestId,
         (current) => [current, current + 1] as const,
@@ -548,24 +554,28 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       };
       yield* Effect.annotateCurrentSpan(attributes);
       const deferred = yield* Deferred.make<unknown, CodexError.CodexAppServerError>();
-      return yield* Effect.acquireUseRelease(
+      yield* Effect.acquireRelease(
         Ref.update(pending, (current) =>
           new Map(current).set(String(requestId), { deferred, method }),
         ),
-        () =>
-          Effect.gen(function* () {
-            yield* offerOutgoing({
-              id: requestId,
-              method,
-              ...(payload !== undefined ? { params: payload } : {}),
-            }).pipe(Effect.withSpan("CodexAppServerProtocol.request.enqueue", { attributes }));
-            // Includes queue/stdin delivery, Codex work and response routing, not just T3 CPU.
-            return yield* Deferred.await(deferred).pipe(
-              Effect.withSpan("CodexAppServerProtocol.request.awaitResponse", { attributes }),
-            );
-          }),
         () => removePending(String(requestId)),
       );
+      yield* offerOutgoing({
+        id: requestId,
+        method,
+        ...(payload !== undefined ? { params: payload } : {}),
+      }).pipe(Effect.withSpan("CodexAppServerProtocol.request.enqueue", { attributes }));
+      // Includes queue/stdin delivery, Codex work and response routing, not just T3 CPU.
+      return Deferred.await(deferred).pipe(
+        Effect.withSpan("CodexAppServerProtocol.request.awaitResponse", { attributes }),
+      );
+    });
+
+    const request = Effect.fn("CodexAppServerProtocol.request")(function* (
+      method: string,
+      payload?: unknown,
+    ) {
+      return yield* Effect.scoped(Effect.flatten(send(method, payload)));
     });
 
     const notify = (method: string, payload?: unknown) =>
@@ -578,6 +588,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       incomingNotifications: Stream.fromQueue(incomingNotifications),
       incomingRequests: Stream.fromQueue(incomingRequests),
       request,
+      send,
       notify,
       respond,
       respondError,
