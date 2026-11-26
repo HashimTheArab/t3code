@@ -5,6 +5,7 @@ import { it } from "@effect/vitest";
 import { beforeEach, expect, type Mock, vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as PlatformError from "effect/PlatformError";
@@ -1916,8 +1917,11 @@ it.effect.each([
       loadTurn.mockImplementation(async () => fakeTurn());
       yield* Effect.gen(function* () {
         const stream = yield* openDirect(provisional);
-        expect(yield* stream.feed(silentFrames(6))).toEqual([]);
+        const pause = yield* Effect.forkChild(stream.feed(silentFrames(6)));
         yield* wait(journal.seen("turn-asked:0:1"));
+        // Past the pause's 512 ms silence budget, short of the ask's own 1 s deadline.
+        yield* TestClock.adjust("600 millis");
+        expect(yield* Fiber.join(pause)).toEqual([]);
         expect(yield* stream.feed(silentFrames(16))).toEqual([finalCut]);
       }).pipe(Effect.scoped);
       expect(turnWorkers[0]?.dispose).toHaveBeenCalledOnce();
