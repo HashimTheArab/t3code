@@ -2424,14 +2424,14 @@ describe("front model", () => {
   });
 
   it.each<[string, (h: Harness, link: FakeLink) => Promise<unknown> | void, number]>([
-    // Captions are what Voice off gives the user, so they count as heard.
+    // Captions are what Voice off gives the user, so they count as heard, a partial clause too.
     [
       "captions only",
       (h, link) => {
         h.controller.speech.voiceOff(true);
         link.emit(delta("Sure, done. More"));
       },
-      12,
+      16,
     ],
     [
       "Voice off turned on mid-reply",
@@ -2440,7 +2440,7 @@ describe("front model", () => {
         await h.played();
         h.controller.speech.voiceOff(true);
       },
-      12,
+      16,
     ],
     [
       "a first clause that failed to play",

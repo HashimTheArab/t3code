@@ -252,7 +252,7 @@ it.effect("checks unsaved settings, keeping the saved key behind a redaction mar
 
 describe("front model streaming", () => {
   const SYSTEM = "You are the voice front.";
-  const ask = { system: SYSTEM, message: "The user just said: hi" };
+  const ask = { system: SYSTEM, message: "The user just said: hi", recheck: Effect.void };
   const MANAGED: ManagedPolicySummary = {
     organization: "Example Corp",
     lockedSettings: [],
@@ -549,7 +549,9 @@ describe("front model streaming", () => {
         expect(yield* Fiber.join(other)).toBe("failed");
 
         // The pre-warm writes the same cached prefix, with none of the user's words.
-        const warming = yield* front.prewarm({ system: SYSTEM }).pipe(Effect.forkScoped);
+        const warming = yield* front
+          .prewarm({ system: SYSTEM, recheck: Effect.void })
+          .pipe(Effect.forkScoped);
         const warm = yield* fake.next;
         expect(warm.json).toMatchObject({
           max_tokens: 0,
@@ -561,6 +563,41 @@ describe("front model streaming", () => {
         warm.respond();
         warm.end();
         yield* Fiber.join(warming);
+      }),
+    ),
+  );
+
+  it.effect("a prefix below the model's cache minimum stops its pre-warms", () =>
+    withApi((fake) =>
+      Effect.gen(function* () {
+        const warm = (front: TextGenerators.FrontModelEndpoint, written: number) =>
+          Effect.gen(function* () {
+            const warming = yield* front
+              .prewarm({ system: SYSTEM, recheck: Effect.void })
+              .pipe(Effect.forkScoped);
+            const call = yield* fake.next;
+            call.respond();
+            call.send(
+              JSON.stringify({
+                content: [],
+                stop_reason: "max_tokens",
+                usage: { input_tokens: 9, cache_creation_input_tokens: written },
+              }),
+            );
+            call.end();
+            yield* Fiber.join(warming);
+          });
+        const cached = yield* endpoint({ kind: "anthropic", apiKey: "k" }, "cache/writes");
+        yield* warm(cached, 700);
+        yield* warm(cached, 0);
+
+        const uncached = yield* endpoint({ kind: "anthropic", apiKey: "k" }, "cache/too-short");
+        yield* warm(uncached, 0);
+        const again = yield* Effect.race(
+          uncached.prewarm({ system: SYSTEM, recheck: Effect.void }).pipe(Effect.as("skipped")),
+          fake.next.pipe(Effect.as("sent")),
+        );
+        expect(again).toBe("skipped");
       }),
     ),
   );

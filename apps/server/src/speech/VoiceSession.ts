@@ -339,8 +339,8 @@ const make = Effect.gen(function* () {
               Effect.andThen(
                 Effect.suspend(() => {
                   if (session.turn?.utteranceId !== utteranceId) return Effect.void;
-                  // A cut still applying keeps the turn busy until the engine has its heardChars.
-                  if (session.turn.cut !== "applying") session.turn = null;
+                  // Ended, not cleared: the client may still cut it at what it played.
+                  session.turn.ended = true;
                   const reason = Option.getOrUndefined(Cause.findErrorOption(cause))?.failure;
                   return enqueue(session, {
                     type: "error",

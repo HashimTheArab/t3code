@@ -298,12 +298,15 @@ export function createFrontModel(host: FrontModelHost) {
     entry.stopFirstText();
     const target = entry.link;
     if (target !== null) {
+      // Under Voice off the caption also shows the tail no clause boundary has closed yet.
+      const heard =
+        speech.state().voiceOff && entry.heard === entry.queued ? entry.text.length : entry.heard;
       const whole =
-        entry.ended && entry.clauses.size === 0 && entry.text.slice(entry.heard).trim() === "";
+        entry.ended && entry.clauses.size === 0 && entry.text.slice(heard).trim() === "";
       history = appendFrontModelExchange(history, {
         user: entry.transcript,
         speech: entry.text,
-        ...(whole ? {} : { heardChars: entry.heard }),
+        ...(whole ? {} : { heardChars: heard }),
       });
       if (!whole && target === link && target.status === "ready") {
         // When the engine cannot be told, it restarts from this history.
@@ -311,7 +314,7 @@ export function createFrontModel(host: FrontModelHost) {
           send(target, {
             type: "interrupt",
             replyId: entry.replyId,
-            heardChars: entry.heard,
+            heardChars: heard,
           }).catch(() => {
             release(target);
             host.changed();

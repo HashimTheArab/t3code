@@ -25,6 +25,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import {
   type FrontModelError,
+  type FrontModelRequest,
   TEXT_GENERATOR_DRIVERS,
   type TextGeneratorConnection,
   TextGeneratorRequestError,
@@ -34,11 +35,12 @@ import {
 export interface FrontModelEndpoint {
   readonly destination: string; // the origin the user's words go to
   readonly label: string;
-  readonly stream: (request: {
-    readonly system: string;
-    readonly message: string;
-  }) => Stream.Stream<string, FrontModelError>;
-  readonly prewarm: (request: { readonly system: string }) => Effect.Effect<void, FrontModelError>;
+  readonly stream: (
+    request: Omit<FrontModelRequest, "model"> & { readonly message: string },
+  ) => Stream.Stream<string, FrontModelError>;
+  readonly prewarm: (
+    request: Omit<FrontModelRequest, "model">,
+  ) => Effect.Effect<void, FrontModelError>;
 }
 
 /** Text generators configured in settings: model APIs that generate text but cannot run agents. */

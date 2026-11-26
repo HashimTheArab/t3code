@@ -227,6 +227,58 @@ it.effect(
     ),
 );
 
+it.effect.each(["failure first", "cut first"] as const)(
+  "a stream failure racing a cut settles the next prompt as the client does, before and after a reopen: %s",
+  (order) =>
+    approved((h) =>
+      Effect.gen(function* () {
+        const session = yield* open(h);
+        yield* session.send(say("u1", "status"));
+        const call = yield* h.api.next;
+        call.respond();
+        call.send(anthropicSse.text("Sure, done. More"));
+        yield* session.next;
+        const cut = session.send({ type: "interrupt", replyId: "u1", heardChars: 5 });
+        if (order === "cut first") {
+          yield* cut;
+          // The late failure has nowhere to land: the request is already gone.
+          assert.isTrue(call.signal.aborted);
+        } else {
+          call.send(anthropicSse.error("api_error"));
+          assert.deepStrictEqual(yield* session.next, {
+            type: "error",
+            code: "turn-failed",
+            utteranceId: "u1",
+            reason: "failed",
+          });
+          // The failed reply can still be settled at what the client played.
+          yield* cut;
+        }
+
+        yield* session.send({ type: "context", stateBlock: "Run: idle" });
+        yield* session.send(say("u2", "thanks"));
+        const client = appendFrontModelExchange([], {
+          user: "status",
+          speech: "Sure, done. More",
+          heardChars: 5,
+        });
+        const expected = frontModelTurn({
+          history: client,
+          stateBlock: "Run: idle",
+          transcript: "thanks",
+        });
+        const next = yield* h.api.next;
+        assert.strictEqual(userMessage(next.json), expected);
+
+        yield* session.send({ type: "end" });
+        const reopened = yield* open(h, client);
+        yield* reopened.send({ type: "context", stateBlock: "Run: idle" });
+        yield* reopened.send(say("u2", "thanks"));
+        assert.strictEqual(userMessage((yield* h.api.next).json), expected);
+      }),
+    ),
+);
+
 it.effect("End aborts the request, and a rejected key fails only that turn", () =>
   approved((h) =>
     Effect.gen(function* () {
@@ -320,6 +372,28 @@ it.effect("revoking consent closes the session at its next dispatch, sending not
       yield* h.settings.updateSettings({ voiceFrontModelConsent: { [HOST]: false } });
       yield* session.send(say("u2", "and now"));
       assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "consent-required" });
+      assert.strictEqual(yield* Queue.size(h.api.calls), 0);
+    }),
+  ),
+);
+
+it.effect("consent revoked while a request is pending stops its reasoning-shape retry", () =>
+  approved((h) =>
+    Effect.gen(function* () {
+      const session = yield* open(h);
+      yield* session.send(say("u1", "status"));
+      const first = yield* h.api.next;
+      yield* h.settings.updateSettings({ voiceFrontModelConsent: { [HOST]: false } });
+      first.respond(400);
+      first.send(
+        JSON.stringify({
+          type: "error",
+          error: { type: "invalid_request_error", message: "thinking: disabled is not supported" },
+        }),
+      );
+      first.end();
+      const outcome = yield* Effect.race(h.api.next.pipe(Effect.as("retried")), session.next);
+      assert.deepStrictEqual(outcome, { type: "closed", reason: "consent-required" });
       assert.strictEqual(yield* Queue.size(h.api.calls), 0);
     }),
   ),

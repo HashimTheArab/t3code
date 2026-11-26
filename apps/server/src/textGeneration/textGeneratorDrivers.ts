@@ -43,6 +43,7 @@ export class FrontModelError extends Schema.TaggedError<FrontModelError>()("Fron
 export interface FrontModelRequest {
   readonly model: string;
   readonly system: string;
+  readonly recheck: Effect.Effect<void, FrontModelError>; // before each retry; stops it when sending is no longer allowed
 }
 
 export interface TextGeneratorDriver {
@@ -201,9 +202,10 @@ const statusReason = (status: number): FrontModelError["reason"] =>
 
 /**
  * Sends one request on a client bound to the caller's scope, so closing it aborts the fetch and
- * the body. A 400 whose head `reject` turns into an error fails with that error.
+ * the body, and returns a 2xx response unread. A 400 whose head `reject` turns into an error fails
+ * with that error.
  */
-const open = Effect.fnUntraced(function* <E = never>(
+const send = Effect.fnUntraced(function* <E = never>(
   request: HttpClientRequest.HttpClientRequest,
   reject?: (body: unknown) => E | undefined,
 ) {
@@ -211,27 +213,36 @@ const open = Effect.fnUntraced(function* <E = never>(
   const response = yield* execute(http, request).pipe(
     Effect.mapError(() => frontModelError("unreachable")),
   );
-  if (response.status >= 200 && response.status < 300) {
-    let bytes = 0;
-    return response.stream.pipe(
-      Stream.mapError(() => frontModelError("unreachable")),
-      Stream.mapEffect((chunk) =>
-        (bytes += chunk.length) > FRONT_MODEL_TURN_BYTES
-          ? Effect.fail(frontModelError("incomplete"))
-          : Effect.succeed(chunk),
-      ),
-      Stream.decodeText,
-      Stream.pipeThroughChannel(Sse.decode()),
-      Stream.mapError((error) =>
-        error._tag === "FrontModelError" ? error : frontModelError("failed"),
-      ),
-    );
-  }
+  if (response.status >= 200 && response.status < 300) return response;
   const rejected =
     response.status === 400 && reject !== undefined ? reject(yield* readHead(response)) : undefined;
   if (rejected !== undefined) return yield* Effect.fail(rejected);
   return yield* frontModelError(statusReason(response.status), response.status);
 });
+
+/** `send`, reading the reply as SSE events within the byte budget. */
+const open = <E = never>(
+  request: HttpClientRequest.HttpClientRequest,
+  reject?: (body: unknown) => E | undefined,
+) =>
+  send(request, reject).pipe(
+    Effect.map((response) => {
+      let bytes = 0;
+      return response.stream.pipe(
+        Stream.mapError(() => frontModelError("unreachable")),
+        Stream.mapEffect((chunk) =>
+          (bytes += chunk.length) > FRONT_MODEL_TURN_BYTES
+            ? Effect.fail(frontModelError("incomplete"))
+            : Effect.succeed(chunk),
+        ),
+        Stream.decodeText,
+        Stream.pipeThroughChannel(Sse.decode()),
+        Stream.mapError((error) =>
+          error._tag === "FrontModelError" ? error : frontModelError("failed"),
+        ),
+      );
+    }),
+  );
 
 /** Reads a vendor's SSE events: `read` yields text or ends the reply; `finish` judges its end. */
 interface ReplyReader {
@@ -445,8 +456,27 @@ const rejectsShape = (body: unknown) => {
     : undefined;
 };
 
+const modelKey = (connection: TextGeneratorConnection, request: FrontModelRequest) =>
+  JSON.stringify([connection.baseUrl, request.model]);
 // Per base URL and model, for the server's lifetime: the first shape its endpoint has not rejected.
 const knownShapes = new Map<string, number>();
+// Per base URL and model: a pre-warm wrote no cache, as for a prompt under the model's minimum.
+const uncacheable = new Set<string>();
+
+const AnthropicCacheUsage = Schema.Struct({
+  usage: Schema.Struct({
+    cache_creation_input_tokens: Schema.optional(Schema.NullOr(Schema.Number)),
+    cache_read_input_tokens: Schema.optional(Schema.NullOr(Schema.Number)),
+  }),
+});
+const decodeAnthropicCacheUsage = Schema.decodeUnknownOption(AnthropicCacheUsage);
+const usedCache = (body: unknown) => {
+  const parsed = decodeAnthropicCacheUsage(body);
+  if (parsed._tag === "None") return false;
+  const { cache_creation_input_tokens: written, cache_read_input_tokens: read } =
+    parsed.value.usage;
+  return (written ?? 0) + (read ?? 0) > 0;
+};
 
 /** `attempt` from the model's known shape down; each attempt closes before the next opens. */
 const withShapeLadder = <A>(
@@ -457,12 +487,12 @@ const withShapeLadder = <A>(
     reject: typeof rejectsShape | undefined,
   ) => Stream.Stream<A, FrontModelError | NextShape, HttpClient.HttpClient>,
 ): Stream.Stream<A, FrontModelError, HttpClient.HttpClient> => {
-  const key = JSON.stringify([connection.baseUrl, request.model]);
+  const key = modelKey(connection, request);
   const run = (at: number): Stream.Stream<A, FrontModelError, HttpClient.HttpClient> =>
     attempt(at, at < ANTHROPIC_SHAPES.length - 1 ? rejectsShape : undefined).pipe(
       Stream.catchTag("NextShape", () => {
         if ((knownShapes.get(key) ?? 0) === at) knownShapes.set(key, at + 1);
-        return run(knownShapes.get(key) ?? 0);
+        return Stream.unwrap(request.recheck.pipe(Effect.as(run(knownShapes.get(key) ?? 0))));
       }),
     );
   return withDeadline(Stream.suspend(() => run(knownShapes.get(key) ?? 0)));
@@ -555,14 +585,27 @@ const anthropic: TextGeneratorDriver = {
     ),
   // `max_tokens: 0` writes the prompt cache and answers nothing; it rejects `stream`.
   prewarm: (connection, request) =>
-    withShapeLadder(connection, request, (at, reject) =>
-      Stream.unwrap(
-        open(
-          anthropicFrontModelRequest(connection, request, at, { max_tokens: 0, message: "warmup" }),
-          reject,
-        ).pipe(Effect.as(Stream.empty)),
-      ),
-    ).pipe(Stream.runDrain),
+    Effect.suspend(() => {
+      const key = modelKey(connection, request);
+      if (uncacheable.has(key)) return Effect.void;
+      return withShapeLadder(connection, request, (at, reject) =>
+        Stream.unwrap(
+          send(
+            anthropicFrontModelRequest(connection, request, at, {
+              max_tokens: 0,
+              message: "warmup",
+            }),
+            reject,
+          ).pipe(
+            Effect.flatMap(readHead),
+            Effect.map((body) => {
+              if (!usedCache(body)) uncacheable.add(key);
+              return Stream.empty;
+            }),
+          ),
+        ),
+      ).pipe(Stream.runDrain);
+    }),
   generate: (connection, model, prompt) => {
     const { label } = connection;
     const request = anthropicRequest(

@@ -18,7 +18,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerSettings from "../serverSettings.ts";
-import type { FrontModelError } from "../textGeneration/textGeneratorDrivers.ts";
+import { FrontModelError } from "../textGeneration/textGeneratorDrivers.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import { createReplyParser, FRONT_MODEL_PROMPT, frontModelTurn } from "./frontModel.ts";
 import * as VoiceEngine from "./VoiceEngine.ts";
@@ -40,10 +40,14 @@ export interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGra
     settings: Settings,
     selection: FrontModelRuntimeSelection,
   ): Effect.Effect<Grant | { readonly unavailable: FrontModelUnavailable }>;
-  /** Closing the scope ends the runtime and anything it holds open. */
+  /**
+   * Closing the scope ends the runtime and anything it holds open. `recheck(grant)` runs before
+   * any request a call retries, and stops the call once `grant` no longer holds.
+   */
   open(
     grant: Grant,
     system: string,
+    recheck: (grant: Grant) => Effect.Effect<void, FrontModelError>,
   ): Effect.Effect<FrontModelRuntimeSession<Grant>, FrontModelError, Scope.Scope>;
 }
 
@@ -65,7 +69,7 @@ const textGeneratorRuntime = (
   kind: "textGenerator",
   authorize: (settings, selection) =>
     generators.frontModel(settings, selection.instanceId, selection.model),
-  open: (_grant, system) =>
+  open: (_grant, system, recheck) =>
     Effect.sync(() => {
       let dispatched = Number.NEGATIVE_INFINITY;
       const stamp = Clock.currentTimeMillis.pipe(
@@ -77,10 +81,14 @@ const textGeneratorRuntime = (
       );
       return {
         turn: (grant, message) =>
-          Stream.unwrap(stamp.pipe(Effect.as(grant.stream({ system, message })))),
+          Stream.unwrap(
+            stamp.pipe(Effect.as(grant.stream({ system, message, recheck: recheck(grant) }))),
+          ),
         prewarm: (grant) =>
           stamp.pipe(
-            Effect.flatMap((recent) => (recent ? Effect.void : grant.prewarm({ system }))),
+            Effect.flatMap((recent) =>
+              recent ? Effect.void : grant.prewarm({ system, recheck: recheck(grant) }),
+            ),
           ),
       };
     }),
@@ -151,6 +159,18 @@ export const makeCascadeEngine = (
     // The one close path: the session closes with `code`, which cancels any turn in flight.
     const lose = (code: FrontModelUnavailable) =>
       Queue.fail(events, error("events", { unavailable: code })).pipe(Effect.asVoid);
+    // A retried request is another dispatch: it passes the same check, for the same host.
+    const recheck = (grant: FrontModelGrant) =>
+      fresh("turn").pipe(
+        Effect.mapError(() => new FrontModelError({ reason: "failed" })),
+        Effect.flatMap((now) =>
+          typeof now !== "string" && now.destination === grant.destination
+            ? Effect.void
+            : lose(typeof now === "string" ? now : "consent-required").pipe(
+                Effect.andThen(Effect.interrupt),
+              ),
+        ),
+      );
 
     let live: {
       readonly session: FrontModelRuntimeSession;
@@ -165,7 +185,7 @@ export const makeCascadeEngine = (
               Effect.gen(function* () {
                 const scope = yield* Scope.fork(engineScope);
                 const session = yield* restore(
-                  runtime.open(grant, FRONT_MODEL_PROMPT).pipe(Scope.provide(scope)),
+                  runtime.open(grant, FRONT_MODEL_PROMPT, recheck).pipe(Scope.provide(scope)),
                 ).pipe(
                   Effect.onExit((exit) =>
                     Exit.isSuccess(exit) ? Effect.void : Scope.close(scope, Exit.void),
