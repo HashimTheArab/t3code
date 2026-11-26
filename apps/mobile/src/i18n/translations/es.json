@@ -5698,6 +5698,8 @@
   "c5ea7c0cb943581b": "Eso no se envió.",
   "21839e5bb9f083c1": "No es seguro que se haya enviado; revisa la pantalla.",
   "d93343280de32920": "Las respuestas por voz dejaron de funcionar. Revisa la pantalla.",
+  "8c321bd01dfccb9f": "Las respuestas de voz alcanzaron un límite de uso. Lo que digas ahora irá directo al agente.",
+  "220dfd929ae76b03": "Las respuestas de voz no pudieron iniciar sesión. Lo que digas ahora irá directo al agente.",
   "d7c8d37cef6b9293": "El código está en la pantalla.",
   "ff8917290f67e8f9": "un hash",
   "e55efee368fac7f6": "La transcripción en directo está ocupada con otra grabación. Vuelve a intentarlo en un momento.",

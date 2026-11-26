@@ -236,7 +236,7 @@ export interface ConversationController {
 
 interface Current {
   readonly mode: "hands-free" | "held";
-  withheld: SpokenRecoveryReason | null; // joins the ledger unsent: a request or a failed send meanwhile
+  withheld: SpokenRecoveryReason | null; // joins the ledger unsent: a request, a failed send or a reroute meanwhile
   utterance: Utterance | null;
   stage: "hearing" | "transcribing";
   sealedAt: number; // where capture ended, or a sealed hold was released
@@ -322,6 +322,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         timer: deps.timer,
         capturing: () => session !== null && !held(),
         ducked: () => current !== null && !current.heard,
+        // Speech under way when the destination changed is offered back, never sent elsewhere.
+        rerouted: () => {
+          if (current) current.withheld ??= { kind: "front-model" };
+        },
         changed: () => sync(),
       })
     : null;

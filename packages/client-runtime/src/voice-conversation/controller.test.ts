@@ -2738,6 +2738,84 @@ describe("front model", () => {
     expect(h.state().frontModel?.mode).toBe("on");
   });
 
+  const LIMIT = "Voice replies hit a usage limit. What you say now goes straight to the agent.";
+  const SIGNED_OUT =
+    "Voice replies could not sign in. What you say now goes straight to the agent.";
+
+  it("a usage limit mid-reply falls back to direct relay, offering the awaited utterance back", async () => {
+    const { h, link } = await engaged();
+    link.emit({ type: "closed", reason: "usage-limit" });
+    await link.release();
+
+    expect(h.state().frontModel).toMatchObject({ mode: "direct", reason: "usage-limit" });
+    expect(h.submits).toEqual([]);
+    expect(await h.drain()).toEqual([LIMIT, UNSENT]);
+    const [row] = h.ledger.items(THREAD);
+    expect(row).toMatchObject({ status: "unsent", reason: { kind: "front-model" } });
+    expect(h.ledger.take(row!.id)).toBe("run the tests");
+
+    h.pass(300);
+    await h.say("push main");
+    expect(h.texts()).toEqual(["push main"]);
+    h.controller.frontModel.use(true);
+    expect(h.state().frontModel).toMatchObject({ mode: "on", reason: null });
+  });
+
+  it("speech transcribing when the fallback lands is offered back, and the next goes direct", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    link.ready();
+    const late = h.speak();
+    link.emit({ type: "closed", reason: "usage-limit" });
+    await link.release();
+    await h.finish(late, "push main");
+
+    expect(h.submits).toEqual([]);
+    expect(h.items()).toEqual([["push main", "unsent", "front-model"]]);
+    expect(e.ofType(link, "utterance")).toEqual([]);
+    await h.drain();
+    h.pass(300);
+    await h.say("tag it");
+    expect(h.texts()).toEqual(["tag it"]);
+  });
+
+  it("a start refused as signed out falls back during capture; other refusals keep their reason", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const first = await e.link(0);
+    const capturing = h.speak();
+    await first.refuseStart("auth-failed");
+    expect(h.state().frontModel).toMatchObject({ mode: "direct", reason: "auth-failed" });
+    await h.finish(capturing, "run it");
+    expect(h.items()).toEqual([["run it", "unsent", "front-model"]]);
+    // Nothing was said about it, so no correction plays.
+    expect(await h.drain()).toEqual([SIGNED_OUT]);
+    h.pass(300);
+    await h.say("push main");
+    expect(h.texts()).toEqual(["push main"]);
+
+    h.controller.frontModel.use(true);
+    const second = await e.link(1);
+    await second.refuseStart("policy-blocked");
+    expect(h.state().frontModel).toMatchObject({ mode: "failed", reason: "policy-blocked" });
+  });
+
+  it("switching to direct relay and back during one transcription offers that speech back", async () => {
+    const e = fakeEngine();
+    const h = await harness({ engine: e });
+    const link = await e.link(0);
+    link.ready();
+    const utterance = h.speak();
+    h.controller.frontModel.use(false);
+    h.controller.frontModel.use(true);
+    await h.finish(utterance, "deploy it");
+
+    expect(h.submits).toEqual([]);
+    expect(h.items()).toEqual([["deploy it", "unsent", "front-model"]]);
+    expect(h.state().frontModel?.replying).toBe(false);
+  });
+
   it("Retry and the Off-On toggle wait for the server to let the thread go", async () => {
     const { h, e, link } = await engaged();
     link.emit({ type: "error", code: "turn-failed", utteranceId: "u1" });

@@ -12987,6 +12987,8 @@
   "c5ea7c0cb943581b": "Ce n’a pas été envoyé.",
   "21839e5bb9f083c1": "Pas sûr que ce soit parti ; vérifiez l’écran.",
   "d93343280de32920": "Les réponses vocales ne fonctionnent plus. Vérifiez l’écran.",
+  "8c321bd01dfccb9f": "Les réponses vocales ont atteint une limite d'utilisation. Ce que tu dis maintenant va directement à l'agent.",
+  "220dfd929ae76b03": "Les réponses vocales n'ont pas pu se connecter. Ce que tu dis maintenant va directement à l'agent.",
   "d7c8d37cef6b9293": "Le code est à l’écran.",
   "ff8917290f67e8f9": "un hash",
   "e55efee368fac7f6": "La transcription en direct est occupée par un autre enregistrement. Réessayez dans un instant.",

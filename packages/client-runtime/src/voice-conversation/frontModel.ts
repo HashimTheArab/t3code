@@ -2,14 +2,17 @@ import {
   appendFrontModelExchange,
   type CommandId,
   type FrontModelHistory,
+  FrontModelUnavailable,
   type MessageId,
   SPOKEN_HEARD_MAX_CHARS,
   type ThreadId,
   VOICE_TRACE_MAX_MS,
   type VoiceSessionClientMessage,
+  VoiceSessionError,
   type VoiceSessionEvent,
 } from "@t3tools/contracts";
 import { nextSpeechClause } from "@t3tools/shared/readAloud";
+import * as Schema from "effect/Schema";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -35,7 +38,10 @@ export interface ConversationEngine {
 }
 
 export interface EngineLink {
-  /** Settles once the server let the thread go: after `closed`, a refused start or a lost stream. */
+  /**
+   * Settles once the server let the thread go: after `closed`, a refused start or a lost stream.
+   * A refused start rejects with the server's `VoiceSessionError`.
+   */
   readonly done: Promise<void>;
   /** Rejects with the server's refusal. */
   send(message: VoiceSessionClientMessage): Promise<void>;
@@ -52,6 +58,8 @@ export interface FrontModelState {
   readonly replying: boolean; // Stop audio applies, even before the first clause or between two
   /** A rewrite that sends only on its Send tap; `id` is the utterance's. */
   readonly preview: { readonly id: string; readonly text: string; readonly heard: string } | null;
+  /** Why the front model stopped or fell back, when the server said; Retry clears it. */
+  readonly reason: FrontModelUnavailable | null;
 }
 
 interface Link {
@@ -99,6 +107,7 @@ export interface FrontModelHost {
   timer(ms: number, run: () => void): () => void;
   capturing(): boolean; // capture is open and no lost connection holds it, so a turn may come
   ducked(): boolean; // an onset Silero has neither confirmed nor dismissed
+  rerouted(): void; // hand-offs now go elsewhere, so speech already under way must not follow
   changed(): void;
 }
 
@@ -109,6 +118,12 @@ const sameInput = (a: ThreadStateInput | null, b: ThreadStateInput) =>
   a.requests.onScreen === b.requests.onScreen &&
   a.requests.secret === b.requests.secret &&
   a.projectTerms === b.projectTerms;
+
+const isVoiceSessionError = Schema.is(VoiceSessionError);
+const isUnavailable = Schema.is(FrontModelUnavailable);
+// The account ran out or signed out: speech can still go to the agent directly.
+const isAccountLoss = (reason: FrontModelUnavailable): reason is "usage-limit" | "auth-failed" =>
+  reason === "usage-limit" || reason === "auth-failed";
 
 function traceMs(at: number | undefined, from: number): number | undefined {
   if (at === undefined) return undefined;
@@ -124,6 +139,7 @@ export function createFrontModel(host: FrontModelHost) {
   const { threadId, ledger, speech } = host;
   const translate = host.translate ?? mFallback;
   let mode: FrontModelState["mode"] = "on";
+  let reason: FrontModelUnavailable | null = null;
   let link: Link | null = null;
   let turn: Turn | null = null;
   let reply: string | null = null;
@@ -171,14 +187,24 @@ export function createFrontModel(host: FrontModelHost) {
     };
     opened = created;
     link = created;
-    const gone = () => {
+    const gone = (error?: unknown) => {
       if (link !== created) return;
       link = null;
       // Only our own end or an idle close is expected; a refused start or lost stream fails.
-      if (created.status !== "releasing") fail();
+      if (created.status !== "releasing") {
+        const code = isVoiceSessionError(error) ? error.code : undefined;
+        lost(code !== undefined && isUnavailable(code) ? code : null);
+      }
       host.changed();
     };
-    session.done.then(gone, gone);
+    session.done.then(() => gone(), gone);
+  }
+
+  // Direct relay and the front model are two destinations: switching between them reroutes.
+  function setMode(next: FrontModelState["mode"]) {
+    const rerouted = (mode === "direct") !== (next === "direct");
+    mode = next;
+    if (rerouted) host.rerouted();
   }
 
   // Rebuilt whole from the thread; a passing clock alone is no change.
@@ -346,12 +372,36 @@ export function createFrontModel(host: FrontModelHost) {
     settle(entry);
   }
 
-  function fail() {
+  function fail(why: FrontModelUnavailable | null = null) {
     if (mode !== "on") return;
-    mode = "failed";
+    setMode("failed");
+    reason = why;
     speech.phrase(translate(msg("Voice replies stopped working. Check the screen.")));
     if (link !== null) release(link);
     if (turn !== null) cut(turn, { kind: "front-model" }, true);
+  }
+
+  // A usage limit or a lost sign-in falls back to direct relay; nothing awaited is sent.
+  function fallBack(why: "usage-limit" | "auth-failed") {
+    if (mode === "direct") return;
+    setMode("direct");
+    reason = why;
+    speech.phrase(
+      why === "usage-limit"
+        ? translate(
+            msg("Voice replies hit a usage limit. What you say now goes straight to the agent."),
+          )
+        : translate(
+            msg("Voice replies could not sign in. What you say now goes straight to the agent."),
+          ),
+    );
+    if (link !== null) release(link);
+    if (turn !== null) cut(turn, { kind: "front-model" }, true);
+  }
+
+  function lost(why: FrontModelUnavailable | null) {
+    if (why !== null && isAccountLoss(why)) fallBack(why);
+    else fail(why);
   }
 
   function refuse(event: Extract<VoiceSessionEvent, { type: "delegate" }>) {
@@ -416,9 +466,10 @@ export function createFrontModel(host: FrontModelHost) {
         if (entry !== null) fail();
         break;
       case "closed":
-        // Only an idle close reopens by itself; a lost engine, revoked consent or policy waits
-        // for Retry.
-        if (event.reason !== "ended" && event.reason !== "idle") fail();
+        // Only an idle close reopens by itself; a usage or sign-in loss falls back to direct
+        // relay; a lost engine, revoked consent or policy waits for Retry.
+        if (event.reason !== "ended" && event.reason !== "idle")
+          lost(isUnavailable(event.reason) ? event.reason : null);
         else {
           release(source);
           if (turn?.link === source) cut(turn, { kind: "front-model" }, true);
@@ -478,6 +529,7 @@ export function createFrontModel(host: FrontModelHost) {
           turn?.preview == null
             ? null
             : { id: turn.id, text: turn.preview, heard: turn.transcript },
+        reason,
       };
     },
     /** Whether hand-offs go to the front model rather than straight to the ledger. */
@@ -557,9 +609,11 @@ export function createFrontModel(host: FrontModelHost) {
     },
     /** Retry front model, or Switch to direct relay; either undoes the other. */
     use(on: boolean) {
-      if (on) mode = "on";
-      else if (mode !== "direct") {
-        mode = "direct";
+      if (on) {
+        reason = null;
+        setMode("on");
+      } else if (mode !== "direct") {
+        setMode("direct");
         if (turn !== null) cut(turn, { kind: "front-model" }, true);
         if (link !== null) release(link);
       }
@@ -578,7 +632,7 @@ export function createFrontModel(host: FrontModelHost) {
     /** Settles once the server let the thread go. */
     end(): Promise<void> {
       if (turn !== null) cut(turn, null, true);
-      mode = "direct";
+      mode = "direct"; // the conversation is over: nothing is left to reroute
       const last = link;
       if (last === null) return Promise.resolve();
       release(last);

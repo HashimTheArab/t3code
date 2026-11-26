@@ -12994,6 +12994,8 @@
   "c5ea7c0cb943581b": "Det skickades inte.",
   "21839e5bb9f083c1": "Osäkert om det skickades; kolla skärmen.",
   "d93343280de32920": "Röstsvaren slutade fungera. Kolla skärmen.",
+  "8c321bd01dfccb9f": "Röstsvaren nådde en användningsgräns. Det du säger nu går direkt till agenten.",
+  "220dfd929ae76b03": "Röstsvaren kunde inte logga in. Det du säger nu går direkt till agenten.",
   "d7c8d37cef6b9293": "Koden visas på skärmen.",
   "ff8917290f67e8f9": "en hash",
   "e55efee368fac7f6": "Livetranskriberingen är upptagen med en annan inspelning. Försök igen om en stund.",
