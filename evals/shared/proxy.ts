@@ -1,7 +1,10 @@
 // Eval-only helper: it reads the local Codex config through python3 at startup.
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import { HttpClient, HttpClientRequest } from "effect/http";
 
 // Read credentials into memory only. Python's TOML parser avoids another runner dependency.
 const decodeProxyConfig = Schema.decodeUnknownSync(
@@ -54,3 +57,27 @@ print(json.dumps({'url': p['base_url'].rstrip('/'), 'headers': h}))
   if ("error" in config) throw new Error(config.error);
   return config;
 };
+
+/** The body of a 200 response; transient failures retry, and any other status dies. */
+export const postJson = Effect.fn("evals.postJson")(function* (
+  url: string,
+  headers: Record<string, string>,
+  body: unknown,
+) {
+  const client = (yield* HttpClient.HttpClient).pipe(
+    HttpClient.retryTransient({
+      retryOn: "errors-and-responses",
+      schedule: Schedule.exponential("2 seconds"),
+      times: 4,
+    }),
+  );
+  const response = yield* HttpClientRequest.post(url).pipe(
+    HttpClientRequest.setHeaders(headers),
+    HttpClientRequest.bodyJson(body),
+    Effect.flatMap(client.execute),
+  );
+  const text = yield* response.text;
+  if (response.status !== 200)
+    return yield* Effect.die(new Error(`Model API ${response.status}: ${text}`));
+  return text;
+});

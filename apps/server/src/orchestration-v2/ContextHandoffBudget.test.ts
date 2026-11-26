@@ -165,7 +165,8 @@ describe("handoff budget", () => {
       }),
     );
     assert.equal(historyResponseItems([command!], "Activity")[1]?.type, "message");
-    // The voice note asks for a spoken answer, so history replays only the words.
+    // The voice note asks for a spoken answer and names what was heard, so history replays only
+    // the approved words.
     assert.equal(
       historicalMessage({
         ...base,
@@ -176,7 +177,7 @@ describe("handoff budget", () => {
         createdBy: "user",
         creationSource: "web",
         text: "fix the login bug",
-        context: { version: 1, spoken: true, records: [] },
+        context: { version: 1, spoken: true, spokenHeard: "fix the logging bug", records: [] },
         attachments: [],
       })?.text,
       "fix the login bug",

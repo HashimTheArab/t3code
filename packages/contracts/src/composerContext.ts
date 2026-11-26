@@ -296,6 +296,7 @@ export const ComposerContextRecord = Schema.Union([
 export type ComposerContextRecord = typeof ComposerContextRecord.Type;
 
 export const COMPOSER_CONTEXT_MAX_RECORDS = 200;
+export const SPOKEN_HEARD_MAX_CHARS = 4_000;
 const COMPOSER_CONTEXT_MAX_SERIALIZED_CHARS = 16_000_000;
 
 /**
@@ -317,6 +318,11 @@ export const OrchestrationMessageContext = Schema.Struct({
   guest: Schema.optional(GuestMessageAttribution),
   /** Dictated by voice. The server only starts, steers or queues it; see `spokenMessages`. */
   spoken: Schema.optional(Schema.Boolean),
+  /**
+   * What speech recognition heard, when the user approved different words to send. Server-only:
+   * the wire projection drops it, and it means nothing unless `spoken` is true.
+   */
+  spokenHeard: Schema.optional(Schema.String.check(Schema.isMaxLength(SPOKEN_HEARD_MAX_CHARS))),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

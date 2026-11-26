@@ -46,6 +46,12 @@ describe("scrubFeedback", () => {
       "[redacted]\n[redacted]\n[redacted]\n[redacted]\n[redacted]",
     ],
     [
+      "a known value that starts with an astral character, without rescanning it forever",
+      "Opened 😀 Launch Party twice: 😀 Launch Party",
+      ["😀 Launch Party"],
+      "Opened [redacted] twice: [redacted]",
+    ],
+    [
       "a known value that is a URL scheme",
       "Opened file:///home/alice/private.txt",
       ["file"],

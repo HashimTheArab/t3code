@@ -392,3 +392,20 @@ export const SpeechStreamEvent = Schema.Union([
   }),
 ]);
 export type SpeechStreamEvent = typeof SpeechStreamEvent.Type;
+
+export const FRONT_MODEL_HISTORY_MAX_EXCHANGES = 20;
+export const FRONT_MODEL_USER_MAX_CHARS = 2_000;
+export const FRONT_MODEL_REPLY_MAX_CHARS = 1_000;
+
+/** One voice exchange as the user heard it. */
+export const FrontModelExchange = Schema.Struct({
+  user: Schema.String.check(Schema.isMaxLength(FRONT_MODEL_USER_MAX_CHARS)),
+  reply: Schema.String.check(Schema.isMaxLength(FRONT_MODEL_REPLY_MAX_CHARS)),
+});
+export type FrontModelExchange = typeof FrontModelExchange.Type;
+
+/** The voice conversation so far, oldest first. The client holds it; nothing persists it. */
+export const FrontModelHistory = Schema.Array(FrontModelExchange).check(
+  Schema.isMaxLength(FRONT_MODEL_HISTORY_MAX_EXCHANGES),
+);
+export type FrontModelHistory = typeof FrontModelHistory.Type;

@@ -1,7 +1,12 @@
 import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";
 
-import { EnvironmentSpeechModel, EnvironmentSpeechStatus } from "./speech.ts";
+import {
+  EnvironmentSpeechModel,
+  EnvironmentSpeechStatus,
+  FRONT_MODEL_HISTORY_MAX_EXCHANGES,
+  FrontModelHistory,
+} from "./speech.ts";
 
 const decodeStatus = Schema.decodeUnknownSync(EnvironmentSpeechStatus);
 const encodeStatus = Schema.encodeSync(EnvironmentSpeechStatus);
@@ -94,4 +99,23 @@ it.each([
       }),
     ).toThrow();
   }
+});
+
+const historyCodec = Schema.toCodecJson(FrontModelHistory);
+const encodeHistoryJson = Schema.encodeSync(historyCodec);
+const decodeHistoryJson = Schema.decodeUnknownSync(historyCodec);
+const decodeHistory = Schema.decodeUnknownSync(FrontModelHistory);
+
+it("front model history round-trips through the client-held form and rejects an oversized one", () => {
+  const history: FrontModelHistory = [
+    { user: "run the tests", reply: "Let me pass that on." },
+    { user: "is it done", reply: "Not yet; [interrupted]" },
+  ];
+  const wire = JSON.stringify(encodeHistoryJson(history));
+  expect(decodeHistoryJson(JSON.parse(wire))).toEqual(history);
+  expect(() =>
+    decodeHistory(Array.from({ length: FRONT_MODEL_HISTORY_MAX_EXCHANGES + 1 }, () => history[0])),
+  ).toThrow();
+  expect(() => decodeHistory([{ user: "x".repeat(2_001), reply: "" }])).toThrow();
+  expect(() => decodeHistory([{ user: "", reply: "x".repeat(1_001) }])).toThrow();
 });

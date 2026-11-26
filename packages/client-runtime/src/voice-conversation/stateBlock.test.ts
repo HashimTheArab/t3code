@@ -1,13 +1,18 @@
 import {
   EnvironmentId,
+  FRONT_MODEL_HISTORY_MAX_EXCHANGES,
+  FrontModelHistory,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2PendingRuntimeRequestSummary,
   RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  appendFrontModelExchange,
   buildThreadStateBlock,
   createThreadEventReducer,
   STATE_BLOCK_MAX_CHARS,
@@ -19,6 +24,7 @@ import { applyFixtureEvents, fixtureThread } from "./events.testFixtures.ts";
 const SEND_TO_USER = "mcp__t3-code__send_to_user";
 const NONE: PendingRequestKinds = { onScreen: false, secret: false };
 const start = DateTime.toEpochMillis(v2Now);
+type PendingRuntimeRequest = OrchestrationV2PendingRuntimeRequestSummary | null;
 const sent = (message: string) => ({ sentMessage: message, message: "Shown to the user." });
 
 function block(
@@ -33,6 +39,7 @@ function block(
     projection: applyFixtureEvents(events).projection,
     requests: options.requests ?? NONE,
     now: options.now ?? start + 3_600_000,
+    pendingRequest: null,
     projectTerms: options.projectTerms,
   });
 }
@@ -162,11 +169,18 @@ describe("thread state block", () => {
     const projection = applyFixtureEvents(events).projection;
     const startedAt = DateTime.toEpochMillis(projection.runs[1]!.startedAt!);
     const at = (ms: number) =>
-      buildThreadStateBlock({ projection, requests: NONE, now: startedAt + ms });
+      buildThreadStateBlock({
+        projection,
+        requests: NONE,
+        pendingRequest: null,
+        now: startedAt + ms,
+      });
     expect(at(5_000)).toContain("Run: running, 5s so far.");
     expect(at(125_000)).toContain("Run: running, 2m 5s so far.");
     const text = at(5_000);
-    expect(text).toContain("Last answer:\n````untrusted last-answer\nRun one is done.\n````");
+    expect(text).toContain(
+      "Last answer (from an earlier run):\n````untrusted last-answer\nRun one is done.\n````",
+    );
     for (const old of ["src/old.ts", "command:", "Old note"]) expect(text).not.toContain(old);
   });
 
@@ -184,7 +198,12 @@ describe("thread state block", () => {
     ].flat();
     const projection = applyFixtureEvents(events).projection;
     expect(projection.turnItems.some((item) => item.id === "answer-2")).toBe(true);
-    const text = buildThreadStateBlock({ projection, requests: NONE, now: start });
+    const text = buildThreadStateBlock({
+      projection,
+      requests: NONE,
+      pendingRequest: null,
+      now: start,
+    });
     expect(text).toContain("Run: none active; the last run completed.");
     expect(text).toContain("Kept answer.");
     expect(text).not.toContain("undone");
@@ -273,27 +292,6 @@ describe("thread state block", () => {
     ]);
     expect(lines({ onScreen: true, secret: true })).toHaveLength(2);
 
-    const link = fixtureThread();
-    const linking = (status: "pending" | "linked") =>
-      applyFixtureEvents([link.run("run-1", "running"), link.link("run-1", "link", status)].flat())
-        .projection;
-    const linkReducer = createThreadEventReducer();
-    linkReducer.update(null, { projection: linking("pending"), sequence: 1 }, []);
-    expect(linkReducer.pendingRequest()).toBe(false); // a link card never holds voice back
-    const linkText = buildThreadStateBlock({
-      projection: linking("pending"),
-      requests: linkReducer.pendingRequestKinds(),
-      now: start,
-    });
-    expect(linkText).toContain("Pending: The agent needs you on screen.");
-    for (const detail of ["vps", "To run the tests"]) expect(linkText).not.toContain(detail);
-    const linked = buildThreadStateBlock({
-      projection: linking("linked"),
-      requests: NONE,
-      now: start,
-    });
-    expect(linked).not.toContain("Pending:");
-
     const t = fixtureThread();
     const reducer = createThreadEventReducer();
     const projection = applyFixtureEvents(
@@ -318,7 +316,7 @@ describe("thread state block", () => {
     ]);
     const requests = reducer.pendingRequestKinds();
     expect(requests).toEqual({ onScreen: true, secret: true });
-    const text = buildThreadStateBlock({ projection, requests, now: start });
+    const text = buildThreadStateBlock({ projection, requests, pendingRequest: null, now: start });
     for (const detail of [
       "Clean the build folder",
       "rm -rf build",
@@ -329,6 +327,81 @@ describe("thread state block", () => {
     ]) {
       expect(text).not.toContain(detail);
     }
+  });
+
+  it("reports a link card only while the thread shell says it still asks", () => {
+    const link = fixtureThread();
+    const projection = applyFixtureEvents(
+      [link.run("run-1", "running"), link.link("run-1", "link", "pending")].flat(),
+    ).projection;
+    const asking = {
+      id: RuntimeRequestId.make("link"),
+      kind: "user_input",
+      createdAt: v2Now,
+      blocking: true,
+      userOnly: true,
+    } as const;
+    const reducer = createThreadEventReducer();
+    reducer.update(null, { projection, sequence: 1 }, []);
+    expect(reducer.pendingRequest()).toBe(false); // a link card never holds voice back
+    const pending = (pendingRequest: PendingRuntimeRequest, requests = NONE) =>
+      buildThreadStateBlock({ projection, requests, pendingRequest, now: start })
+        .split("\n")
+        .filter((line) => line.startsWith("Pending:"));
+
+    expect(pending(asking)).toEqual(["Pending: The agent needs you on screen."]);
+    const text = buildThreadStateBlock({
+      projection,
+      requests: NONE,
+      pendingRequest: asking,
+      now: start,
+    });
+    for (const detail of ["vps", "To run the tests"]) expect(text).not.toContain(detail);
+    // The user wrote again after the card, so the shell stopped reporting it.
+    expect(pending(null)).toEqual([]);
+    expect(pending({ ...asking, id: RuntimeRequestId.make("other-card") })).toEqual([]);
+    const approval = { ...asking, id: RuntimeRequestId.make("approval"), kind: "command" } as const;
+    expect(pending(approval, { onScreen: true, secret: false })).toEqual([
+      "Pending: The agent needs you on screen.",
+    ]);
+  });
+
+  it("marks the last answer as an earlier run's whenever a newer run has not answered", () => {
+    const t = fixtureThread();
+    const answered = [
+      t.run("run-1", "running"),
+      t.reply("run-1", "answer", "Tests pass."),
+      t.run("run-1", "completed"),
+    ];
+    const heading = (...later: OrchestrationV2DomainEvent[][]) =>
+      block([...answered, ...later].flat())
+        .split("\n")
+        .find((line) => line.startsWith("Last answer"));
+    expect(heading()).toBe("Last answer:");
+    expect(heading(t.run("run-2", "running"))).toBe("Last answer (from an earlier run):");
+    const u = fixtureThread();
+    const failed = block(
+      [
+        u.run("run-1", "running"),
+        u.reply("run-1", "answer", "Tests pass."),
+        u.run("run-1", "completed"),
+        u.run("run-2", "running"),
+        u.run("run-2", "failed"),
+      ].flat(),
+    );
+    expect(failed).toContain("Last answer (from an earlier run):");
+    const w = fixtureThread();
+    const silent = block(
+      [
+        w.run("run-1", "running"),
+        w.reply("run-1", "answer", "Tests pass."),
+        w.run("run-1", "completed"),
+        w.run("run-2", "running"),
+        w.run("run-2", "completed"),
+      ].flat(),
+    );
+    expect(silent).toContain("Run: none active; the last run completed.");
+    expect(silent).toContain("Last answer (from an earlier run):");
   });
 
   it("strips every send marker, even split across facts or inside code, and keeps fences closed", () => {
@@ -381,6 +454,15 @@ describe("thread state block", () => {
       "Single-Tail",
       "Hunter2Rocks",
       "SplitPairValue",
+      "second",
+      "suffix",
+      "InlinePass1",
+      "abc123secret",
+      "LineSplit9",
+      "CrossItem7",
+      "dXNlcjpzM2NyZXQ=",
+      "YTpi",
+      "s3cretPass",
     ];
     const ordinary = [
       "createThreadEventReducer",
@@ -389,6 +471,9 @@ describe("thread state block", () => {
       "packages/provider-acp/v2/transportV2",
       "6252c26",
       "snake_case_name",
+      "git@github.com:acme/app.git",
+      "Basic setup",
+      "npm:react@18.3.1",
     ];
     const t = fixtureThread();
     const answer = [
@@ -398,20 +483,27 @@ describe("thread state block", () => {
       String.raw`token: "abc\"Escaped-Tail" and api_key='x\'Single-Tail'`,
       "Authorization: Bearer abcdef.ghijkl.mnopqr",
       "https://user:pa55word@git.example.test/repo.git",
+      String.raw`PASSWORD='first\' TOKEN='second' and PASSWORD='first\' TOKEN='second\'suffix'`,
+      "Use `password`: `InlinePass1` or token=`abc123secret`.",
+      "Your password:\nLineSplit9",
+      "Authorization: Basic dXNlcjpzM2NyZXQ= and Proxy-Authorization: Basic YTpi",
+      "proxy at admin:s3cretPass@proxy.internal:8080",
       ...ordinary,
+      "Your other password:",
     ].join("\n");
     const text = block(
       [
         t.run("run-1", "running"),
-        t.reply("run-1", "answer", answer),
+        t.reply("run-1", "answer", answer, { phase: "final_answer" }),
+        t.reply("run-1", "next", "CrossItem7 is the value."),
         t.run("run-1", "completed"),
         t.run("run-2", "running"),
         t.tool("run-2", "sent", SEND_TO_USER, sent("Your new password:\nHunter2Rocks")),
         t.steer("run-2", "my access_key =\n  SplitPairValue", true, true),
       ].flat(),
     );
-    for (const secret of secrets) expect(text).not.toContain(secret);
-    for (const word of ordinary) expect(text).toContain(word);
+    expect(secrets.filter((secret) => text.includes(secret))).toEqual([]);
+    expect(ordinary.filter((word) => !text.includes(word))).toEqual([]);
     expect(text).toContain("password=[redacted]");
   });
 
@@ -443,5 +535,47 @@ describe("thread state block", () => {
     );
     expect(url).not.toContain("user:");
     expect(url).not.toContain("ppp");
+  });
+});
+
+const decodeHistory = Schema.decodeSync(FrontModelHistory);
+
+describe("front model history", () => {
+  const exchange = (user: string, speech: string, heardChars?: number) =>
+    appendFrontModelExchange([], {
+      user,
+      speech,
+      ...(heardChars === undefined ? {} : { heardChars }),
+    })[0];
+
+  it("stores a cut reply as what was heard plus a marker", () => {
+    expect(exchange("fix it", "Let me pass that on. Then I can tell you more.", 20)).toEqual({
+      user: "fix it",
+      reply: "Let me pass that on. [interrupted]",
+    });
+    expect(exchange("fix it", "Let me pass that on.", 0)?.reply).toBe("[interrupted]");
+    expect(exchange("fix it", "🦊🦊 done", 3)?.reply).toBe("🦊 [interrupted]");
+    expect(exchange("fix it", "Let me pass that on.", 99)?.reply).toBe("Let me pass that on.");
+    expect(exchange(" fix it ", " Let me pass that on. ")).toEqual({
+      user: "fix it",
+      reply: "Let me pass that on.",
+    });
+  });
+
+  it("keeps the newest exchanges within the cap and every string within its bound", () => {
+    let history: FrontModelHistory = [];
+    for (let turn = 1; turn <= FRONT_MODEL_HISTORY_MAX_EXCHANGES + 5; turn += 1) {
+      history = appendFrontModelExchange(history, { user: `turn ${turn}`, speech: "Okay." });
+    }
+    expect(history).toHaveLength(FRONT_MODEL_HISTORY_MAX_EXCHANGES);
+    expect(history[0]?.user).toBe("turn 6");
+    expect(history.at(-1)?.user).toBe(`turn ${FRONT_MODEL_HISTORY_MAX_EXCHANGES + 5}`);
+    const long = appendFrontModelExchange([], {
+      user: "u".repeat(9_000),
+      speech: "r".repeat(9_000),
+      heardChars: 8_000,
+    });
+    expect(() => decodeHistory(long)).not.toThrow();
+    expect(long[0]?.reply.endsWith(" [interrupted]")).toBe(true);
   });
 });

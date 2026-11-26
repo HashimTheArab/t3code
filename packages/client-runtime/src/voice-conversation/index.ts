@@ -58,6 +58,7 @@ export {
   type VoiceThreadEvent,
 } from "./events.ts";
 export {
+  appendFrontModelExchange,
   buildThreadStateBlock,
   STATE_BLOCK_MAX_CHARS,
   type ThreadStateInput,

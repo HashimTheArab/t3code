@@ -383,6 +383,8 @@ export const McpToolUseCase = Schema.Struct({
     ),
     /** The user dictated `prompt`, so it carries T3's voice note. Top-level only. */
     spoken: Schema.optional(Schema.Boolean),
+    /** What speech recognition heard when the user approved `prompt` instead; needs `spoken`. */
+    spokenHeard: Schema.optional(Schema.String),
     /** The thread is a side chat's first turn: T3 puts the parent's digest ahead of `prompt`. */
     sideChat: Schema.optional(
       Schema.Struct({ parentThreadId: Schema.String, digest: Schema.Array(Schema.String) }),
@@ -1271,7 +1273,20 @@ export const buildMessages = (sample: Sample) => {
       : projectComposerContextForProvider({ text: testCase.prompt, ...testCase.promptContext });
   const userText =
     testCase.setup.spoken === true
-      ? withSpokenMessageNote({ context: { version: 1, spoken: true, records: [] } }, typedText)
+      ? withSpokenMessageNote(
+          {
+            context: {
+              version: 1,
+              spoken: true,
+              ...(testCase.setup.spokenHeard === undefined
+                ? {}
+                : { spokenHeard: testCase.setup.spokenHeard }),
+              records: [],
+            },
+            text: testCase.prompt,
+          },
+          typedText,
+        )
       : typedText;
   const prompt =
     sideChatContext === undefined ? userText : withInlineContext(sideChatContext, userText);
