@@ -564,6 +564,7 @@ export function createBrowserConversationCapture(input: {
     let heardSpeech = false;
     let energyEnd: { readonly endSample: number; readonly voicedMs: number } | null = null;
     let fedThrough = from;
+    let spoken = 0; // voiced samples from the onset: pre-roll noise is no evidence of talk-over
     let refused: Promise<void> | null = null; // a socket closed for batch; its slot frees on close
     let heardThrough = from; // the end of the last tick, the clock busy retries wait on
     let wake: (PromiseWithResolvers<void> & { readonly at: number }) | null = null;
@@ -628,7 +629,14 @@ export function createBrowserConversationCapture(input: {
       fedThrough = frame.sample + frame.samples;
       const before = endpointer.voicedMs;
       const event = endpointer.push(frame);
-      if (endpointer.voicedMs > before) listener.voiced(endpointer.voicedMs);
+      if (
+        endpointer.voicedMs > before &&
+        start.kind === "onset" &&
+        frame.sample >= start.onsetSample
+      ) {
+        spoken += frame.samples;
+        listener.voiced(Math.round((spoken * 1000) / LISTEN_RATE));
+      }
       if (event?.kind === "resume") energyEnd = null;
       else if (event?.kind === "speech") {
         if (fallback) listener.speechStart("fallback");

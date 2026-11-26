@@ -3,6 +3,7 @@ import {
   type ConversationState,
   createSpokenSendLedger,
   type FallbackEndpoint,
+  type SpeechOutput,
   type SpokenSubmit,
   startConversation,
 } from "@t3tools/client-runtime/voice-conversation";
@@ -13,8 +14,10 @@ import {
   EnvironmentId,
   type EnvironmentSpeechStatus,
   MessageId,
+  RunId,
   type SpeechStreamEvent,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { decodeSpeechPcmRequest } from "@t3tools/shared/speech";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -457,6 +460,7 @@ async function conversation(
     readonly resume?: () => Promise<void>;
     readonly closeHandshake?: boolean; // a closed socket reports close only once acknowledged
     readonly throttled?: boolean; // controller timers never fire, as in a hidden tab
+    readonly output?: SpeechOutput;
   } = {},
 ) {
   const resources = new AsyncDisposableStack();
@@ -609,7 +613,7 @@ async function conversation(
       return { kind: "sent" };
     },
     speech: {
-      output: { kind: "device", speak: async () => {}, cue: async () => {} },
+      output: options.output ?? { kind: "device", speak: async () => {}, cue: async () => {} },
       voice: () => ({ id: "voice", language: "en", rate: 1 }),
       requestSummary: () => undefined,
     },
@@ -832,6 +836,51 @@ describe("conversation capture", () => {
     const processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
     expect(h.microphone.mock.calls).toEqual([[{ audio: processing }], [{ audio: processing }]]);
     expect(h.requests).toEqual([]);
+  });
+
+  it("talk over a rendered reply counts voiced audio from the onset, so noise in its pre-roll never stops the reply", async () => {
+    const ducks: boolean[] = [];
+    const replies: AbortSignal[] = [];
+    await using h = await conversation({
+      output: {
+        kind: "rendered",
+        speak: (_text, { signal, onStart }) => {
+          replies.push(signal);
+          onStart?.();
+          return new Promise((_resolve, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+          );
+        },
+        cue: async () => {},
+        duck: (on) => ducks.push(on),
+        heard: () => undefined,
+        rendersNext: () => true,
+      },
+    });
+    h.controller.headphones(true);
+    h.controller.threadEvents([
+      { kind: "answer", runId: RunId.make("run-1"), itemId: TurnItemId.make("a1"), text: "Done." },
+    ]);
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+    h.play(1_000, "silence");
+    for (let burst = 0; burst < 2; burst++) {
+      h.play(80, "speech"); // too short to open the onset gate
+      h.play(120, "silence");
+    }
+    h.play(480, "speech"); // a backchannel over the reply
+    const socket = await h.socket(0);
+    socket.open();
+    socket.receive({ type: "ready", endpointing: true });
+    socket.receive({ type: "speech-start", startSample: 0 });
+    expect(ducks).toEqual([true]);
+    expect(replies[0]!.aborted).toBe(false);
+
+    h.play(800, "silence");
+    socket.receive({ type: "endpoint", endSample: 480 * MS, voicedMs: 480 });
+    socket.receive({ type: "finished", text: "mm-hm" });
+    await vi.waitFor(() => expect(ducks).toEqual([true, false]));
+    expect(replies[0]!.aborted).toBe(false);
+    expect(h.submits).toEqual([]);
   });
 
   it("no speech closes the stream without finishing and re-arms", async () => {

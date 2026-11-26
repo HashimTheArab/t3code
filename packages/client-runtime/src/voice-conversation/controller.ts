@@ -249,8 +249,7 @@ interface Current {
   transcript: UtteranceTranscript | null;
   streamed: Promise<boolean>; // the destination took the stream, in one attempt
   bargeIn: (() => void) | null; // drops the audio its onset came over, even if a segment ended since
-  readonly talkOver: boolean; // began over a rendered sound, which it ducks before it may stop it
-  ducking: boolean; // ducked, and not yet decided to stop or restore
+  ducking: boolean; // ducked a rendered sound, and not yet decided to stop or restore
   voicedMs: number;
 }
 
@@ -423,8 +422,9 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   function sync() {
     if (ended()) return;
     frontModel?.step(); // first, so a preview it raises closes the gate below
-    // Nothing plays over an open utterance, confirmed or not, so a reply never cuts one short.
-    speech.hold(current !== null);
+    // Nothing plays over an open utterance, confirmed or not, so a reply never cuts one short;
+    // talk-over lets the ducked reply go on.
+    speech.hold(current !== null && !current.ducking);
     if (speech.playing !== wasPlaying) {
       wasPlaying = speech.playing;
       echoTail?.();
@@ -475,8 +475,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     current = null;
     if (cancel) entry.utterance?.cancel();
     release(); // before the ledger's change can re-arm
-    // Talk over a reply that never interrupted it says nothing.
-    const shown = entry.ducking ? false : notice;
+    // Talk over a reply that goes on, never interrupting it, says nothing.
+    const shown = entry.ducking && speech.state().speaking ? false : notice;
     restore(entry);
     if (shown) show(shown === true ? "didnt-catch-that" : shown);
     sync();
@@ -532,9 +532,9 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   function handOff(entry: Current, result: UtteranceTranscript) {
     current = null;
     release();
-    // Short talk over a rendered reply sends nothing; only a bare stop also stops the reply.
+    // Short talk over a rendered reply that goes on sends nothing; only a bare stop stops it.
     if (entry.ducking) {
-      if (!isStopPhrase(result.text)) {
+      if (speech.state().speaking && !isStopPhrase(result.text)) {
         restore(entry);
         return sync();
       }
@@ -589,34 +589,38 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       transcript: null,
       streamed: Promise.resolve(false),
       bargeIn: speech.playing ? speech.interruption() : null,
-      talkOver: speech.rendering,
       ducking: false,
       voicedMs: 0,
     };
     current = entry;
     // A hold from a closed gate opens it before its audio is asked for.
     sync();
+    // Over our audio only in duplex: half-duplex capture is closed while anything plays.
+    const confirm = () => {
+      entry.heard = true;
+      if (entry.ducking) return;
+      // Only rendered audio heard now ducks; a device voice, or a sound gone since the onset, stops.
+      if (entry.bargeIn === null || !speech.rendering) return interrupt(entry);
+      entry.ducking = true;
+      speech.duck(true);
+      talked(entry, 0);
+    };
     entry.utterance = deps.utterances.open(start, {
-      // Over our audio only in duplex: half-duplex capture is closed while anything plays.
       speechStart() {
         if (current !== entry) return;
-        entry.heard = true;
-        // A device voice cannot be ducked, so it stops at once.
-        if (!entry.talkOver) interrupt(entry);
-        else if (entry.bargeIn !== null && !entry.ducking) {
-          entry.ducking = true;
-          speech.duck(true);
-          talked(entry, 0);
-        }
+        confirm();
         emit();
       },
       voiced(ms) {
         if (current === entry && talked(entry, ms)) emit();
       },
-      endpoint({ endSample, voicedMs }) {
+      endpoint({ endSample, voicedMs, source }) {
         if (current !== entry || mode === "held" || entry.stage !== "hearing") return;
-        talked(entry, voicedMs);
+        // The fallback's count includes pre-roll noise; `voiced` counted its speech.
+        if (source === "server") talked(entry, voicedMs);
         if (voicedMs >= MIN_VOICED_MS) {
+          // A fallback can end speech it never confirmed, over our audio too.
+          if (!entry.heard && entry.bargeIn !== null) confirm();
           entry.heard = true;
           return finish(entry, { sample: endSample });
         }

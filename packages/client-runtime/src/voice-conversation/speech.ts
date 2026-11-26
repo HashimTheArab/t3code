@@ -201,7 +201,7 @@ export function createSpeechQueue(
   let queue: Item[] = [];
   let playing: {
     readonly item: Item;
-    readonly rendered: boolean;
+    audible: boolean; // its audio started
     settle(played: boolean): void;
   } | null = null;
   let held = false;
@@ -229,7 +229,13 @@ export function createSpeechQueue(
     deps.output.kind === "rendered" &&
     deps.output.rendersNext(voiceOf(item, deps.voice()));
 
-  function sound(item: Item, signal: AbortSignal, watch: (ms: number) => void, rendered: boolean) {
+  function sound(
+    item: Item,
+    signal: AbortSignal,
+    watch: (ms: number) => void,
+    rendered: boolean,
+    audible: () => void,
+  ) {
     if (item.kind === "cue") {
       watch(WATCHDOG_MS);
       return deps.output.cue(item.cue, { signal });
@@ -249,6 +255,7 @@ export function createSpeechQueue(
         ? {
             onStart: (latencyMs?: number) => {
               if (rendered) watch(ms);
+              audible();
               if (item.kind === "clause") item.clause.audio(latencyMs);
             },
           }
@@ -270,9 +277,10 @@ export function createSpeechQueue(
     const item = queue.shift()!;
     const abort = new AbortController();
     let unwatch = () => {};
+    const rendered = renders(item);
     const entry = {
       item,
-      rendered: renders(item),
+      audible: false,
       settle(played: boolean) {
         if (playing !== entry) return;
         const output = deps.output;
@@ -291,7 +299,7 @@ export function createSpeechQueue(
       unwatch();
       unwatch = deps.timer(ms, () => entry.settle(false));
     };
-    sound(item, abort.signal, watch, entry.rendered).then(
+    sound(item, abort.signal, watch, rendered, () => (entry.audible = true)).then(
       () => entry.settle(true),
       () => entry.settle(false),
     );
@@ -313,9 +321,10 @@ export function createSpeechQueue(
     get playing() {
       return playing !== null;
     },
-    /** A sound plays in the page, so it can be ducked rather than stopped. */
+    /** Audio rendered in the page is being heard, so it can be ducked rather than stopped. */
     get rendering() {
-      return playing?.rendered === true;
+      // Asked again: a rendered sound that failed before it was heard goes on in a device voice.
+      return playing?.audible === true && renders(playing.item);
     },
     /** Lowers or restores rendered audio, now and for what plays next. */
     duck(on: boolean) {

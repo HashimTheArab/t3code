@@ -193,6 +193,19 @@ describe("speech queue with a rendered voice", () => {
     expect(timers.filter(({ live }) => live).map(({ ms }) => ms)).toEqual([6_200]);
   });
 
+  it("only rendered audio being heard can be ducked: not while its model loads, nor once a device voice took over", async () => {
+    const h = setup();
+    const { queue } = queueOn(h);
+    queue.clause({ text: "Sure.", audio() {}, done() {} });
+    expect([queue.playing, queue.rendering]).toEqual([true, false]);
+    h.plays[0]!.start();
+    expect(queue.rendering).toBe(true);
+    const replay = h.device.next();
+    h.plays[0]!.fail(crash); // before any of it was heard
+    await replay;
+    expect([queue.playing, queue.rendering]).toEqual([true, false]);
+  });
+
   it("a clause cut by a failure after audio keeps what was heard, and the next goes to the device", async () => {
     const h = setup();
     const { queue } = queueOn(h);
