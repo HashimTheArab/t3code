@@ -38,6 +38,11 @@ export {
 export { createOnsetGate, type EnergyFrame, type Onset, type OnsetGate } from "./onset.ts";
 export { isStopPhrase, type TranscriptLanguage } from "@t3tools/shared/voicePhrases";
 export {
+  createRenderedSpeechOutput,
+  PCM_SAMPLE_RATE,
+  type PcmPlayer,
+  type PcmSource,
+  type RenderedSpeechOutput,
   type SpeechCue,
   type SpeechDeps,
   type SpeechOutput,
