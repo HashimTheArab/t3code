@@ -1,4 +1,5 @@
 import type { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
+import { screenTranscript } from "@t3tools/shared/voicePhrases";
 import * as Schema from "effect/Schema";
 
 import type {
@@ -11,7 +12,6 @@ import type {
 } from "./ledger.ts";
 import type { VoiceThreadEvent } from "./events.ts";
 import type { Onset } from "./onset.ts";
-import { isCancelPhrase, isTranscriptionHallucination } from "./phrases.ts";
 import { createSpeechQueue, type SpeechDeps, type SpeechState } from "./speech.ts";
 import { VoiceTranscriptionError } from "../voice-input/transcription.ts";
 import {
@@ -222,8 +222,6 @@ interface Current {
   streamed: Promise<boolean>; // the destination took the stream, in one attempt
   bargeIn: (() => void) | null; // drops the audio its onset came over, even if a segment ended since
 }
-
-const hasWords = (text: string) => /[\p{L}\p{N}]/u.test(text);
 
 type Phase = { readonly kind: "open" } | Extract<ConversationStatus, { readonly reason: unknown }>;
 
@@ -448,19 +446,11 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   function handOff(entry: Current, result: UtteranceTranscript) {
     current = null;
     release();
-    const text = result.text.trim().replace(/^\/+/, "").trim();
+    const { text, drop: reason } = screenTranscript(
+      result.text,
+      entry.mode === "hands-free" ? { transcript: result.language, ui: deps.uiLocale() } : null,
+    );
     transcript = { text, seq: (transcript?.seq ?? 0) + 1 };
-    const reason: UtteranceDropReason | null = !hasWords(text)
-      ? "empty"
-      : isCancelPhrase(text)
-        ? "cancel-phrase"
-        : entry.mode === "hands-free" &&
-            isTranscriptionHallucination(text, {
-              transcript: result.language,
-              ui: deps.uiLocale(),
-            })
-          ? "hallucination"
-          : null;
     if (reason) show(reason);
     else {
       const ids = deps.ids();
