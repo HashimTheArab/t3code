@@ -193,7 +193,7 @@ export function createFrontModel(host: FrontModelHost) {
       // Only our own end or an idle close is expected; a refused start or lost stream fails.
       if (created.status !== "releasing") {
         const code = isVoiceSessionError(error) ? error.code : undefined;
-        lost(code !== undefined && isUnavailable(code) ? code : null);
+        stop(code !== undefined && isUnavailable(code) ? code : null);
       }
       host.changed();
     };
@@ -372,36 +372,26 @@ export function createFrontModel(host: FrontModelHost) {
     settle(entry);
   }
 
-  function fail(why: FrontModelUnavailable | null = null) {
-    if (mode !== "on") return;
-    setMode("failed");
-    reason = why;
-    speech.phrase(translate(msg("Voice replies stopped working. Check the screen.")));
-    if (link !== null) release(link);
-    if (turn !== null) cut(turn, { kind: "front-model" }, true);
-  }
-
-  // A usage limit or a lost sign-in falls back to direct relay; nothing awaited is sent.
-  function fallBack(why: "usage-limit" | "auth-failed") {
-    if (mode === "direct") return;
-    setMode("direct");
+  // A usage limit or a lost sign-in falls back to direct relay, sending nothing awaited; anything
+  // else waits for Retry.
+  function stop(why: FrontModelUnavailable | null = null) {
+    const fallBack = why !== null && isAccountLoss(why);
+    if (fallBack ? mode === "direct" : mode !== "on") return;
+    setMode(fallBack ? "direct" : "failed");
     reason = why;
     speech.phrase(
       why === "usage-limit"
         ? translate(
             msg("Voice replies hit a usage limit. What you say now goes straight to the agent."),
           )
-        : translate(
-            msg("Voice replies could not sign in. What you say now goes straight to the agent."),
-          ),
+        : why === "auth-failed"
+          ? translate(
+              msg("Voice replies could not sign in. What you say now goes straight to the agent."),
+            )
+          : translate(msg("Voice replies stopped working. Check the screen.")),
     );
     if (link !== null) release(link);
     if (turn !== null) cut(turn, { kind: "front-model" }, true);
-  }
-
-  function lost(why: FrontModelUnavailable | null) {
-    if (why !== null && isAccountLoss(why)) fallBack(why);
-    else fail(why);
   }
 
   function refuse(event: Extract<VoiceSessionEvent, { type: "delegate" }>) {
@@ -463,13 +453,13 @@ export function createFrontModel(host: FrontModelHost) {
         break;
       }
       case "error":
-        if (entry !== null) fail();
+        if (entry !== null) stop();
         break;
       case "closed":
         // Only an idle close reopens by itself; a usage or sign-in loss falls back to direct
         // relay; a lost engine, revoked consent or policy waits for Retry.
         if (event.reason !== "ended" && event.reason !== "idle")
-          lost(isUnavailable(event.reason) ? event.reason : null);
+          stop(isUnavailable(event.reason) ? event.reason : null);
         else {
           release(source);
           if (turn?.link === source) cut(turn, { kind: "front-model" }, true);
@@ -499,7 +489,7 @@ export function createFrontModel(host: FrontModelHost) {
         if (turn !== entry || entry.cut || entry.link !== live) return;
         // Released behind an earlier turn's refused cut: the next session takes it.
         if (live.status === "releasing") entry.link = null;
-        else fail();
+        else stop();
         host.changed();
       },
     );
@@ -584,7 +574,7 @@ export function createFrontModel(host: FrontModelHost) {
       turn = entry;
       // From the hand-off, so a session that never becomes ready is bounded too.
       entry.stopFirstText = host.timer(FIRST_TEXT_MS, () => {
-        if (turn === entry && entry.firstDelta === undefined && !entry.ended) fail();
+        if (turn === entry && entry.firstDelta === undefined && !entry.ended) stop();
         host.changed();
       });
     },
