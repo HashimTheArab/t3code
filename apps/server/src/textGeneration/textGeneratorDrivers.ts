@@ -8,7 +8,7 @@ import * as Fiber from "effect/Fiber";
 import * as Sse from "effect/encoding/Sse";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import {
   FetchHttpClient,
@@ -208,6 +208,7 @@ const send = Effect.fnUntraced(function* <E = never>(
   const called = yield* Deferred.make<void>();
   const pending = yield* guard(
     execute(http, request).pipe(
+      Scope.provide(scope),
       Effect.provideService(FetchHttpClient.Fetch, (input, init) => {
         Deferred.doneUnsafe(called, Exit.void);
         return fetch(input, init);
