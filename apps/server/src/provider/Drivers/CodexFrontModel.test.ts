@@ -373,8 +373,9 @@ describe("Codex front model session", () => {
         app.account = {
           ...app.account,
           workspaceRouting: {
-            ...app.account.workspaceRouting,
             backendOrigin: "https://gov.chatgpt.com",
+            accountRoutingOverride: "us",
+            chatgptAccountId: "account",
           },
         };
         const turn = yield* runTurn(session, "status");
