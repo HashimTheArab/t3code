@@ -1,8 +1,4 @@
 import {
-  FRONT_MODEL_HISTORY_MAX_EXCHANGES,
-  FRONT_MODEL_REPLY_MAX_CHARS,
-  FRONT_MODEL_USER_MAX_CHARS,
-  type FrontModelHistory,
   type OrchestrationV2PendingRuntimeRequestSummary,
   type OrchestrationV2ThreadProjection,
   STATE_BLOCK_MAX_CHARS,
@@ -118,32 +114,6 @@ const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 
 function cutAt(text: string, max: number): string {
   return text.slice(0, isHighSurrogate(text.charCodeAt(max - 1)) ? max - 1 : max);
-}
-
-const INTERRUPTED = "[interrupted]";
-
-/**
- * `history` with one more exchange, the oldest dropped past the cap. `heardChars` is how much of
- * `speech` played before a cut; without it the whole reply was heard.
- */
-export function appendFrontModelExchange(
-  history: FrontModelHistory,
-  exchange: { readonly user: string; readonly speech: string; readonly heardChars?: number },
-): FrontModelHistory {
-  const whole = exchange.speech.trim();
-  const heard =
-    exchange.heardChars === undefined
-      ? whole
-      : cutAt(exchange.speech, Math.max(0, exchange.heardChars)).trim();
-  const reply =
-    heard.length >= whole.length
-      ? cutAt(whole, FRONT_MODEL_REPLY_MAX_CHARS)
-      : `${cutAt(heard, FRONT_MODEL_REPLY_MAX_CHARS - INTERRUPTED.length - 1)} ${INTERRUPTED}`.trimStart();
-  const next = [
-    ...history,
-    { user: cutAt(exchange.user.trim(), FRONT_MODEL_USER_MAX_CHARS), reply },
-  ];
-  return next.slice(-FRONT_MODEL_HISTORY_MAX_EXCHANGES);
 }
 
 /** Agent or user text made safe to quote: no send marker, no secret shape, at most `max` units. */

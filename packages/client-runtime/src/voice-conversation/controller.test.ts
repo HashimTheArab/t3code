@@ -7,6 +7,7 @@ import {
   ThreadId,
   TurnItemId,
   type VoiceSessionClientMessage,
+  VoiceSessionError,
   type VoiceSessionEvent,
 } from "@t3tools/contracts";
 import {
@@ -149,6 +150,8 @@ interface FakeLink {
   release(): Promise<void>;
   /** The stream failed, so `done` rejects. */
   lose(): Promise<void>;
+  /** The server refused the start. */
+  refuseStart(code: VoiceSessionError["code"]): Promise<void>;
 }
 
 // Fakes the voice session RPC at the engine boundary.
@@ -190,6 +193,10 @@ function fakeEngine() {
         },
         async lose() {
           done.reject(new Error("stream lost"));
+          await done.promise.catch(() => undefined);
+        },
+        async refuseStart(code) {
+          done.reject(new VoiceSessionError({ code }));
           await done.promise.catch(() => undefined);
         },
       };
@@ -2298,7 +2305,7 @@ describe("front model", () => {
     expect(h.state().frontModel?.mode).toBe("on");
 
     await h.controller.resume();
-    expect((await e.link(1)).history).toEqual([{ user: "run the tests", reply: "" }]);
+    expect((await e.link(1)).history).toEqual([{ user: "run the tests", reply: "[interrupted]" }]);
   });
 
   it("a delegate for another utterance or from a replaced session is refused", async () => {
@@ -2319,7 +2326,7 @@ describe("front model", () => {
       "voice delegate refused: u1",
       "voice delegate refused: u1",
     ]);
-    expect(next.history).toEqual([{ user: "run the tests", reply: "" }]);
+    expect(next.history).toEqual([{ user: "run the tests", reply: "[interrupted]" }]);
   });
 
   it("speech whose transcription outlived a request never reaches the front model", async () => {
@@ -2384,13 +2391,14 @@ describe("front model", () => {
       expect(h.items()).toEqual(
         sends ? [["run the tests", "sending", null]] : [["run the tests", "unsent", "front-model"]],
       );
-      if (!sends) {
-        expect(await e.sent(link, "interrupt")).toEqual({
-          type: "interrupt",
-          replyId: "r1",
-          heardChars: 20,
-        });
-      }
+      // The whole reply played before the cut, so it settles whole and the engine needs no word.
+      expect(e.ofType(link, "interrupt")).toEqual([]);
+      h.controller.frontModel.use(false);
+      h.controller.frontModel.use(true);
+      await link.release();
+      expect((await e.link(1)).history).toEqual([
+        { user: "run the tests", reply: "Let me pass that on." },
+      ]);
     },
   );
 
@@ -2416,13 +2424,14 @@ describe("front model", () => {
   });
 
   it.each<[string, (h: Harness, link: FakeLink) => Promise<unknown> | void, number]>([
+    // Captions are what Voice off gives the user, so they count as heard.
     [
       "captions only",
       (h, link) => {
         h.controller.speech.voiceOff(true);
         link.emit(delta("Sure, done. More"));
       },
-      0,
+      12,
     ],
     [
       "Voice off turned on mid-reply",
@@ -2431,7 +2440,7 @@ describe("front model", () => {
         await h.played();
         h.controller.speech.voiceOff(true);
       },
-      5,
+      12,
     ],
     [
       "a first clause that failed to play",
@@ -2443,7 +2452,7 @@ describe("front model", () => {
       },
       0,
     ],
-  ])("a cut reports only audio that played as heard: %s", async (_label, play, heardChars) => {
+  ])("a cut reports only what reached the user as heard: %s", async (_label, play, heardChars) => {
     const { h, e, link } = await engaged();
     await play(h, link);
     expect(h.state().frontModel?.reply).toBe("Sure, done. More");
@@ -2468,6 +2477,57 @@ describe("front model", () => {
       { user: "run the tests", reply: "Sure, [interrupted]" },
     ]);
   });
+
+  it.each([
+    {
+      label: "a clause failed to play",
+      captions: false,
+      play: async (h: Harness) => {
+        await h.played(); // "Sure,"
+        h.sounds[1]!.done.reject(new Error("no voice"));
+        await h.sounds[1]!.done.promise.catch(() => undefined);
+        await h.drain();
+      },
+      reply: "Sure, [interrupted]",
+      heardChars: 5,
+    },
+    {
+      label: "every clause played",
+      captions: false,
+      play: (h: Harness) => h.drain(),
+      reply: "Sure, done. More.",
+      heardChars: null,
+    },
+    {
+      label: "captions only",
+      captions: true,
+      play: (h: Harness) => h.drain(),
+      reply: "Sure, done. More.",
+      heardChars: null,
+    },
+  ])(
+    "a reply that ended settles at what reached the user, before and after a reconnect: $label",
+    async ({ captions, play, reply, heardChars }) => {
+      const { h, e, link } = await engaged({}, "status");
+      h.controller.speech.voiceOff(captions);
+      link.emit(delta("Sure, done. More."));
+      link.emit(replyEnd());
+      await play(h);
+      // The engine is told exactly when the client's history keeps less than the whole reply.
+      if (heardChars === null) expect(e.ofType(link, "interrupt")).toEqual([]);
+      else {
+        expect(await e.sent(link, "interrupt")).toEqual({
+          type: "interrupt",
+          replyId: "r1",
+          heardChars,
+        });
+      }
+      h.controller.frontModel.use(false);
+      h.controller.frontModel.use(true);
+      await link.release();
+      expect((await e.link(1)).history).toEqual([{ user: "status", reply }]);
+    },
+  );
 
   it("a rewrite shows a preview, is never spoken, and sends only on its own Send", async () => {
     const { h, link } = await engaged({}, "do the second one");
@@ -2632,6 +2692,9 @@ describe("front model", () => {
   it.each<[string, VoiceSessionEvent & { type: "closed" }, "failed" | "on"]>([
     ["engine-closed", { type: "closed", reason: "engine-closed" }, "failed"],
     ["idle", { type: "closed", reason: "idle" }, "on"],
+    // Revoked consent, a policy or a removed generator: reopening would only be refused.
+    ["consent-required", { type: "closed", reason: "consent-required" }, "failed"],
+    ["policy-blocked", { type: "closed", reason: "policy-blocked" }, "failed"],
   ])("a session closed %s between turns", async (_label, closed, mode) => {
     const e = fakeEngine();
     const h = await harness({ engine: e });
@@ -2641,16 +2704,33 @@ describe("front model", () => {
     await link.release();
 
     expect(h.state().frontModel?.mode).toBe(mode);
+    expect(h.state().frontModel?.failure).toBe(mode === "on" ? null : closed.reason);
     expect(e.links).toHaveLength(mode === "on" ? 2 : 1);
     expect(h.heard()).toEqual(mode === "on" ? [] : [FAILED]);
+  });
+
+  it("revoked consent mid-reply pauses with its reason, and only Retry reopens with the history", async () => {
+    const { h, e, link } = await engaged();
+    link.emit(delta("Sure, done. More"));
+    await h.played();
+    link.emit({ type: "closed", reason: "consent-required" });
+    await link.release();
+    expect(h.state().frontModel).toMatchObject({ mode: "failed", failure: "consent-required" });
+    expect(e.links).toHaveLength(1);
+
+    h.controller.frontModel.use(true);
+    expect(h.state().frontModel?.failure).toBeNull();
+    expect((await e.link(1)).history).toEqual([
+      { user: "run the tests", reply: "Sure, [interrupted]" },
+    ]);
   });
 
   it("a refused start fails, and Retry opens once the old session let the thread go", async () => {
     const e = fakeEngine();
     const h = await harness({ engine: e });
     const first = await e.link(0);
-    await first.release(); // refused before ready
-    expect(h.state().frontModel?.mode).toBe("failed");
+    await first.refuseStart("consent-required");
+    expect(h.state().frontModel).toMatchObject({ mode: "failed", failure: "consent-required" });
 
     h.controller.frontModel.use(true);
     const second = await e.link(1);
@@ -2672,7 +2752,7 @@ describe("front model", () => {
     await link.release();
     const next = await e.link(1);
     expect(e.links).toHaveLength(2);
-    expect(next.history).toEqual([{ user: "run the tests", reply: "" }]);
+    expect(next.history).toEqual([{ user: "run the tests", reply: "[interrupted]" }]);
   });
 
   it("Switch to direct relay sends the next utterance straight to the ledger, and back", async () => {

@@ -1,14 +1,18 @@
 import {
+  appendFrontModelExchange,
   type CommandId,
+  type FrontModelFailure,
   type FrontModelHistory,
   type MessageId,
   SPOKEN_HEARD_MAX_CHARS,
   type ThreadId,
   VOICE_TRACE_MAX_MS,
   type VoiceSessionClientMessage,
+  VoiceSessionError,
   type VoiceSessionEvent,
 } from "@t3tools/contracts";
 import { nextSpeechClause } from "@t3tools/shared/readAloud";
+import * as Schema from "effect/Schema";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -20,11 +24,7 @@ import type {
   SpokenSubmitOutcome,
 } from "./ledger.ts";
 import type { SpeechClause, SpeechQueue } from "./speech.ts";
-import {
-  appendFrontModelExchange,
-  buildThreadStateBlock,
-  type ThreadStateInput,
-} from "./stateBlock.ts";
+import { buildThreadStateBlock, type ThreadStateInput } from "./stateBlock.ts";
 
 const DELEGATE_HOLD_MS = 1_500;
 const FIRST_TEXT_MS = 4_000;
@@ -38,7 +38,10 @@ export interface ConversationEngine {
 }
 
 export interface EngineLink {
-  /** Settles once the server let the thread go: after `closed`, a refused start or a lost stream. */
+  /**
+   * Settles once the server let the thread go: after `closed`, a refused start (rejecting with the
+   * server's `VoiceSessionError`) or a lost stream.
+   */
   readonly done: Promise<void>;
   /** Rejects with the server's refusal. */
   send(message: VoiceSessionClientMessage): Promise<void>;
@@ -55,7 +58,16 @@ export interface FrontModelState {
   readonly replying: boolean; // Stop audio applies, even before the first clause or between two
   /** A rewrite that sends only on its Send tap; `id` is the utterance's. */
   readonly preview: { readonly id: string; readonly text: string; readonly heard: string } | null;
+  /** Why the front model stopped, while `failed`: a close reason, refusal code or turn failure. */
+  readonly failure: FrontModelStop | null;
 }
+
+type ClosedReason = Extract<VoiceSessionEvent, { readonly type: "closed" }>["reason"];
+export type FrontModelStop =
+  | Exclude<ClosedReason, "ended" | "idle">
+  | VoiceSessionError["code"]
+  | FrontModelFailure
+  | "no-reply";
 
 interface Link {
   readonly session: EngineLink;
@@ -74,7 +86,8 @@ interface Turn {
   replyId: string | null;
   text: string;
   queued: number; // reply text up to here went to the speech queue
-  heard: number; // end of the contiguous prefix whose clauses played to their end
+  heard: number; // end of the contiguous prefix whose clauses reached the user
+  readonly reached: Map<number, number>; // clauses that reached the user past `heard`, from → to
   readonly clauses: Set<SpeechClause>;
   firstDone: boolean; // the first clause left the queue, or none will play
   ended: boolean;
@@ -112,6 +125,10 @@ const sameInput = (a: ThreadStateInput | null, b: ThreadStateInput) =>
   a.requests.secret === b.requests.secret &&
   a.projectTerms === b.projectTerms;
 
+const isVoiceSessionError = Schema.is(VoiceSessionError);
+// The server's refusal of a start, as `EngineLink.done` rejects with it.
+const refusalCode = (refusal: unknown) => (isVoiceSessionError(refusal) ? refusal.code : undefined);
+
 function traceMs(at: number | undefined, from: number): number | undefined {
   if (at === undefined) return undefined;
   const ms = Math.round(at - from);
@@ -126,6 +143,7 @@ export function createFrontModel(host: FrontModelHost) {
   const { threadId, ledger, speech } = host;
   const translate = host.translate ?? mFallback;
   let mode: FrontModelState["mode"] = "on";
+  let failure: FrontModelStop | null = null;
   let link: Link | null = null;
   let turn: Turn | null = null;
   let reply: string | null = null;
@@ -173,14 +191,14 @@ export function createFrontModel(host: FrontModelHost) {
     };
     opened = created;
     link = created;
-    const gone = () => {
+    const gone = (refusal?: unknown) => {
       if (link !== created) return;
       link = null;
       // Only our own end or an idle close is expected; a refused start or lost stream fails.
-      if (created.status !== "releasing") fail();
+      if (created.status !== "releasing") fail(refusalCode(refusal) ?? "engine-closed");
       host.changed();
     };
-    session.done.then(gone, gone);
+    session.done.then(() => gone(), gone);
   }
 
   // Rebuilt whole from the thread; a passing clock alone is no change.
@@ -224,6 +242,16 @@ export function createFrontModel(host: FrontModelHost) {
     });
   }
 
+  // Advances `heard` over every clause that reached the user without a gap before it.
+  function reach(entry: Turn, from: number, to: number) {
+    entry.reached.set(from, to);
+    for (let next = entry.reached.get(entry.heard); next !== undefined;) {
+      entry.reached.delete(entry.heard);
+      entry.heard = next;
+      next = entry.reached.get(entry.heard);
+    }
+  }
+
   function queueClauses(entry: Turn, final: boolean) {
     for (
       let next = nextSpeechClause(entry.text, entry.queued, final);
@@ -234,17 +262,20 @@ export function createFrontModel(host: FrontModelHost) {
       const to = next.end;
       entry.queued = to;
       entry.firstClause ??= host.now();
-      if (next.speech === "") continue;
+      if (next.speech === "") {
+        reach(entry, from, to); // nothing to say
+        continue;
+      }
       const clause: SpeechClause = {
         text: next.speech,
         audio(latencyMs) {
           entry.firstAudio ??= host.now() + (latencyMs ?? 0);
         },
-        done(played) {
+        done(reached) {
           entry.clauses.delete(clause);
           entry.firstDone = true;
           // A clause that failed or was dropped freezes what was heard; captions go on.
-          if (played && entry.heard === from) entry.heard = to;
+          if (reached) reach(entry, from, to);
           host.changed();
         },
       };
@@ -252,6 +283,8 @@ export function createFrontModel(host: FrontModelHost) {
       if (!speech.clause(clause)) {
         entry.clauses.delete(clause);
         entry.firstDone = true;
+        // Captions only: what Voice off shows is what the user gets.
+        if (speech.state().voiceOff) reach(entry, from, to);
       }
     }
   }
@@ -272,19 +305,39 @@ export function createFrontModel(host: FrontModelHost) {
     send(target, { type: "trace", utteranceId: entry.id, ...marks }).catch(() => undefined);
   }
 
-  // Once the reply ended, every clause left the queue and its delegate was decided; or at a cut.
+  /**
+   * Once the reply ended, every clause left the queue and its delegate was decided; or at a cut.
+   * The exchange keeps its whole reply only when all of it reached the user; otherwise the engine
+   * is told what was heard, so both sides settle it alike.
+   */
   function settle(entry: Turn) {
     if (turn !== entry) return;
     if (!entry.cut && (!entry.ended || entry.clauses.size > 0 || entry.held || entry.preview))
       return;
     turn = null;
     entry.stopFirstText();
-    if (entry.link !== null) {
+    const target = entry.link;
+    if (target !== null) {
+      const whole =
+        entry.ended && entry.clauses.size === 0 && entry.text.slice(entry.heard).trim() === "";
       history = appendFrontModelExchange(history, {
         user: entry.transcript,
         speech: entry.text,
-        ...(entry.cut ? { heardChars: entry.heard } : {}),
+        ...(whole ? {} : { heardChars: entry.heard }),
       });
+      if (!whole && target === link && target.status === "ready") {
+        // When the engine cannot be told, it restarts from this history.
+        if (entry.replyId !== null) {
+          send(target, {
+            type: "interrupt",
+            replyId: entry.replyId,
+            heardChars: entry.heard,
+          }).catch(() => {
+            release(target);
+            host.changed();
+          });
+        } else if (!entry.ended) release(target);
+      }
     }
     trace(entry);
   }
@@ -301,31 +354,19 @@ export function createFrontModel(host: FrontModelHost) {
         entry.preview !== null ||
         entry.link === null ||
         (open && !entry.ended));
-    const ended = entry.ended;
     entry.cut = true;
     entry.held?.uncap();
     entry.held = null;
     entry.preview = null;
     speech.cut(entry.clauses);
-    const target = entry.link;
-    if (target !== null && target === link && target.status === "ready") {
-      // The engine keeps only what was heard; when it cannot be told, it restarts from history.
-      if (entry.replyId !== null) {
-        send(target, { type: "interrupt", replyId: entry.replyId, heardChars: entry.heard }).catch(
-          () => {
-            release(target);
-            host.changed();
-          },
-        );
-      } else if (!ended) release(target);
-    }
     if (offered && row !== null) addRow(entry.transcript, row);
     settle(entry);
   }
 
-  function fail() {
+  function fail(why: FrontModelStop) {
     if (mode !== "on") return;
     mode = "failed";
+    failure = why;
     speech.phrase(translate(msg("Voice replies stopped working. Check the screen.")));
     if (link !== null) release(link);
     if (turn !== null) cut(turn, { kind: "front-model" }, true);
@@ -390,10 +431,12 @@ export function createFrontModel(host: FrontModelHost) {
         break;
       }
       case "error":
-        if (entry !== null) fail();
+        if (entry !== null) fail(event.reason ?? "failed");
         break;
       case "closed":
-        if (event.reason === "engine-closed" || event.reason === "backlog") fail();
+        // Only an idle close reopens by itself; a lost engine, revoked consent or policy waits
+        // for Retry.
+        if (event.reason !== "ended" && event.reason !== "idle") fail(event.reason);
         else {
           release(source);
           if (turn?.link === source) cut(turn, { kind: "front-model" }, true);
@@ -423,7 +466,7 @@ export function createFrontModel(host: FrontModelHost) {
         if (turn !== entry || entry.cut || entry.link !== live) return;
         // Released behind an earlier turn's refused cut: the next session takes it.
         if (live.status === "releasing") entry.link = null;
-        else fail();
+        else fail("engine-closed");
         host.changed();
       },
     );
@@ -453,6 +496,7 @@ export function createFrontModel(host: FrontModelHost) {
           turn?.preview == null
             ? null
             : { id: turn.id, text: turn.preview, heard: turn.transcript },
+        failure: mode === "failed" ? failure : null,
       };
     },
     /** Whether hand-offs go to the front model rather than straight to the ledger. */
@@ -494,6 +538,7 @@ export function createFrontModel(host: FrontModelHost) {
         text: "",
         queued: 0,
         heard: 0,
+        reached: new Map(),
         clauses: new Set(),
         firstDone: false,
         ended: false,
@@ -506,7 +551,7 @@ export function createFrontModel(host: FrontModelHost) {
       turn = entry;
       // From the hand-off, so a session that never becomes ready is bounded too.
       entry.stopFirstText = host.timer(FIRST_TEXT_MS, () => {
-        if (turn === entry && entry.firstDelta === undefined && !entry.ended) fail();
+        if (turn === entry && entry.firstDelta === undefined && !entry.ended) fail("no-reply");
         host.changed();
       });
     },

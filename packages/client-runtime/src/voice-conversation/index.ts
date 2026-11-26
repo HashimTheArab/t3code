@@ -53,8 +53,4 @@ export {
   type ThreadMoment,
   type VoiceThreadEvent,
 } from "./events.ts";
-export {
-  appendFrontModelExchange,
-  buildThreadStateBlock,
-  type ThreadStateInput,
-} from "./stateBlock.ts";
+export { buildThreadStateBlock, type ThreadStateInput } from "./stateBlock.ts";
