@@ -17,6 +17,7 @@ import {
   type ConversationThreadView,
   createRenderedSpeechOutput,
   createSpokenSendLedger,
+  PCM_SAMPLE_RATE,
   type SpeechOutput,
   type SpeechVoice,
   type SpokenRecoveryReason,
@@ -114,9 +115,22 @@ function recordSounds(sounds: FakeSound[], gateOpen: () => boolean): Play {
   };
 }
 
-// A rendered voice fakes its engine and audio device: each segment is one 100 ms chunk, and its
-// stream stays open until the test ends the sound.
-function fakeOutput(kind: SpeechOutput["kind"], sounds: FakeSound[], play: Play): SpeechOutput {
+// The audio device behind a rendered voice: what it has played and its ducks, set and read by tests.
+interface FakeAudio {
+  playedMs: number; // of the segment playing or last cut
+  latencyMs: number;
+  readonly ducks: boolean[];
+}
+const fakeAudio = (): FakeAudio => ({ playedMs: 0, latencyMs: 0, ducks: [] });
+
+// A rendered voice fakes its engine and audio device: each segment is one second of audio, synthesized
+// at once, and it plays until the test ends the sound.
+function fakeOutput(
+  kind: SpeechOutput["kind"],
+  sounds: FakeSound[],
+  play: Play,
+  audio = fakeAudio(),
+): SpeechOutput {
   const cue: SpeechOutput["cue"] = (cueKind, { signal }) =>
     play(`cue:${cueKind}`, null, null, signal);
   if (kind === "device") {
@@ -126,32 +140,28 @@ function fakeOutput(kind: SpeechOutput["kind"], sounds: FakeSound[], play: Play)
       cue,
     };
   }
-  let playedMs = 0;
+  let sounding = Promise.resolve();
   const output = createRenderedSpeechOutput({
     source: {
       async *stream(text, { voice, rate, signal }) {
-        const ended = play(text, voice, rate, signal);
-        yield new Int16Array(2_400);
-        await ended;
+        sounding = play(text, voice, rate, signal);
+        yield new Int16Array(PCM_SAMPLE_RATE);
       },
     },
     player: {
       async play(open, { signal, onStart }) {
-        playedMs = 0;
+        audio.playedMs = 0;
         const iterator = open(signal)[Symbol.asyncIterator]();
         const aborted = new Promise<never>((_resolve, reject) => {
           signal.addEventListener("abort", () => reject(signal.reason), { once: true });
         });
-        for (;;) {
-          const next = await Promise.race([iterator.next(), aborted]);
-          if (next.done) return;
-          if (playedMs === 0) onStart?.();
-          playedMs += next.value.length / 24;
-        }
+        while (!(await Promise.race([iterator.next(), aborted])).done);
+        onStart?.();
+        await Promise.race([sounding, aborted]);
       },
-      pause() {},
-      resume() {},
-      playedMs: () => playedMs,
+      duck: (on) => audio.ducks.push(on),
+      playedMs: () => audio.playedMs,
+      latencyMs: () => audio.latencyMs,
     },
     cue,
   });
@@ -365,6 +375,7 @@ async function harness(
   const timers: Array<{ at: number; run: () => void; live: boolean }> = [];
   const states: ConversationState[] = [];
   const sounds: FakeSound[] = [];
+  const audio = fakeAudio();
   const requests = new Map<string, string | null>(); // open requests and their summaries
   const gateOpen = () => capture.gate.at(-1) ?? capture.gatedAtOpen === false;
   const play = recordSounds(sounds, gateOpen);
@@ -467,7 +478,7 @@ async function harness(
     ledger: shared.ledger,
     submit: shared.submit,
     speech: {
-      output: fakeOutput(options.output ?? "device", sounds, play),
+      output: fakeOutput(options.output ?? "device", sounds, play, audio),
       voice: () => ({ id: "chosen-voice", language: "fr", rate: 1.25 }),
       requestSummary: (key) => (requests.has(key) ? requests.get(key) : undefined),
     },
@@ -508,6 +519,7 @@ async function harness(
     utterances,
     states,
     sounds,
+    audio,
     requests,
     gateOpen,
     heard: () => sounds.map((sound) => sound.text),
@@ -2140,13 +2152,15 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     expect(h.sounds[6]!.voice).toEqual({ id: null, language: "en" });
   });
 
-  it("a clause cut mid-sound reports the audio it played where the output can tell", async () => {
+  it("a clause cut mid-sound reports the share heard, net of output latency, where the output can tell", async () => {
     const sounds: FakeSound[] = [];
+    const audio = fakeAudio();
     const queue = createSpeechQueue({
       output: fakeOutput(
         output,
         sounds,
         recordSounds(sounds, () => false),
+        audio,
       ),
       voice: () => ({ id: null, language: "en", rate: 1 }),
       requestSummary: () => undefined,
@@ -2159,14 +2173,16 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     const clause = {
       text: "Sure,",
       audio: () => audible.resolve(),
-      done: (reached: boolean, heardMs?: number) => reports.push([reached, heardMs]),
+      done: (reached: boolean, heard?: number) => reports.push([reached, heard]),
     };
     queue.clause(clause);
-    if (output === "rendered") await audible.promise; // its first chunk reached the player
+    if (output === "rendered") await audible.promise; // its whole second reached the player
+    audio.playedMs = 450;
+    audio.latencyMs = 50; // still in the output, not yet heard
 
     queue.cut(new Set([clause]));
     expect(sounds[0]!.signal.aborted).toBe(true);
-    expect(reports).toEqual([[false, output === "rendered" ? 100 : undefined]]);
+    expect(reports).toEqual([[false, output === "rendered" ? 0.4 : undefined]]);
   });
 
   it("the idle clock waits for our speech", async () => {
@@ -2197,9 +2213,9 @@ it("a rendered source that fails to open rejects, and the queue moves on", async
         const iterator = open(signal)[Symbol.asyncIterator]();
         while (!(await iterator.next()).done);
       },
-      pause() {},
-      resume() {},
+      duck() {},
       playedMs: () => 0,
+      latencyMs: () => 0,
     },
     cue: async () => {},
   });

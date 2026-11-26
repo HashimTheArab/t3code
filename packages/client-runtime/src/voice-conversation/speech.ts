@@ -33,10 +33,11 @@ export type SpeechOutput =
   | RenderedSpeechOutput;
 
 /** A voice synthesized to PCM and played in the page, inside the browser's echo reference. */
-export interface RenderedSpeechOutput
-  extends SpeechOutputBase, Pick<PcmPlayer, "pause" | "resume"> {
+export interface RenderedSpeechOutput extends SpeechOutputBase, Pick<PcmPlayer, "duck"> {
   readonly kind: "rendered";
   playedMs(): number | undefined; // undefined: the last sound did not render
+  /** Share of the last rendered sound heard so far, 0 to 1; undefined until its length is known. */
+  heard(): number | undefined;
   rendersNext(voice: SpeechVoice): boolean; // false: the sound goes to a device voice
 }
 
@@ -60,9 +61,10 @@ export interface PcmPlayer {
     open: (signal: AbortSignal) => AsyncIterable<Int16Array>,
     options: { readonly signal: AbortSignal; readonly onStart?: (latencyMs?: number) => void },
   ): Promise<void>;
-  pause(): void; // keeps the position; chunks keep arriving
-  resume(): void;
-  playedMs(): number; // the current or last segment's audio played so far
+  /** Lowers or restores the volume of what plays now and later, without a gap. */
+  duck(on: boolean): void;
+  playedMs(): number; // the current or last segment's audio that reached the output so far
+  latencyMs(): number; // how long the output holds audio before it is heard; 0 where unreported
 }
 
 /** Returns a rendered voice: `source` synthesizes each segment and `player` plays it. */
@@ -72,17 +74,34 @@ export function createRenderedSpeechOutput(deps: {
   readonly cue: SpeechOutputBase["cue"];
 }): RenderedSpeechOutput {
   const { source, player } = deps;
+  let last = { samples: 0, ended: false }; // the last segment's source
+  async function* counted(chunks: AsyncIterable<Int16Array>, into: typeof last) {
+    for await (const chunk of chunks) {
+      into.samples += chunk.length;
+      yield chunk;
+    }
+    into.ended = true;
+  }
   return {
     kind: "rendered",
-    speak: (segment, { voice, rate, signal, onStart }) =>
-      player.play((sourceSignal) => source.stream(segment, { voice, rate, signal: sourceSignal }), {
-        signal,
-        ...(onStart ? { onStart } : {}),
-      }),
+    speak(segment, { voice, rate, signal, onStart }) {
+      const into = { samples: 0, ended: false };
+      last = into;
+      return player.play(
+        (sourceSignal) =>
+          counted(source.stream(segment, { voice, rate, signal: sourceSignal }), into),
+        { signal, ...(onStart ? { onStart } : {}) },
+      );
+    },
     cue: deps.cue,
-    pause: () => player.pause(),
-    resume: () => player.resume(),
+    duck: (on) => player.duck(on),
     playedMs: () => player.playedMs(),
+    // Audio still in the output pipeline has played but not yet been heard.
+    heard() {
+      if (!last.ended || last.samples === 0) return undefined;
+      const heardMs = player.playedMs() - player.latencyMs();
+      return Math.min(1, Math.max(0, heardMs / ((last.samples * 1000) / PCM_SAMPLE_RATE)));
+    },
     rendersNext: () => true,
   };
 }
@@ -132,9 +151,9 @@ export function createFallbackSpeechOutput(deps: {
       }
     },
     cue: (kind, options) => deps.device.cue(kind, options),
-    pause: () => deps.rendered.pause(),
-    resume: () => deps.rendered.resume(),
+    duck: (on) => deps.rendered.duck(on),
     playedMs: () => (last === "rendered" ? deps.rendered.playedMs() : undefined),
+    heard: () => (last === "rendered" ? deps.rendered.heard() : undefined),
     rendersNext,
   };
 }
@@ -163,7 +182,7 @@ export interface SpeechClause {
    * Once, however it leaves the queue. `reached`: its sound ended on its own, or Voice off turned
    * replies into captions only, so the user reads it instead.
    */
-  done(reached: boolean, heardMs?: number): void; // heardMs: audio played before a rendered cut
+  done(reached: boolean, heard?: number): void; // heard: share of a rendered cut's audio, 0 to 1
 }
 
 type Item =
@@ -200,7 +219,11 @@ export function createSpeechQueue(
   const translate = deps.translate ?? mFallback;
   const played = new Set<string>();
   let queue: Item[] = [];
-  let playing: { readonly item: Item; settle(played: boolean): void } | null = null;
+  let playing: {
+    readonly item: Item;
+    readonly rendered: boolean;
+    settle(played: boolean): void;
+  } | null = null;
   let held = false;
   let voiceOff = false;
   let ended = false;
@@ -216,7 +239,17 @@ export function createSpeechQueue(
       ? []
       : splitReadAloudText(text).map((chunk) => ({ kind: "text", text: chunk }));
 
-  function sound(item: Item, signal: AbortSignal, watch: (ms: number) => void) {
+  const voiceOf = (item: Item, agent: SpeechVoice): SpeechVoice =>
+    isAgentText(item)
+      ? { id: agent.id, language: agent.language }
+      : { id: null, language: deps.uiLocale() };
+  // Plays in the page, where it can be ducked; cues never do.
+  const renders = (item: Item) =>
+    item.kind !== "cue" &&
+    deps.output.kind === "rendered" &&
+    deps.output.rendersNext(voiceOf(item, deps.voice()));
+
+  function sound(item: Item, signal: AbortSignal, watch: (ms: number) => void, rendered: boolean) {
     if (item.kind === "cue") {
       watch(WATCHDOG_MS);
       return deps.output.cue(item.cue, { signal });
@@ -228,11 +261,8 @@ export function createSpeechQueue(
         : item.kind === "announce"
           ? requestAnnouncement(deps.requestSummary(item.key) ?? null, translate)
           : item.text;
-    const voice = isAgentText(item)
-      ? { id: agent.id, language: agent.language }
-      : { id: null, language: deps.uiLocale() };
+    const voice = voiceOf(item, agent);
     const ms = WATCHDOG_MS + (Array.from(text).length * WATCHDOG_MS_PER_CODE_POINT) / agent.rate;
-    const rendered = deps.output.kind === "rendered" && deps.output.rendersNext(voice);
     watch(rendered ? RENDERED_START_MS + ms : ms);
     const onStart =
       item.kind === "clause" || rendered
@@ -262,14 +292,15 @@ export function createSpeechQueue(
     let unwatch = () => {};
     const entry = {
       item,
+      rendered: renders(item),
       settle(played: boolean) {
         if (playing !== entry) return;
         const output = deps.output;
-        const heardMs = !played && output.kind === "rendered" ? output.playedMs() : undefined;
+        const heard = !played && output.kind === "rendered" ? output.heard() : undefined;
         unwatch();
         abort.abort();
         playing = null;
-        if (item.kind === "clause") item.clause.done(played, heardMs);
+        if (item.kind === "clause") item.clause.done(played, heard);
         if (!pump()) deps.onChange();
       },
     };
@@ -280,7 +311,7 @@ export function createSpeechQueue(
       unwatch();
       unwatch = deps.timer(ms, () => entry.settle(false));
     };
-    sound(item, abort.signal, watch).then(
+    sound(item, abort.signal, watch, entry.rendered).then(
       () => entry.settle(true),
       () => entry.settle(false),
     );
@@ -301,6 +332,14 @@ export function createSpeechQueue(
   return {
     get playing() {
       return playing !== null;
+    },
+    /** A sound plays in the page, so it can be ducked rather than stopped. */
+    get rendering() {
+      return playing?.rendered === true;
+    },
+    /** Lowers or restores rendered audio, now and for what plays next. */
+    duck(on: boolean) {
+      if (deps.output.kind === "rendered") deps.output.duck(on);
     },
     state(): SpeechState {
       return {

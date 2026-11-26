@@ -4,6 +4,7 @@ import {
   createFallbackSpeechOutput,
   createRenderedSpeechOutput,
   createSpeechQueue,
+  PCM_SAMPLE_RATE,
   type PcmPlayer,
   type SpeechOutput,
   type SpeechVoice,
@@ -14,23 +15,32 @@ const ENGLISH: SpeechVoice = { id: null, language: "en-US" };
 // The page player as rendered speech sees it: the test decides when audio starts, is heard and fails.
 function fakePlayer() {
   let heard = 0;
-  const plays: Array<{ fail(error: unknown): void; hear(ms: number): void; start(): void }> = [];
+  const plays: Array<{
+    fail(error: unknown): void;
+    hear(ms: number): void;
+    start(): void;
+    readonly synthesized: Promise<void>; // the source gave all its audio
+  }> = [];
   const player: PcmPlayer = {
-    play: (_open, { signal, onStart }) =>
+    play: (open, { signal, onStart }) =>
       new Promise<void>((_resolve, reject) => {
         heard = 0;
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        const synthesized = (async () => {
+          for await (const _chunk of open(signal));
+        })();
         plays.push({
           fail: reject,
           hear: (ms) => {
             heard += ms;
           },
           start: () => onStart?.(30),
+          synthesized,
         });
       }),
-    pause() {},
-    resume() {},
+    duck() {},
     playedMs: () => heard,
+    latencyMs: () => 0,
   };
   return { player, plays };
 }
@@ -60,7 +70,11 @@ function setup({ deviceStarts = true } = {}) {
   const fallbacks: unknown[] = [];
   const output = createFallbackSpeechOutput({
     rendered: createRenderedSpeechOutput({
-      source: { stream: async function* () {} },
+      source: {
+        async *stream() {
+          yield new Int16Array(PCM_SAMPLE_RATE); // a second of audio
+        },
+      },
       player,
       cue: async () => {},
     }),
@@ -199,16 +213,17 @@ describe("speech queue with a rendered voice", () => {
     const clause = (text: string) => ({
       text,
       audio() {},
-      done: (reached: boolean, heardMs?: number) => reports.push([text, reached, heardMs]),
+      done: (reached: boolean, heard?: number) => reports.push([text, reached, heard]),
     });
     queue.clause(clause("Sure,"));
     queue.clause(clause("let me look."));
+    await h.plays[0]!.synthesized;
     h.plays[0]!.start();
     h.plays[0]!.hear(120);
     const next = h.device.next();
     h.plays[0]!.fail(crash);
     await next;
-    expect(reports).toEqual([["Sure,", false, 120]]);
+    expect(reports).toEqual([["Sure,", false, 0.12]]);
     expect(h.device.spoken.map(({ text }) => text)).toEqual(["let me look."]);
     expect(h.fallbacks).toEqual([crash]);
     queue.stop();

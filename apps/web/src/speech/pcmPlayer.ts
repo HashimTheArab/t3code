@@ -4,12 +4,15 @@ import { notificationAudioContext } from "../threadNotifications";
 
 // Room for the main thread to start a node on time: before the first chunk and after an underrun.
 const LEAD_SECONDS = 0.03;
+const DUCKED_GAIN = 0.25; // about -12 dB: the reply stays audible under the user's voice
+// Exponential approach time constants: short enough to duck at once, long enough not to click.
+const DUCK_SECONDS = 0.015;
+const RESTORE_SECONDS = 0.06;
 
 interface Part {
-  readonly buffer: AudioBuffer;
-  offset: number; // seconds of the buffer already played
-  node: AudioBufferSourceNode | null; // while scheduled
-  at: number; // when the node plays from `offset`
+  readonly duration: number; // seconds
+  readonly node: AudioBufferSourceNode;
+  readonly at: number; // when the node starts
 }
 
 function toBuffer(audio: AudioContext, pcm: Int16Array) {
@@ -26,10 +29,21 @@ function toBuffer(audio: AudioContext, pcm: Int16Array) {
 export function createPcmPlayer(
   context: () => AudioContext | undefined = notificationAudioContext,
 ): PcmPlayer {
-  let current:
-    | (Pick<PcmPlayer, "pause" | "resume" | "playedMs"> & { stop(reason: unknown): void })
-    | null = null;
+  let current: (Pick<PcmPlayer, "playedMs"> & { stop(reason: unknown): void }) | null = null;
   let lastMs = 0;
+  let ducked = false;
+  let volume: { readonly audio: AudioContext; readonly gain: GainNode } | null = null;
+
+  // Every node plays through one gain per context, so a duck reaches what plays next too.
+  const output = (audio: AudioContext) => {
+    if (volume?.audio !== audio) {
+      const gain = audio.createGain();
+      gain.gain.value = ducked ? DUCKED_GAIN : 1;
+      gain.connect(audio.destination);
+      volume = { audio, gain };
+    }
+    return volume.gain;
+  };
 
   return {
     play(open, { signal, onStart }) {
@@ -43,17 +57,14 @@ export function createPcmPlayer(
         let parts: Part[] = []; // not yet played out, in order
         let iterator: AsyncIterator<Int16Array> | null = null;
         const source = new AbortController(); // also cut by a replacing segment
-        let played = 0; // seconds played by parts that left `parts` or were paused
+        let played = 0; // seconds played by parts that left `parts`
         let nextAt = -Infinity; // where the scheduled audio ends
-        let paused = false;
         let ended = false; // the source has no more chunks
         let settled = false;
         let started = false;
 
         const playing = (part: Part, now: number) =>
-          part.node === null
-            ? 0
-            : Math.min(Math.max(now - part.at, 0), part.buffer.duration - part.offset);
+          Math.min(Math.max(now - part.at, 0), part.duration);
         const playedMs = () => {
           const now = audio.currentTime;
           return (played + parts.reduce((sum, part) => sum + playing(part, now), 0)) * 1000;
@@ -63,15 +74,11 @@ export function createPcmPlayer(
         const halt = () => {
           const now = audio.currentTime;
           for (const part of parts) {
-            if (part.node === null) continue;
-            const heard = playing(part, now);
-            played += heard;
-            part.offset += heard;
+            played += playing(part, now);
             part.node.onended = null;
             part.node.stop();
-            part.node = null;
           }
-          parts = parts.filter((part) => part.offset < part.buffer.duration);
+          parts = [];
         };
 
         const finish = (error?: unknown) => {
@@ -89,47 +96,28 @@ export function createPcmPlayer(
         const abort = () => finish(signal.reason);
         const close = async () => iterator?.return?.(); // turns a throwing return() into a rejection
 
-        const schedule = (part: Part) => {
+        const schedule = (buffer: AudioBuffer) => {
           const now = audio.currentTime;
           // After an underrun the next chunk waits for the lead instead of starting late.
           const at = nextAt < now ? now + LEAD_SECONDS : nextAt;
           const node = audio.createBufferSource();
-          node.buffer = part.buffer;
-          node.connect(audio.destination);
+          node.buffer = buffer;
+          node.connect(output(audio));
+          const part: Part = { duration: buffer.duration, node, at };
           node.onended = () => {
-            played += part.buffer.duration - part.offset;
+            played += part.duration;
             parts.splice(parts.indexOf(part), 1);
             if (ended && parts.length === 0) finish();
           };
-          node.start(at, part.offset);
-          part.node = node;
-          part.at = at;
-          nextAt = at + part.buffer.duration - part.offset;
+          node.start(at);
+          parts.push(part);
+          nextAt = at + buffer.duration;
           if (started) return;
           started = true;
           onStart?.((at - now + (audio.outputLatency || 0)) * 1000);
         };
 
-        const segment = {
-          stop: finish,
-          pause() {
-            if (paused) return;
-            paused = true;
-            halt();
-          },
-          resume() {
-            if (!paused) return;
-            paused = false;
-            nextAt = -Infinity;
-            try {
-              for (const part of parts) schedule(part);
-            } catch (error) {
-              return finish(error);
-            }
-            if (ended && parts.length === 0) finish();
-          },
-          playedMs,
-        };
+        const segment = { stop: finish, playedMs };
         current = segment;
         signal.addEventListener("abort", abort, { once: true });
         if (signal.aborted) return abort();
@@ -142,14 +130,7 @@ export function createPcmPlayer(
               if (settled) return;
               if (next.done) break;
               if (next.value.length === 0) continue;
-              const part: Part = {
-                buffer: toBuffer(audio, next.value),
-                offset: 0,
-                node: null,
-                at: 0,
-              };
-              parts.push(part);
-              if (!paused) schedule(part);
+              schedule(toBuffer(audio, next.value));
             }
             ended = true;
             if (parts.length === 0) finish();
@@ -159,8 +140,17 @@ export function createPcmPlayer(
         })();
       });
     },
-    pause: () => current?.pause(),
-    resume: () => current?.resume(),
+    duck(on) {
+      ducked = on;
+      const audio = volume?.audio;
+      if (!audio) return;
+      volume!.gain.gain.setTargetAtTime(
+        on ? DUCKED_GAIN : 1,
+        audio.currentTime,
+        on ? DUCK_SECONDS : RESTORE_SECONDS,
+      );
+    },
     playedMs: () => current?.playedMs() ?? lastMs,
+    latencyMs: () => (context()?.outputLatency || 0) * 1000,
   };
 }

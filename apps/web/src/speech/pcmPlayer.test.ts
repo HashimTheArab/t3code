@@ -21,29 +21,42 @@ class FakeNode {
   buffer: FakeBuffer | null = null;
   onended: (() => void) | null = null;
   at = -1;
-  offset = 0;
   stoppedAt: number | null = null;
   constructor(private readonly audio: FakeAudio) {}
   connect() {}
-  start(at: number, offset = 0) {
+  start(at: number) {
     this.at = at;
-    this.offset = offset;
   }
   stop() {
     this.stoppedAt = this.audio.currentTime;
   }
   get endsAt() {
-    return this.at + this.buffer!.duration - this.offset;
+    return this.at + this.buffer!.duration;
   }
+}
+
+class FakeGain {
+  readonly targets: Array<[number, number]> = []; // [target, from]
+  readonly gain = {
+    value: 1,
+    setTargetAtTime: (target: number, from: number) => this.targets.push([target, from]),
+  };
+  connect() {}
 }
 
 // The audio device boundary: time moves only by `advance`, which ends nodes in order.
 class FakeAudio {
   state = "running";
   currentTime = 0;
-  outputLatency = 0.02;
+  outputLatency: number | undefined = 0.02;
   destination = {};
   readonly nodes: FakeNode[] = [];
+  readonly gains: FakeGain[] = [];
+  createGain() {
+    const gain = new FakeGain();
+    this.gains.push(gain);
+    return gain;
+  }
   createBuffer(_channels: number, length: number, rate: number) {
     expect(rate).toBe(RATE);
     return new FakeBuffer(length);
@@ -198,33 +211,42 @@ describe("pcm player", () => {
     expect(t.player.playedMs()).toBe(0);
   });
 
-  it("pause keeps the position and resume continues from it", async () => {
+  it("a duck lowers the volume without stopping or moving any node, and carries to the next segment", async () => {
     const t = setup();
     await t.chunks.push(100);
-    await t.chunks.push(100);
     t.audio.advance(LEAD + 0.04);
-    t.player.pause();
-    expect(t.player.playedMs()).toBeCloseTo(40, 6);
-    await t.chunks.push(100); // arrives while paused
-    t.audio.advance(1);
-    expect(t.player.playedMs()).toBeCloseTo(40, 6);
-    expect(t.audio.nodes).toHaveLength(2);
-
-    t.player.resume();
-    const resumed = t.audio.nodes.slice(2);
-    expect(resumed.map((node) => [node.at, node.offset])).toEqual([
-      [expect.closeTo(1 + LEAD + 0.04 + LEAD, 9), expect.closeTo(0.04, 9)],
-      [expect.closeTo(1 + LEAD + 0.04 + LEAD + 0.06, 9), 0],
-      [expect.closeTo(1 + LEAD + 0.04 + LEAD + 0.16, 9), 0],
+    t.player.duck(true);
+    await t.chunks.push(100);
+    t.audio.advance(0.02);
+    t.player.duck(false);
+    const [gain] = t.audio.gains;
+    expect(t.audio.gains).toHaveLength(1);
+    expect(gain!.targets).toEqual([
+      [0.25, expect.closeTo(LEAD + 0.04, 9)],
+      [1, expect.closeTo(LEAD + 0.06, 9)],
     ]);
-    t.audio.advance(LEAD + 0.1);
-    expect(t.player.playedMs()).toBeCloseTo(140, 6);
+    const [first, second] = t.audio.heard();
+    expect(first).toEqual([expect.closeTo(LEAD, 9), expect.closeTo(LEAD + 0.1, 9)]);
+    expect(second![0]).toBeCloseTo(first![1]!, 9);
+    expect(t.audio.nodes.every((node) => node.stoppedAt === null)).toBe(true);
 
+    t.player.duck(true); // between segments
     t.chunks.end();
     t.audio.advance(1);
     await t.played;
-    expect(t.outcome()).toBe("resolved");
-    expect(t.player.playedMs()).toBeCloseTo(300, 6);
+    const next = source();
+    void t.player.play(next.open, { signal: new AbortController().signal });
+    await next.push(100);
+    expect(t.audio.gains).toHaveLength(1);
+    expect(gain!.targets.at(-1)![0]).toBe(0.25);
+  });
+
+  it("reports the output's latency, and none where the browser does not", () => {
+    const audio = new FakeAudio();
+    const player = createPcmPlayer(() => audio as unknown as AudioContext);
+    expect(player.latencyMs()).toBeCloseTo(20, 9);
+    audio.outputLatency = undefined;
+    expect(player.latencyMs()).toBe(0);
   });
 
   it("a new segment stops the one playing and cancels its synthesis", async () => {
@@ -276,26 +298,6 @@ describe("pcm player", () => {
     void chunks.push(100);
     await expect(played).rejects.toBe(failure);
     expect(chunks.state.returned).toBe(true);
-  });
-
-  it("a failure starting playback on resume settles the segment and closes the source", async () => {
-    const audio = new FakeAudio();
-    const player = createPcmPlayer(() => audio as unknown as AudioContext);
-    const chunks = source();
-    const failure = new Error("onStart threw");
-    const played = player.play(chunks.open, {
-      signal: new AbortController().signal,
-      onStart: () => {
-        throw failure;
-      },
-    });
-    player.pause();
-    await chunks.push(100);
-    expect(() => player.resume()).not.toThrow();
-    await expect(played).rejects.toBe(failure);
-    expect(chunks.state.returned).toBe(true);
-    expect(chunks.state.signal!.aborted).toBe(true);
-    expect(audio.nodes[0]!.stoppedAt).toBe(0);
   });
 
   it("refuses to play before the start gesture primed the output", async () => {
