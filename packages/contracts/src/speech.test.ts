@@ -1,8 +1,7 @@
 import * as Schema from "effect/Schema";
-import { describe, expect, it } from "vite-plus/test";
+import { expect, it } from "vite-plus/test";
 
 import {
-  appendFrontModelExchange,
   EnvironmentSpeechModel,
   EnvironmentSpeechStatus,
   FRONT_MODEL_HISTORY_MAX_EXCHANGES,
@@ -105,66 +104,18 @@ it.each([
 const historyCodec = Schema.toCodecJson(FrontModelHistory);
 const encodeHistoryJson = Schema.encodeSync(historyCodec);
 const decodeHistoryJson = Schema.decodeUnknownSync(historyCodec);
-const decodeHistory = Schema.decodeSync(FrontModelHistory);
-const decodeUnknownHistory = Schema.decodeUnknownSync(FrontModelHistory);
+const decodeHistory = Schema.decodeUnknownSync(FrontModelHistory);
 
-describe("front model history", () => {
-  const exchange = (user: string, speech: string, heardChars?: number) =>
-    appendFrontModelExchange([], {
-      user,
-      speech,
-      ...(heardChars === undefined ? {} : { heardChars }),
-    })[0];
-
-  it("stores a cut reply as what was heard plus a marker", () => {
-    expect(exchange("fix it", "Let me pass that on. Then I can tell you more.", 20)).toEqual({
-      user: "fix it",
-      reply: "Let me pass that on. [interrupted]",
-    });
-    expect(exchange("fix it", "Let me pass that on.", 0)?.reply).toBe("[interrupted]");
-    expect(exchange("fix it", "🦊🦊 done", 3)?.reply).toBe("🦊 [interrupted]");
-    expect(exchange("fix it", "Let me pass that on.", 99)?.reply).toBe("Let me pass that on.");
-    expect(exchange(" fix it ", " Let me pass that on. ")).toEqual({
-      user: "fix it",
-      reply: "Let me pass that on.",
-    });
-  });
-
-  it("keeps the newest exchanges within the cap and every string within its bound", () => {
-    let history: FrontModelHistory = [];
-    for (let turn = 1; turn <= FRONT_MODEL_HISTORY_MAX_EXCHANGES + 5; turn += 1) {
-      history = appendFrontModelExchange(history, { user: `turn ${turn}`, speech: "Okay." });
-    }
-    expect(history).toHaveLength(FRONT_MODEL_HISTORY_MAX_EXCHANGES);
-    expect(history[0]?.user).toBe("turn 6");
-    expect(history.at(-1)?.user).toBe(`turn ${FRONT_MODEL_HISTORY_MAX_EXCHANGES + 5}`);
-    const long = appendFrontModelExchange([], {
-      user: "u".repeat(9_000),
-      speech: "r".repeat(9_000),
-      heardChars: 8_000,
-    });
-    expect(() => decodeHistory(long)).not.toThrow();
-    expect(long[0]?.reply.endsWith(" [interrupted]")).toBe(true);
-  });
-
-  it("round-trips through the client-held form and rejects an oversized one", () => {
-    let history: FrontModelHistory = [];
-    history = appendFrontModelExchange(history, {
-      user: "run the tests",
-      speech: "Let me pass that on.",
-    });
-    history = appendFrontModelExchange(history, {
-      user: "is it done",
-      speech: "Not yet; it is still running.",
-      heardChars: 8,
-    });
-    const wire = JSON.stringify(encodeHistoryJson(history));
-    expect(decodeHistoryJson(JSON.parse(wire))).toEqual(history);
-    const decode = decodeUnknownHistory;
-    expect(() =>
-      decode(Array.from({ length: FRONT_MODEL_HISTORY_MAX_EXCHANGES + 1 }, () => history[0])),
-    ).toThrow();
-    expect(() => decode([{ user: "x".repeat(2_001), reply: "" }])).toThrow();
-    expect(() => decode([{ user: "", reply: "x".repeat(1_001) }])).toThrow();
-  });
+it("front model history round-trips through the client-held form and rejects an oversized one", () => {
+  const history: FrontModelHistory = [
+    { user: "run the tests", reply: "Let me pass that on." },
+    { user: "is it done", reply: "Not yet; [interrupted]" },
+  ];
+  const wire = JSON.stringify(encodeHistoryJson(history));
+  expect(decodeHistoryJson(JSON.parse(wire))).toEqual(history);
+  expect(() =>
+    decodeHistory(Array.from({ length: FRONT_MODEL_HISTORY_MAX_EXCHANGES + 1 }, () => history[0])),
+  ).toThrow();
+  expect(() => decodeHistory([{ user: "x".repeat(2_001), reply: "" }])).toThrow();
+  expect(() => decodeHistory([{ user: "", reply: "x".repeat(1_001) }])).toThrow();
 });

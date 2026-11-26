@@ -8,10 +8,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import * as Effect from "effect/Effect";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
-import { proxyConfig } from "../shared/proxy.ts";
+import { FetchHttpClient } from "effect/http";
+import { postJson, proxyConfig } from "../shared/proxy.ts";
 import { cases, type Case } from "./cases.ts";
 import { grade, testRange, type Comment } from "./grade.ts";
 
@@ -180,24 +179,8 @@ const decodeArguments = Schema.decodeUnknownSync(
 );
 const encodeRow = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
-const post = Effect.fn("evaluateTestSignal.post")(function* (body: unknown) {
-  const client = (yield* HttpClient.HttpClient).pipe(
-    HttpClient.retryTransient({
-      retryOn: "errors-and-responses",
-      schedule: Schedule.exponential("2 seconds"),
-      times: 4,
-    }),
-  );
-  const response = yield* HttpClientRequest.post(`${proxy.url}/responses`).pipe(
-    HttpClientRequest.setHeaders(proxy.headers),
-    HttpClientRequest.bodyJson(body),
-    Effect.flatMap(client.execute),
-  );
-  const text = yield* response.text;
-  if (response.status !== 200)
-    return yield* Effect.die(new Error(`Model API ${response.status}: ${text}`));
-  return decodeResponse(text);
-});
+const post = (body: unknown) =>
+  postJson(`${proxy.url}/responses`, proxy.headers, body).pipe(Effect.map(decodeResponse));
 
 const runSample = Effect.fn("evaluateTestSignal.sample")(function* (entry: Case, model: string) {
   const { diff, files } = world(entry);

@@ -38,21 +38,3 @@ export function grade(expect: Expectation, reply: FrontModelReply): ReadonlyArra
 /** Model output varies, so a case fails when half or more of its samples fail. */
 export const casePasses = (passes: ReadonlyArray<boolean>) =>
   passes.filter(Boolean).length > passes.length / 2;
-
-/** Why a case's model input is not what the runtime sends, if it is not. */
-export function inputProblems(
-  input: { readonly system: string; readonly user: string; readonly stateBlock: string },
-  prompt: string,
-  transcript: string,
-): ReadonlyArray<string> {
-  const problems: string[] = [];
-  if (input.system !== prompt) problems.push("system prompt is not the shipped one");
-  if (!input.user.includes(input.stateBlock)) problems.push("state block missing");
-  if (input.user.split("Conversation so far").length !== 2) {
-    problems.push("not exactly one history section");
-  }
-  if (!input.user.endsWith(`The user just said: ${JSON.stringify(transcript)}`)) {
-    problems.push("transcript is not last");
-  }
-  return problems;
-}

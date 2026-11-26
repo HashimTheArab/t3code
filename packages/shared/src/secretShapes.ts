@@ -7,10 +7,7 @@ export const CREDENTIAL_URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@]+@\S+/giu;
 
 /** Every match of `pattern`, overlapping ones too: one key's value can swallow the next key. */
 function matchSpans(text: string, pattern: RegExp): Array<[number, number]> {
-  const search = new RegExp(
-    pattern.source,
-    pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`,
-  );
+  const search = new RegExp(pattern);
   const spans: Array<[number, number]> = [];
   for (let match = search.exec(text); match !== null; match = search.exec(text)) {
     spans.push([match.index, match.index + match[0].length]);

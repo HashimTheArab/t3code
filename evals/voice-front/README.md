@@ -14,13 +14,13 @@ pnpm voice-front --out runs/front-new --baseline runs/front/results.ndjson
 ```
 
 - Models: `claude-haiku-5-5` (Messages API, `ANTHROPIC_API_KEY` in the repo root `.env`) and `gpt-6-luna` (through the CLIProxyAPI provider described in [mcp-tool-use](../mcp-tool-use/README.md#run)), the defaults of the Claude and Codex front runtimes. Pass `--model` to run one.
-- Flags: `--case <id>` (repeatable), `--samples <n>` (default 3; a case fails when half or more fail), `--concurrency <n>`, `--baseline <results.ndjson>` (same model only), `--dry-run` (builds every input and checks it holds the prompt, the state block, one history section and the transcript; no key, no cost).
+- Flags: `--case <id>` (repeatable), `--samples <n>` (default 3; a case fails when half or more fail), `--concurrency <n>`, `--baseline <results.ndjson>` (same model only), `--dry-run` (prints the prompt and every case's turn message, state block included; no key, no cost).
 - The eval calls each model directly with the prompt as its system prompt. The runtimes wrap the same text in their own harness, so compare runs only within this eval.
 - Cost: about 3k input tokens per sample; a full Haiku run (24 cases × 3) is a few cents. Luna's proxy charges are outside this estimate.
 
 ## Grading
 
-`grade.ts` fails a sample when the parser reports a problem, the send mode differs from the case's, the speech is empty or longer than two sentences, a sending reply sounds committal ("sent", "done", "it will"; English words only), or a case's speech or rewrite pattern does not hold. `run.test.ts` tests the grader and the dry-run inputs in CI.
+`grade.ts` fails a sample when the parser reports a problem, the send mode differs from the case's, the speech is empty or longer than two sentences, a sending reply sounds committal ("sent", "done", "it will"; English words only), or a case's speech or rewrite pattern does not hold. `run.test.ts` tests the grader and the case inputs in CI.
 
 ## Add a case
 

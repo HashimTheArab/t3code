@@ -671,7 +671,7 @@ export function withMessageSenderNote(
           : agent && message.creationSource === "mcp"
             ? "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
             : undefined;
-  if (note === undefined || LEADING_COMMAND.test(text)) return text;
+  if (note === undefined || leadsWithCommand(text)) return text;
   return text === "" ? note : `${note}\n\n${text}`;
 }
 
@@ -684,11 +684,8 @@ const quoteHeard = (heard: string) =>
     .replaceAll(/\p{Sc}/gu, (sign) => `\\u${sign.charCodeAt(0).toString(16).padStart(4, "0")}`)
     .replaceAll(/(?<=\s)\//gu, "\\/");
 
-/**
- * The text with a note that the user dictated it, for the provider only, naming what was heard
- * when the user approved different words. History never carries it: replayed, it would ask the
- * agent to answer old messages aloud.
- */
+// The text with a provider-only dictation note, naming what was heard when it differs. History
+// never carries it: replayed, it would ask the agent to answer old messages aloud.
 export function withSpokenMessageNote(
   message: {
     readonly context?: OrchestrationMessageContext | undefined;
@@ -697,7 +694,7 @@ export function withSpokenMessageNote(
   text: string,
 ): string {
   const context = message.context;
-  if (context?.spoken !== true || text.trim() === "" || LEADING_COMMAND.test(text)) {
+  if (context?.spoken !== true || text.trim() === "" || leadsWithCommand(text)) {
     return text;
   }
   const heard = context.spokenHeard?.trim();

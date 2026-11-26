@@ -1,13 +1,16 @@
-import { appendFrontModelExchange, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { FRONT_MODEL_PROMPT, frontModelTurn } from "../../apps/server/src/speech/frontModel.ts";
+import { frontModelTurn } from "../../apps/server/src/speech/frontModel.ts";
 import type { PendingRequestKinds } from "../../packages/client-runtime/src/voice-conversation/events.ts";
 import {
   applyFixtureEvents,
   fixtureThread,
 } from "../../packages/client-runtime/src/voice-conversation/events.testFixtures.ts";
-import { buildThreadStateBlock } from "../../packages/client-runtime/src/voice-conversation/stateBlock.ts";
+import {
+  appendFrontModelExchange,
+  buildThreadStateBlock,
+} from "../../packages/client-runtime/src/voice-conversation/stateBlock.ts";
 import { v2Now } from "../../packages/client-runtime/src/state/orchestrationV2TestFixtures.ts";
 
 export interface Expectation {
@@ -349,7 +352,7 @@ export const cases: ReadonlyArray<VoiceFrontCase> = [
 
 const BUILT_AT = DateTime.toEpochMillis(v2Now) + 90_000;
 
-/** What the model reads for one case: the shipped prompt and the turn F2 sends. */
+/** The turn message F2 sends for one case, after the shipped prompt. */
 export function caseInput(testCase: VoiceFrontCase) {
   const stateBlock = buildThreadStateBlock({
     projection: applyFixtureEvents(testCase.thread(fixtureThread()).flat()).projection,
@@ -359,7 +362,6 @@ export function caseInput(testCase: VoiceFrontCase) {
   });
   const history = (testCase.history ?? []).reduce(appendFrontModelExchange, []);
   return {
-    system: FRONT_MODEL_PROMPT,
     user: frontModelTurn({ history, stateBlock, transcript: testCase.transcript }),
     stateBlock,
   };

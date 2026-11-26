@@ -4170,10 +4170,6 @@ it.effect.each([
           : [],
       );
       if (spoken) assert.include(steered[0], '"goal ship it now"');
-      const steer = (yield* orchestrator.getThreadProjection(threadId)).turnItems.find(
-        (item) => item.type === "user_message" && item.messageId === "message:goal",
-      );
-      assert.isFalse(steer?.type === "user_message" && steer.context?.spokenHeard !== undefined);
       assert.deepEqual(yield* read(threadId), {
         queue: [],
         started: spoken ? ["first"] : ["first", "/goal ship it"],
@@ -4267,7 +4263,7 @@ it.effect.each([false, true])(
 );
 
 // Edited words were typed, so only an edit that keeps the text keeps the spoken flag and the
-// heard words; the timeline item never holds the heard words.
+// heard words.
 it.effect.each([
   { row: "a command, context resent", text: "/compact", withContext: true, spoken: false },
   { row: "typed words", text: "fix it", withContext: false, spoken: false },
@@ -4356,7 +4352,6 @@ it.effect.each([
         (candidate) => candidate.type === "user_message" && candidate.messageId === messageId,
       );
       assert.equal(item?.type === "user_message" && item.context?.spoken === true, row.spoken);
-      assert.isFalse(item?.type === "user_message" && item.context?.spokenHeard !== undefined);
     }).pipe(Effect.provide(layer));
   }),
 );

@@ -86,7 +86,7 @@ describe("orchestration V2 wire projection", () => {
     expect(item.summary).toBe("PRIVATE_HANDOFF_TRANSCRIPT");
   });
 
-  it("sends a spoken message to clients without what speech recognition heard", () => {
+  it("sends spoken messages and their items to clients without what speech recognition heard", () => {
     const message = {
       id: MessageId.make("message:spoken"),
       threadId: base.threadId,
@@ -118,6 +118,25 @@ describe("orchestration V2 wire projection", () => {
     expect(message.context.spokenHeard).toBe("HEARD_WORDS");
     const typed = { ...message, context: { version: 1 as const, records: [] } };
     expect(projectDomainEventForWire({ ...event, payload: typed }).payload).toBe(typed);
+    const item = decodeTurnItem({
+      ...base,
+      id: "item:spoken",
+      type: "user_message",
+      messageId: message.id,
+      inputIntent: "turn_start",
+      text: message.text,
+      context: message.context,
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+    });
+    for (const projected of [projectTurnItemForWire(item), projectTurnItemForDetail(item)]) {
+      expect(projected.type === "user_message" && projected.context).toEqual({
+        version: 1,
+        spoken: true,
+        records: [],
+      });
+    }
   });
 
   it("preserves image metadata through wire and JSON contracts while redacting output", () => {

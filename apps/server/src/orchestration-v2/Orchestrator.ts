@@ -136,7 +136,6 @@ import {
   isActiveRun,
   isNativeMaintenanceCommand,
   isSpokenMessage,
-  timelineContext,
   providerSwitchWaitsForTurn,
   providerTurnCapabilities,
   resolveMessageDispatch,
@@ -3182,7 +3181,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageId: queuedMessage.id,
           text: queuedMessage.text,
           attachments: queuedMessage.attachments,
-          ...(queuedMessage.context ? { context: timelineContext(queuedMessage.context) } : {}),
+          ...(queuedMessage.context ? { context: queuedMessage.context } : {}),
           createdBy: queuedMessage.createdBy,
           creationSource: queuedMessage.creationSource,
           ...(queuedMessage.scheduledTaskId === undefined
@@ -6723,7 +6722,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : "steer",
           text: input.text,
           attachments: input.attachments,
-          ...(input.context ? { context: timelineContext(input.context) } : {}),
+          ...(input.context ? { context: input.context } : {}),
           ...(messageInput.modelSwitch === undefined
             ? {}
             : { modelSwitch: messageInput.modelSwitch }),
@@ -8871,7 +8870,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         messageId: command.messageId,
         inputIntent: "turn_start",
         text: dispatchText,
-        ...(command.context ? { context: timelineContext(command.context) } : {}),
+        ...(command.context ? { context: command.context } : {}),
         attachments: command.attachments,
         ...(freshContext ? { freshContext: true } : {}),
         ...(run.contextHandoffId === null ? modelSwitchSince(projection, modelSelection) : {}),
@@ -9692,7 +9691,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       messageId: command.messageId,
       inputIntent: "turn_start",
       text: dispatchText,
-      ...(command.context ? { context: timelineContext(command.context) } : {}),
+      ...(command.context ? { context: command.context } : {}),
       attachments: command.attachments,
       ...(run.contextHandoffId === null
         ? modelSwitchSince(
@@ -12749,9 +12748,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...queuedTurnItem,
           text: command.text,
           ...editedAttachments,
-          ...(editedContext.context === undefined
-            ? {}
-            : { context: timelineContext(editedContext.context) }),
+          ...editedContext,
           updatedAt: now,
         }),
       });

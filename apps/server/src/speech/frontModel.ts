@@ -51,15 +51,7 @@ export type FrontModelSend =
   | { readonly mode: "rewrite"; readonly text: string };
 
 /** Why a reply sends nothing although it may have meant to; the client shows the unsent row. */
-export type FrontModelProblem =
-  | "incomplete"
-  | "second-tag"
-  | "trailing-text"
-  | "malformed"
-  | "unterminated"
-  | "empty-rewrite"
-  | "command-rewrite"
-  | "empty-speech";
+export type FrontModelProblem = "incomplete" | "malformed" | "empty-speech";
 
 export interface FrontModelReply {
   readonly speech: string;
@@ -78,78 +70,29 @@ export interface ReplyParser {
 const TAG_START = /<\s*\/?\s*send/iuy;
 const ANY_TAG = /<\s*\/?\s*send/iu;
 const TAG_PREFIX = /^<\s*\/?\s*(?:s(?:e(?:n)?)?)?$/iu;
-const SELF_CLOSING = /^<send\s*\/>$/iu;
-const OPENING = /^<send>$/iu;
-const CLOSING = /^<\/send\s*>$/iu;
+const WHOLE_TAG = /^(?:<send\s*\/>|<send>([\s\S]*?)<\/send\s*>)\s*$/iu;
 
-type Scan =
-  | { readonly state: "speech"; readonly speechEnd: number; readonly held: boolean }
-  | { readonly state: "pending"; readonly speechEnd: number }
-  | { readonly state: "malformed"; readonly speechEnd: number }
-  | {
-      readonly state: "tagged";
-      readonly speechEnd: number;
-      readonly send: FrontModelSend;
-      readonly rest: string;
-    };
-
-/** The first tag start at or after `from`, else a trailing tag prefix, else nothing. */
-function findTag(raw: string, from: number): { at: number; whole: boolean } | null {
-  for (let at = raw.indexOf("<", from); at !== -1; at = raw.indexOf("<", at + 1)) {
+/** Where speech ends: the first tag start, else a trailing tag prefix, else the text's end. */
+function speechEnd(raw: string): number {
+  for (let at = raw.indexOf("<"); at !== -1; at = raw.indexOf("<", at + 1)) {
     TAG_START.lastIndex = at;
-    if (TAG_START.test(raw)) return { at, whole: true };
-    if (TAG_PREFIX.test(raw.slice(at))) return { at, whole: false };
+    if (TAG_START.test(raw) || TAG_PREFIX.test(raw.slice(at))) return at;
   }
-  return null;
+  return raw.length;
 }
 
-// Rescans the whole reply each time; replies are a sentence or two, so this stays cheap.
-function scan(raw: string): Scan {
-  const open = findTag(raw, 0);
-  if (open === null) return { state: "speech", speechEnd: raw.length, held: false };
-  if (!open.whole) return { state: "speech", speechEnd: open.at, held: true };
-  const speechEnd = open.at;
-  const openEnd = raw.indexOf(">", open.at);
-  if (openEnd === -1) return { state: "pending", speechEnd };
-  const tag = raw.slice(open.at, openEnd + 1);
-  if (SELF_CLOSING.test(tag)) {
-    return { state: "tagged", speechEnd, send: { mode: "verbatim" }, rest: raw.slice(openEnd + 1) };
+function settle(tail: string): Pick<FrontModelReply, "send" | "problem"> {
+  if (tail === "") return { send: null, problem: null };
+  const tag = WHOLE_TAG.exec(tail);
+  if (tag === null) return { send: null, problem: "malformed" };
+  const rewrite = tag[1];
+  if (rewrite === undefined) return { send: { mode: "verbatim" }, problem: null };
+  const text = rewrite.trim();
+  // A leading command skips the voice note, so the agent would lose what was heard.
+  if (text === "" || ANY_TAG.test(text) || leadsWithCommand(text)) {
+    return { send: null, problem: "malformed" };
   }
-  if (!OPENING.test(tag)) return { state: "malformed", speechEnd };
-  const close = findTag(raw, openEnd + 1);
-  if (close === null || !close.whole) return { state: "pending", speechEnd };
-  const closeEnd = raw.indexOf(">", close.at);
-  if (closeEnd === -1) return { state: "pending", speechEnd };
-  if (!CLOSING.test(raw.slice(close.at, closeEnd + 1))) return { state: "malformed", speechEnd };
-  return {
-    state: "tagged",
-    speechEnd,
-    send: { mode: "rewrite", text: raw.slice(openEnd + 1, close.at).trim() },
-    rest: raw.slice(closeEnd + 1),
-  };
-}
-
-function settle(scanned: Scan): Pick<FrontModelReply, "send" | "problem"> {
-  switch (scanned.state) {
-    case "speech":
-      return { send: null, problem: scanned.held ? "unterminated" : null };
-    case "pending":
-      return { send: null, problem: "unterminated" };
-    case "malformed":
-      return { send: null, problem: "malformed" };
-    case "tagged": {
-      if (ANY_TAG.test(scanned.rest)) return { send: null, problem: "second-tag" };
-      if (scanned.rest.trim() !== "") return { send: null, problem: "trailing-text" };
-      const { send } = scanned;
-      if (send.mode === "rewrite" && send.text === "")
-        return { send: null, problem: "empty-rewrite" };
-      // A leading command skips the voice note, so the agent would lose what was heard.
-      if (send.mode === "rewrite" && leadsWithCommand(send.text)) {
-        return { send: null, problem: "command-rewrite" };
-      }
-      return { send, problem: null };
-    }
-  }
+  return { send: { mode: "rewrite", text }, problem: null };
 }
 
 /** A parser for one reply. Text before the tag streams as speech; nothing after it is spoken. */
@@ -159,15 +102,15 @@ export function createReplyParser(): ReplyParser {
   return {
     push(delta) {
       raw += delta;
-      const { speechEnd } = scan(raw);
-      const speech = raw.slice(spoken, speechEnd);
-      spoken = speechEnd;
+      const end = speechEnd(raw);
+      const speech = raw.slice(spoken, end);
+      spoken = end;
       return speech;
     },
     end(finish) {
       const speech = raw.slice(0, spoken);
       if (finish === "incomplete") return { speech, send: null, problem: "incomplete" };
-      const settled = settle(scan(raw));
+      const settled = settle(raw.slice(spoken));
       if (settled.problem === null && speech.trim() === "") {
         return { speech, send: null, problem: "empty-speech" };
       }

@@ -1,6 +1,10 @@
-import type {
-  OrchestrationV2PendingRuntimeRequestSummary,
-  OrchestrationV2ThreadProjection,
+import {
+  FRONT_MODEL_HISTORY_MAX_EXCHANGES,
+  FRONT_MODEL_REPLY_MAX_CHARS,
+  FRONT_MODEL_USER_MAX_CHARS,
+  type FrontModelHistory,
+  type OrchestrationV2PendingRuntimeRequestSummary,
+  type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { isOrchestrationV2HeldRun } from "@t3tools/shared/orchestrationV2Timeline";
@@ -64,9 +68,8 @@ const SEND_MARKER = /<\s*\/?\s*send\s*\/?\s*>?/giu;
 // What a cut can leave of a marker; the next text could complete it.
 const PARTIAL_MARKER = /<\s*\/?\s*(?:s(?:e(?:n)?)?)?\s*$/iu;
 const HEX_RUN = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/giu;
-// A value after a credential-looking key, which may sit in quotes or inline code, on the same
-// line or after a line break: quoted, past escaped quotes and to the end of the text when the
-// quote never closes, else up to whitespace. `=>` and `==` are code, not assignments.
+// A credential key's value, quoted, in inline code or bare, up to two line breaks after it; an
+// unclosed quote runs to the end. `=>` and `==` are code, not assignments.
 const SECRET_PAIR = new RegExp(
   String.raw`(?<=(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)["'\x60]?[ \t]*(?:[:=](?![=>])))[ \t]*(?:\r?\n[ \t]*){0,2}(?:"(?:[^"\\]|\\[\s\S])*\\?(?:"|$)|'(?:[^'\\]|\\[\s\S])*\\?(?:'|$)|\x60[^\x60]*(?:\x60|$)|[^\s"'\x60,;]+)`,
   "giu",
@@ -117,6 +120,32 @@ const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 
 function cutAt(text: string, max: number): string {
   return text.slice(0, isHighSurrogate(text.charCodeAt(max - 1)) ? max - 1 : max);
+}
+
+const INTERRUPTED = "[interrupted]";
+
+/**
+ * `history` with one more exchange, the oldest dropped past the cap. `heardChars` is how much of
+ * `speech` played before a cut; without it the whole reply was heard.
+ */
+export function appendFrontModelExchange(
+  history: FrontModelHistory,
+  exchange: { readonly user: string; readonly speech: string; readonly heardChars?: number },
+): FrontModelHistory {
+  const whole = exchange.speech.trim();
+  const heard =
+    exchange.heardChars === undefined
+      ? whole
+      : cutAt(exchange.speech, Math.max(0, exchange.heardChars)).trim();
+  const reply =
+    heard.length >= whole.length
+      ? cutAt(whole, FRONT_MODEL_REPLY_MAX_CHARS)
+      : `${cutAt(heard, FRONT_MODEL_REPLY_MAX_CHARS - INTERRUPTED.length - 1)} ${INTERRUPTED}`.trimStart();
+  const next = [
+    ...history,
+    { user: cutAt(exchange.user.trim(), FRONT_MODEL_USER_MAX_CHARS), reply },
+  ];
+  return next.slice(-FRONT_MODEL_HISTORY_MAX_EXCHANGES);
 }
 
 /** Agent or user text made safe to quote: no send marker, no secret shape, at most `max` units. */
@@ -178,10 +207,8 @@ function statusLine(run: Run | null, active: boolean, now: number): string {
 }
 /* oxlint-enable t3code/no-untranslated-copy */
 
-/**
- * The latest completed run's answers, newest reply first into the budget, shown oldest first and
- * redacted once more together, since a key can end one reply and its value start the next.
- */
+// The latest completed run's answers, oldest first. Redacted again joined: a key can end one reply
+// and its value start the next.
 function lastAnswer(projection: OrchestrationV2ThreadProjection) {
   const completed = projection.runs
     .filter((run) => run.status === "completed")

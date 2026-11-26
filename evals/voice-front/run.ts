@@ -5,14 +5,13 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import * as Effect from "effect/Effect";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { FetchHttpClient } from "effect/http";
 
 import { createReplyParser, FRONT_MODEL_PROMPT } from "../../apps/server/src/speech/frontModel.ts";
-import { proxyConfig } from "../shared/proxy.ts";
+import { postJson, proxyConfig } from "../shared/proxy.ts";
 import { caseInput, cases, type VoiceFrontCase } from "./cases.ts";
-import { casePasses, grade, inputProblems } from "./grade.ts";
+import { casePasses, grade } from "./grade.ts";
 
 const { values } = NodeUtil.parseArgs({
   options: {
@@ -34,15 +33,10 @@ if (selected.length === 0 || !Number.isSafeInteger(samples) || samples < 1) {
 }
 
 if (values["dry-run"]) {
-  let failed = 0;
-  for (const entry of selected) {
-    const input = caseInput(entry);
-    const problems = inputProblems(input, FRONT_MODEL_PROMPT, entry.transcript);
-    failed += problems.length > 0 ? 1 : 0;
-    process.stdout.write(`${entry.id}: ${problems.length === 0 ? "ok" : problems.join("; ")}\n`);
-    if (selected.length === 1) process.stdout.write(`\n${input.user}\n`);
-  }
-  process.exit(failed === 0 ? 0 : 1);
+  process.stdout.write(`${FRONT_MODEL_PROMPT}\n`);
+  for (const entry of selected)
+    process.stdout.write(`\n## ${entry.id}\n\n${caseInput(entry).user}\n`);
+  process.exit(0);
 }
 if (!values.out) throw new Error("Use --out <directory>, or --dry-run.");
 const outDirectory = values.out;
@@ -82,34 +76,11 @@ if (models.some((model) => model.startsWith("claude-")) && anthropicKey === "") 
   throw new Error("Set ANTHROPIC_API_KEY in the repo root .env for Claude models.");
 }
 
-const post = Effect.fn("voiceFront.post")(function* (
-  url: string,
-  headers: Record<string, string>,
-  body: unknown,
-) {
-  const client = (yield* HttpClient.HttpClient).pipe(
-    HttpClient.retryTransient({
-      retryOn: "errors-and-responses",
-      schedule: Schedule.exponential("2 seconds"),
-      times: 4,
-    }),
-  );
-  const response = yield* HttpClientRequest.post(url).pipe(
-    HttpClientRequest.setHeaders(headers),
-    HttpClientRequest.bodyJson(body),
-    Effect.flatMap(client.execute),
-  );
-  const text = yield* response.text;
-  if (response.status !== 200)
-    return yield* Effect.die(new Error(`Model API ${response.status}: ${text}`));
-  return text;
-});
-
 /** The reply's text and whether the model ended it normally. */
 const complete = Effect.fn("voiceFront.complete")(function* (model: string, user: string) {
   if (model.startsWith("gpt-")) {
     const response = decodeResponses(
-      yield* post(`${proxy!.url}/responses`, proxy!.headers, {
+      yield* postJson(`${proxy!.url}/responses`, proxy!.headers, {
         model,
         instructions: FRONT_MODEL_PROMPT,
         input: [{ role: "user", content: user }],
@@ -124,7 +95,7 @@ const complete = Effect.fn("voiceFront.complete")(function* (model: string, user
     return { text, finished: response.status === "completed" };
   }
   const response = decodeClaude(
-    yield* post(
+    yield* postJson(
       "https://api.anthropic.com/v1/messages",
       { "x-api-key": anthropicKey, "anthropic-version": "2023-06-01" },
       {

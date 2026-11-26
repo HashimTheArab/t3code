@@ -3,9 +3,9 @@ import type {
   MessageId,
   NodeId,
   OrchestrationV2Checkpoint,
+  OrchestrationMessageContext,
   OrchestrationV2DomainEvent,
   OrchestrationV2ContextHandoff,
-  OrchestrationV2ConversationMessage,
   OrchestrationV2StoredEvent,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
@@ -158,6 +158,8 @@ function capCheckpointItemFiles(item: OrchestrationV2TurnItem): OrchestrationV2T
 
 export function projectTurnItemForWire(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
+    case "user_message":
+      return withoutHeard(item);
     case "checkpoint":
       return capCheckpointFiles(item);
     case "handoff": {
@@ -289,6 +291,7 @@ export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): Orchest
           : {}),
       };
     case "handoff":
+    case "user_message":
       return projectTurnItemForWire(item);
     default:
       return item;
@@ -302,10 +305,10 @@ export function projectContextHandoffForWire(
   return { ...projected, summaryText: "" };
 }
 
-/** The message without what speech recognition heard, which only provider turns read. */
-function projectMessageForWire(
-  message: OrchestrationV2ConversationMessage,
-): OrchestrationV2ConversationMessage {
+/** Drops what speech recognition heard, which only provider turns read. */
+function withoutHeard<T extends { readonly context?: OrchestrationMessageContext | undefined }>(
+  message: T,
+): T {
   if (message.context?.spokenHeard === undefined) return message;
   const { spokenHeard: _spokenHeard, ...context } = message.context;
   return { ...message, context };
@@ -327,7 +330,7 @@ export function projectThreadProjectionForWire(
     ...projection,
     checkpoints: projection.checkpoints.map(capCheckpointFiles),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
-    messages: projection.messages.map(projectMessageForWire),
+    messages: projection.messages.map(withoutHeard),
     turnItems: projection.turnItems.map(project),
     visibleTurnItems: projection.visibleTurnItems.map((row) => ({
       ...row,
@@ -342,7 +345,7 @@ export function projectDomainEventForWire(
   return event.type === "turn-item.updated"
     ? { ...event, payload: projectTurnItemForWire(event.payload) }
     : event.type === "message.updated"
-      ? { ...event, payload: projectMessageForWire(event.payload) }
+      ? { ...event, payload: withoutHeard(event.payload) }
       : event.type === "context-handoff.updated"
         ? { ...event, payload: projectContextHandoffForWire(event.payload) }
         : event.type === "checkpoint.captured"

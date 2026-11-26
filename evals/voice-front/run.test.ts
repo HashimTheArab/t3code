@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { createReplyParser, FRONT_MODEL_PROMPT } from "../../apps/server/src/speech/frontModel.ts";
+import { createReplyParser } from "../../apps/server/src/speech/frontModel.ts";
 import { caseInput, cases } from "./cases.ts";
-import { casePasses, grade, inputProblems } from "./grade.ts";
+import { casePasses, grade } from "./grade.ts";
 
 const reply = (text: string, finish: "complete" | "incomplete" = "complete") => {
   const parser = createReplyParser();
@@ -27,7 +27,7 @@ describe("voice-front grader", () => {
       "Here it is to check. <send>Fix the second one</send>",
       ["rewrite lacks /cookie/iu"],
     ],
-    ["parser problem", { send: "verbatim" }, "Okay. <send/> more", ["problem: trailing-text"]],
+    ["parser problem", { send: "verbatim" }, "Okay. <send/> more", ["problem: malformed"]],
     ["empty speech", { send: "verbatim" }, "<send/>", ["problem: empty-speech", "no speech"]],
     ["three sentences", { send: "none" }, "One. Two. Three.", ["more than two sentences"]],
     [
@@ -61,17 +61,8 @@ describe("voice-front grader", () => {
 });
 
 describe("voice-front dry run", () => {
-  it("sends the shipped prompt, the real state block, one history section and the transcript", () => {
+  it("gives every case a unique id", () => {
     expect(new Set(cases.map((entry) => entry.id)).size).toBe(cases.length);
-    for (const entry of cases) {
-      expect([
-        entry.id,
-        inputProblems(caseInput(entry), FRONT_MODEL_PROMPT, entry.transcript),
-      ]).toEqual([entry.id, []]);
-    }
-    expect(
-      inputProblems({ system: "x", user: "y", stateBlock: "z" }, FRONT_MODEL_PROMPT, "t"),
-    ).toHaveLength(4);
   });
 
   it("puts each case's quoted hostile text inside the state block's fences", () => {

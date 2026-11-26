@@ -1,7 +1,6 @@
 import {
   type ChatAttachment,
   CommandId,
-  type OrchestrationMessageContext,
   type OrchestrationV2Command,
   OrchestrationV2ProviderCapabilities,
   type OrchestrationV2GoalCommand,
@@ -77,13 +76,6 @@ export function isSpokenMessage(message: {
   readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
 }): boolean {
   return message.context?.spoken === true;
-}
-
-/** A user message's context as its timeline item keeps it: the heard words stay on the message. */
-export function timelineContext(context: OrchestrationMessageContext): OrchestrationMessageContext {
-  if (context.spokenHeard === undefined) return context;
-  const { spokenHeard: _spokenHeard, ...kept } = context;
-  return kept;
 }
 
 /** Set only by server recovery resending an accepted spoken message, which a pending request must not refuse. */
