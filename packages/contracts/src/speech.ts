@@ -453,10 +453,11 @@ export const FrontModelProblem = Schema.Literals(["incomplete", "malformed", "em
 export type FrontModelProblem = typeof FrontModelProblem.Type;
 
 const VoiceTranscript = TrimmedNonEmptyString.check(Schema.isMaxLength(SPOKEN_HEARD_MAX_CHARS));
+export const VOICE_TRACE_MAX_MS = 120_000;
 // Milliseconds after the client's endpoint.
 const VoiceTraceMs = Schema.Finite.check(
   Schema.isGreaterThanOrEqualTo(0),
-  Schema.isLessThanOrEqualTo(120_000),
+  Schema.isLessThanOrEqualTo(VOICE_TRACE_MAX_MS),
 );
 
 export const VoiceEngineCapabilities = Schema.Struct({

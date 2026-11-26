@@ -1,18 +1,15 @@
 import type { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 import { screenTranscript, type TranscriptDrop } from "@t3tools/shared/voicePhrases";
 import * as Schema from "effect/Schema";
-import { mFallback } from "gt-i18n";
 
 import {
   type ConversationEngine,
-  correctionPhrase,
   createFrontModel,
   type FrontModel,
   type FrontModelState,
 } from "./frontModel.ts";
 import type {
   ConversationThreadView,
-  SpokenCorrection,
   SpokenRecoveryReason,
   SpokenSendLedger,
   SpokenSettlement,
@@ -254,7 +251,6 @@ type Phase = { readonly kind: "open" } | Extract<ConversationStatus, { readonly 
 
 let active: ConversationController | null = null;
 let starting: Promise<unknown> = Promise.resolve();
-let engineReleased: Promise<void> = Promise.resolve(); // the last front model let its thread go
 
 /**
  * Starts the client's only conversation; a previous one ends before this one opens capture.
@@ -277,7 +273,6 @@ export function startConversation(
 export function resetConversationGlobalsForTests(): void {
   active = null;
   starting = Promise.resolve();
-  engineReleased = Promise.resolve();
 }
 
 /**
@@ -320,7 +315,6 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
         ledger,
         speech,
         translate: deps.speech.translate,
-        previous: engineReleased,
         view: () => view,
         submit: deps.submit,
         ids: deps.ids,
@@ -690,14 +684,11 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   };
 
   // Only the open utterance can follow a send that failed meanwhile; waiting ones the ledger marked.
-  function ledgerChanged(settled: SpokenSettlement | null, corrected: SpokenCorrection | null) {
+  function ledgerChanged(settled: SpokenSettlement | null) {
     if (settled?.threadId === threadId) {
       if (settled.kind === "sent") speech.sent();
       else if (current) current.withheld ??= { kind: "preceding-unsent" };
     }
-    // The front model's reply may have sounded like it was passed on.
-    if (corrected?.threadId === threadId)
-      speech.phrase(correctionPhrase(corrected.kind, deps.speech.translate ?? mFallback));
     sync();
   }
 
@@ -823,11 +814,13 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     end(reason = "user") {
       if (ended()) return closing;
       unsubscribe();
-      if (frontModel) engineReleased = frontModel.end();
+      const released = frontModel?.end();
       speech.end();
       echoTail?.();
       shut({ kind: "ended", reason });
       ledger.discard(threadId);
+      // A replacing conversation opens only once the server also let the thread go.
+      closing = Promise.all([closing, released]).then(() => undefined);
       return closing;
     },
     frontModel: {

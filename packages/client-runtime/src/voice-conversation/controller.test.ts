@@ -1070,8 +1070,16 @@ describe("spoken send ledger", () => {
 
   it("reports once per change that leaves a front-model item unsent or uncertain", async () => {
     const ledger = createSpokenSendLedger();
+    // Each change's `onFailed` calls, joined; a second call in one change would show as "a+b".
     const corrections: Array<string | null> = [];
-    ledger.subscribe((_settled, corrected) => corrections.push(corrected?.kind ?? null));
+    let calls: string | null = null;
+    ledger.subscribe(() => {
+      corrections.push(calls);
+      calls = null;
+    });
+    const onFailed = (kind: string) => {
+      calls = calls === null ? kind : `${calls}+${kind}`;
+    };
     const outcomes: Array<Deferred<SpokenSubmitOutcome>> = [];
     const send = (text: string, origin?: "front-model", withheld?: SpokenRecoveryReason) =>
       ledger.send(THREAD, {
@@ -1082,7 +1090,7 @@ describe("spoken send ledger", () => {
           outcomes.push(outcome);
           return outcome.promise;
         },
-        ...(origin === undefined ? {} : { origin }),
+        ...(origin === undefined ? {} : { onFailed }),
         ...(withheld === undefined ? {} : { withheld }),
       });
     const settle = async (index: number, outcome: SpokenSubmitOutcome) => {
@@ -2117,7 +2125,6 @@ describe("front model", () => {
     link.emit(delta("Sure, I'll pass "));
     link.emit(verbatim());
     link.emit(delta("that on."));
-    link.emit(verbatim("u1", "d2"));
     expect(h.heard()).toEqual(["Sure,"]);
     expect(h.submits).toEqual([]);
 
@@ -2126,10 +2133,9 @@ describe("front model", () => {
       { threadId: THREAD, text: "run the tests", messageId: "m1", commandId: "c1" },
     ]);
     link.emit(replyEnd());
-    link.emit(verbatim("u1", "d3")); // released, while its audio still plays
     expect(await h.drain()).toEqual(["Sure,", "I'll pass that on."]);
     expect(h.submits).toHaveLength(1);
-    expect(e.logged).toEqual(["voice delegate refused: u1", "voice delegate refused: u1"]);
+    expect(e.logged).toEqual([]);
     expect(h.state().frontModel).toMatchObject({
       replying: false,
       reply: "Sure, I'll pass that on.",
@@ -2365,8 +2371,6 @@ describe("front model", () => {
         commandId: "c1",
       },
     ]);
-    expect(h.ledger.items(THREAD)).toMatchObject([{ heard: "do the second one" }]);
-    expect(h.ledger.latest(THREAD)).toMatchObject({ heard: "do the second one" });
     expect(h.state().frontModel?.preview).toBeNull();
     expect(h.state().gate).not.toContain("preview");
     expect(await h.drain()).toEqual(["Here is what I'd send."]);
@@ -2571,18 +2575,30 @@ describe("front model", () => {
     });
   });
 
-  it("End, then Start on the thread, opens no session until the old one let the thread go", async () => {
+  it("End settles, and Start on the thread opens capture, only once the server let the thread go", async () => {
     const e = fakeEngine();
-    const first = await harness({ engine: e });
+    const log: string[] = [];
+    const micClosed = deferred<void>();
+    const first = await harness({ engine: e, log, name: "first", close: () => micClosed.promise });
     const link = await e.link(0);
     link.ready();
-    await first.controller.end();
+    const ending = first.controller.end().then(() => log.push("ended"));
     expect(link.ends).toBe(1);
+    const starting = harness({ engine: e, log, name: "second" });
+    micClosed.resolve();
+    // One step past the controller's own close chain, so an End blind to the engine has settled.
+    await micClosed.promise
+      .catch(() => undefined)
+      .then(() => undefined)
+      .then(() => undefined);
+    expect(log).toEqual(["first:open", "first:close"]);
 
-    const second = await harness({ engine: e });
-    expect(second.state().frontModel).toMatchObject({ mode: "on", link: "releasing" });
-    expect(e.links).toHaveLength(1);
+    log.push("released");
     await link.release();
+    await ending;
+    const second = await starting;
+    expect(log).toEqual(["first:open", "first:close", "released", "ended", "second:open"]);
+    expect(second.state().frontModel?.mode).toBe("on");
     expect((await e.link(1)).history).toEqual([]);
   });
 

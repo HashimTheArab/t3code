@@ -190,11 +190,7 @@ export function readAloudLead(markdown: string, phrases: ReadAloudPhrases) {
   };
 }
 
-/**
- * The next unit of streamed plain text after `from`: its end offset and its speakable text, or null
- * while none is complete. A boundary counts once text follows it, or at `final`; like
- * `splitReadAloudText`, the first unit ends at a clause boundary.
- */
+/** The next complete clause after `from` (end offset and speakable text), or null; a boundary counts once text follows it or at `final`. */
 export function nextSpeechClause(
   text: string,
   from: number,

@@ -4,6 +4,7 @@ import {
   type MessageId,
   SPOKEN_HEARD_MAX_CHARS,
   type ThreadId,
+  VOICE_TRACE_MAX_MS,
   type VoiceSessionClientMessage,
   type VoiceSessionEvent,
 } from "@t3tools/contracts";
@@ -27,7 +28,6 @@ import {
 
 const DELEGATE_HOLD_MS = 1_500;
 const FIRST_TEXT_MS = 4_000;
-const TRACE_MAX_MS = 120_000;
 
 /** A front model that answers the user and hands back what should reach the thread's agent. */
 export interface ConversationEngine {
@@ -49,7 +49,7 @@ export interface EngineLink {
 export interface FrontModelState {
   /** `failed` holds capture until Retry front model or Switch to direct relay. */
   readonly mode: "on" | "failed" | "direct";
-  /** `releasing`: an earlier session still holds the thread on the server. */
+  /** `releasing`: the server has not yet let the thread go. */
   readonly link: "releasing" | "connecting" | "ready" | null;
   readonly reply: string | null; // the awaited or last reply's text, for captions
   readonly replying: boolean; // Stop audio applies, even before the first clause or between two
@@ -79,7 +79,6 @@ interface Turn {
   firstDone: boolean; // the first clause left the queue, or none will play
   ended: boolean;
   cut: boolean;
-  delegated: boolean; // one-way, so a later delegate is a duplicate
   held: { readonly text: string | null; capped: boolean; readonly uncap: () => void } | null;
   preview: string | null;
   admitted: boolean;
@@ -95,8 +94,6 @@ export interface FrontModelHost {
   readonly ledger: SpokenSendLedger;
   readonly speech: SpeechQueue;
   readonly translate: MFunctionType | undefined;
-  /** Settles once an earlier conversation's session let the thread go. */
-  readonly previous: Promise<void>;
   view(): ConversationThreadView;
   submit(input: SpokenSubmit, ready: () => boolean): Promise<SpokenSubmitOutcome>;
   ids(): { readonly messageId: MessageId; readonly commandId: CommandId };
@@ -118,13 +115,8 @@ const sameInput = (a: ThreadStateInput | null, b: ThreadStateInput) =>
 function traceMs(at: number | undefined, from: number): number | undefined {
   if (at === undefined) return undefined;
   const ms = Math.round(at - from);
-  return ms >= 0 && ms <= TRACE_MAX_MS ? ms : undefined;
+  return ms >= 0 && ms <= VOICE_TRACE_MAX_MS ? ms : undefined;
 }
-
-export const correctionPhrase = (kind: "unsent" | "uncertain", translate: MFunctionType) =>
-  kind === "unsent"
-    ? translate(msg("That didn't send."))
-    : translate(msg("Not sure that sent; check the screen."));
 
 /**
  * A conversation's engine path: hands each transcript to the front model, speaks its reply, and
@@ -135,7 +127,6 @@ export function createFrontModel(host: FrontModelHost) {
   const translate = host.translate ?? mFallback;
   let mode: FrontModelState["mode"] = "on";
   let link: Link | null = null;
-  let waiting = true; // for the earlier conversation's session
   let turn: Turn | null = null;
   let reply: string | null = null;
   let history: FrontModelHistory = [];
@@ -143,10 +134,13 @@ export function createFrontModel(host: FrontModelHost) {
   let stepping = false;
   let again = false;
 
-  void host.previous.then(() => {
-    waiting = false;
-    host.changed();
-  });
+  // Its reply may have sounded like the message was passed on.
+  const correct = (kind: "unsent" | "uncertain") =>
+    speech.phrase(
+      kind === "unsent"
+        ? translate(msg("That didn't send."))
+        : translate(msg("Not sure that sent; check the screen.")),
+    );
 
   // A released link sends nothing more, so a message queued behind its end is refused here.
   function send(target: Link, message: VoiceSessionClientMessage): Promise<void> {
@@ -206,7 +200,7 @@ export function createFrontModel(host: FrontModelHost) {
       text,
       messageId: host.ids().messageId,
       withheld: reason,
-      origin: "front-model",
+      onFailed: correct,
       submit: () => Promise.resolve({ kind: "unsent", reason }),
     });
   }
@@ -219,8 +213,7 @@ export function createFrontModel(host: FrontModelHost) {
     ledger.send(threadId, {
       text,
       messageId: ids.messageId,
-      origin: "front-model",
-      ...(heard === undefined ? {} : { heard }),
+      onFailed: correct,
       submit: (ready) =>
         host.submit(
           { threadId, text, ...ids, ...(heard === undefined ? {} : { spokenHeard: heard }) },
@@ -372,16 +365,15 @@ export function createFrontModel(host: FrontModelHost) {
         entry.ended = true;
         queueClauses(entry, true);
         // What it said may have sounded like an acknowledgement.
-        if (event.problem !== undefined && !entry.delegated)
-          addRow(entry.transcript, { kind: "front-model" });
+        if (event.problem !== undefined) addRow(entry.transcript, { kind: "front-model" });
         break;
       case "delegate": {
-        if (entry === null || entry.delegated) {
+        // The server forwards one per utterance; the client accepts only the awaited one.
+        if (entry === null) {
           refuse(event);
           break;
         }
         entry.stopFirstText();
-        entry.delegated = true;
         const held: NonNullable<Turn["held"]> = {
           text: event.mode === "rewrite" ? event.text : null,
           capped: false,
@@ -434,14 +426,13 @@ export function createFrontModel(host: FrontModelHost) {
       },
     );
     entry.stopFirstText = host.timer(FIRST_TEXT_MS, () => {
-      if (turn === entry && entry.firstDelta === undefined && !entry.ended && !entry.delegated)
-        fail();
+      if (turn === entry && entry.firstDelta === undefined && !entry.ended) fail();
       host.changed();
     });
   }
 
   function stepOnce() {
-    if (link === null && mode === "on" && !waiting && (turn !== null || host.capturing())) open();
+    if (link === null && mode === "on" && (turn !== null || host.capturing())) open();
     const live = link;
     if (live?.status === "ready") {
       pushContext(live);
@@ -457,7 +448,7 @@ export function createFrontModel(host: FrontModelHost) {
     state(): FrontModelState {
       return {
         mode,
-        link: waiting && mode === "on" ? "releasing" : (link?.status ?? null),
+        link: link?.status ?? null,
         reply,
         replying: turn !== null && turn.link !== null && !turn.cut,
         preview:
@@ -508,7 +499,6 @@ export function createFrontModel(host: FrontModelHost) {
         firstDone: false,
         ended: false,
         cut: false,
-        delegated: false,
         held: null,
         preview: null,
         admitted: false,
@@ -555,7 +545,7 @@ export function createFrontModel(host: FrontModelHost) {
       if (turn !== null) cut(turn, null, true);
       mode = "direct";
       const last = link;
-      if (last === null) return host.previous;
+      if (last === null) return Promise.resolve();
       release(last);
       return last.session.done.catch(() => undefined);
     },
