@@ -40,7 +40,12 @@ import {
   SPEECH_MODELS,
   type SpeechModel,
 } from "./model.ts";
-import { createEndpointer, type EndpointerEvent, VAD_FRAME_SAMPLES } from "./endpointer.ts";
+import {
+  createEndpointer,
+  type EndpointerEvent,
+  TURN_VERDICT_MS,
+  VAD_FRAME_SAMPLES,
+} from "./endpointer.ts";
 import {
   listNativeSpeechGpuDevices,
   loadNativeSpeechModel,
@@ -221,8 +226,8 @@ const UNLOAD_MILLISECONDS: Record<Exclude<SpeechModelUnloadTimeout, "never">, nu
 // A VAD request that misses its deadline kills the worker, so a late reply can never reach another stream.
 const VAD_LOAD_DEADLINE = "5 seconds";
 const VAD_CALL_DEADLINE = "2 seconds";
-// A verdict after the 22nd silent frame can no longer extend the pause.
-const TURN_PREDICT_DEADLINE = "1 second";
+// A bound stream scores no frame while its ask is out, so the ask may not outlast the silence rule.
+const TURN_PREDICT_DEADLINE = Duration.millis(TURN_VERDICT_MS);
 const TURN_RETRY_MILLISECONDS = 10 * 60_000;
 // A second recording waits this long for the single slot before it is refused as busy.
 const SLOT_WAIT_MILLISECONDS = 2_000;
@@ -1208,8 +1213,10 @@ const make = Effect.gen(function* () {
           if (event.type === "no-speech") cutoff = 0;
         }
         const held = endpointer.held;
-        if (held !== undefined && !transcribe && prefetch?.end !== held) {
-          prefetch = { end: held, fiber: yield* Effect.forkIn(after(prefetch, held), streamScope) };
+        // A hold prefetches only once no prefetch runs, so at most one discarded one leads the final.
+        const idle = prefetch === undefined || prefetch.fiber.pollUnsafe() !== undefined;
+        if (held !== undefined && !transcribe && prefetch?.end !== held && idle) {
+          prefetch = { end: held, fiber: yield* Effect.forkIn(transcribeRange(held), streamScope) };
         }
         if (!provisional) yield* judge(byteLength / 4).pipe(Effect.forkIn(streamScope));
         return events;

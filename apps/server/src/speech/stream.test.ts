@@ -5,6 +5,7 @@ import { it } from "@effect/vitest";
 import { beforeEach, expect, type Mock, vi } from "vite-plus/test";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as PlatformError from "effect/PlatformError";
@@ -1835,4 +1836,66 @@ it.live("aborts a held prefetch the final endpoint joined before releasing the s
       expect(native.transcribe).toHaveBeenCalledOnce();
     }),
   ),
+);
+
+it.live(
+  "a hold that begins while a prefetch runs queues none, so one discarded prefetch leads",
+  () =>
+    withRoute((route) =>
+      Effect.gen(function* () {
+        const first = route.gate();
+        native.transcribe.mockImplementation(async (pcm) => cutShort(pcm));
+        native.transcribe.mockImplementationOnce(async (pcm) => {
+          await first.promise;
+          return cutShort(pcm);
+        });
+        const { a } = yield* boundWithTurn(route);
+        const held = [pauseChunk, pauseChunk, pauseChunk, resumed];
+        for (const chunk of [...held, ...held, tail]) a.socket.send(chunk);
+        yield* answer(0, 1, 0.9);
+        yield* answer(0, 2, 0.9);
+        const seen: SpeechStreamEvent[] = [];
+        while (seen.length < 2) {
+          const event = yield* wait(a.next());
+          if (event.type === "endpoint") seen.push(event);
+        }
+        expect(seen).toEqual([
+          provisionalCut,
+          { ...provisionalCut, endSample: 33 * 512 + 3200, voicedMs: 24 * 32 },
+        ]);
+        first.resolve();
+        yield* answer(0, 3, 0.6);
+        const end = 46 * 512 + 3200;
+        expect(yield* streamUntilFinished(a, [])).toEqual([
+          { type: "endpoint", endSample: end, voicedMs: 28 * 32 },
+          { type: "finished", text: "utterance", turn: "started" },
+        ]);
+        expect(transcribed().map(({ pcm }) => pcm.length)).toEqual([endSample, end]);
+      }),
+    ),
+);
+
+it.effect("a stalled Smart Turn ask on a bound stream ends the pause by the 22-frame rule", () =>
+  Effect.gen(function* () {
+    loadTurn.mockImplementation(async () => fakeTurn());
+    const speechService = yield* SpeechService.SpeechService;
+    const stream = yield* speechService.startEndpointingStream(
+      DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+      undefined,
+      true,
+    );
+    yield* wait(journal.seen("turn-loaded:0"));
+    expect(yield* stream!.feed(new Uint8Array(speech.buffer))).toEqual([
+      { type: "speech-start", startSample: 0 },
+    ]);
+    // All 22 silent frames are already here; only the ask at the sixth can hold them back.
+    const feeding = yield* stream!
+      .feed(new Uint8Array(samples(22 * 512, 0).buffer))
+      .pipe(Effect.forkChild);
+    yield* wait(journal.seen("turn-asked:0:1"));
+    yield* TestClock.adjust("511 millis");
+    expect(feeding.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust("1 millis");
+    expect(yield* Fiber.join(feeding)).toEqual([finalCut]);
+  }).pipe(Effect.scoped, Effect.provide(speechLayer.pipe(Layer.provide(NodeServices.layer)))),
 );

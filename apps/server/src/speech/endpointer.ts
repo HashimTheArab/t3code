@@ -16,6 +16,8 @@ const HANGOVER_FRAMES = 22;
 // Smart Turn trained on 200 ms of trailing silence; an unfinished thought may hold the pause to ~2 s.
 const TURN_ASK_FRAMES = 6;
 const UNFINISHED_HANGOVER_FRAMES = 62;
+/** Silence between the ask and the 22-frame rule ending the pause; a later verdict changes nothing. */
+export const TURN_VERDICT_MS = (HANGOVER_FRAMES - TURN_ASK_FRAMES) * FRAME_MS;
 // A finished verdict ends the pause provisionally at 288 ms, then holds it as long again.
 const PROVISIONAL_FRAMES = 9;
 const HOLD_FRAMES = 9;
