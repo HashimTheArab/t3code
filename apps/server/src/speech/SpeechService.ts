@@ -645,14 +645,24 @@ const make = Effect.gen(function* () {
   const listVoice = Effect.fn("SpeechService.listVoice")(function* (voice: SpeechVoice) {
     const verified = yield* Effect.forEach(voice.files, isVerified, { concurrency: "unbounded" });
     const operation = downloading?.modelId === voice.id ? downloading : undefined;
+    const ready = verified.every(Boolean);
+    // Files a stopped download kept, so the set can be removed without finishing it.
+    const held = voice.files.reduce(
+      (sum, file, index) => sum + (verified[index] ? file.size : 0),
+      0,
+    );
     return {
       id: voice.id,
       name: voice.name,
       description: voice.description,
       languages: voice.languages,
       license: voice.license,
-      state: modelState(operation, verified.every(Boolean)),
-      ...(operation ? { downloaded: operation.downloaded } : {}),
+      state: modelState(operation, ready),
+      ...(operation
+        ? { downloaded: operation.downloaded }
+        : !ready && held > 0
+          ? { downloaded: held }
+          : {}),
       files: voice.files.map((file) => ({ name: file.path, size: file.size, sha256: file.sha256 })),
     } satisfies EnvironmentSpeechVoice;
   });

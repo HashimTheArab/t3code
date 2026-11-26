@@ -1026,13 +1026,14 @@ describe("Phonon", () => {
       connectionId: "phonon",
     }),
   };
-  const listing = (state: "downloadable" | "installed") => ({
+  const listing = (state: "downloadable" | "installed", downloaded?: number) => ({
     id: PHONON_VOICE.id,
     name: PHONON_VOICE.name,
     description: PHONON_VOICE.description,
     languages: ["en"],
     license: "Apache-2.0",
     state,
+    ...(downloaded === undefined ? {} : { downloaded }),
     files: PHONON_VOICE.files.map(({ path, size, sha256 }) => ({ name: path, size, sha256 })),
   });
   // A host without native speech still downloads and serves the voice.
@@ -1042,8 +1043,9 @@ describe("Phonon", () => {
   } satisfies EnvironmentSpeechStatus;
 
   // The source environment's voice routes; the test settles its download and serves its files.
-  function source(options: { voices?: boolean; installs?: boolean } = {}) {
+  function source(options: { voices?: boolean; installs?: boolean; held?: number } = {}) {
     let state: "downloadable" | "installed" = "downloadable";
+    let held = options.held;
     const download = deferred<void>();
     const requests: Array<{ path: string; body?: unknown }> = [];
     const fetch = globalThis.fetch;
@@ -1055,14 +1057,18 @@ describe("Phonon", () => {
           : await new Response(init?.body).text();
       requests.push({ path: url.pathname, ...(body ? { body: JSON.parse(body) } : {}) });
       if (url.pathname === "/api/voice/status") return Response.json(status);
-      const voices = options.voices === false ? {} : { voices: [listing(state)] };
+      if (url.pathname === "/api/voice/models/remove") held = undefined;
+      const voices = options.voices === false ? {} : { voices: [listing(state, held)] };
       if (url.pathname === "/api/voice/models") return Response.json({ models: [], ...voices });
       if (url.pathname === "/api/voice/models/download") {
         await download.promise;
         if (options.installs !== false) state = "installed";
         return Response.json({ models: [], voices: [listing(state)], cancelled: false });
       }
-      if (url.pathname === "/api/voice/models/cancel")
+      if (
+        url.pathname === "/api/voice/models/cancel" ||
+        url.pathname === "/api/voice/models/remove"
+      )
         return Response.json({ models: [], ...voices });
       if (url.pathname.startsWith("/api/voice/models/files/")) {
         return new Response(new ReadableStream({ start() {} })); // a transfer that never ends
@@ -1161,6 +1167,20 @@ describe("Phonon", () => {
       .element(screen.getByText("62 MB. Studio downloads it, then this device keeps a copy."))
       .toBeVisible();
     expect(network.paths().some((path) => path.startsWith("/api/voice/models/files/"))).toBe(false);
+  });
+
+  it("removes the files a stopped download kept on Studio without finishing it", async () => {
+    using resources = new DisposableStack();
+    using network = source({ held: PHONON_VOICE.files[0]!.size });
+    await using screen = await renderPanel(resources);
+    await userEvent.click(screen.getByRole("button", { name: "Remove from Studio" }));
+    await expect
+      .element(screen.getByRole("button", { name: "Remove from Studio" }))
+      .not.toBeInTheDocument();
+    expect(network.requests).toContainEqual({
+      path: "/api/voice/models/remove",
+      body: { modelId: PHONON_VOICE.id },
+    });
   });
 
   it("keeps a device copy removable when the source lists no voices", async () => {

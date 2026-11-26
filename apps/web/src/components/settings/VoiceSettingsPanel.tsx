@@ -1426,6 +1426,9 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
   const label = environment?.label ?? connection?.label ?? gt("the environment");
   const size = formatSize(PHONON_BYTES);
   const onEnvironment = release?.state === "installed";
+  // A stopped download keeps its verified files, which Remove frees without finishing it.
+  const removableFromEnvironment =
+    onEnvironment || (listed?.state === "downloadable" && (listed.downloaded ?? 0) > 0);
 
   const download = async () => {
     if (prepared === null || release === undefined) return;
@@ -1565,7 +1568,7 @@ function PhononRow(props: { readonly environmentId: EnvironmentId | null }) {
                   {gt("Remove", { $context: "delete the local voice from this device" })}
                 </Button>
               ) : null}
-              {onEnvironment && catalog.canManage && prepared !== null ? (
+              {removableFromEnvironment && catalog.canManage && prepared !== null ? (
                 <Button
                   type="button"
                   variant="ghost"

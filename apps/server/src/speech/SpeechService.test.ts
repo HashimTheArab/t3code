@@ -1524,9 +1524,14 @@ describe("voices", () => {
             : { _tag: "Failure", failure: { _tag: "SpeechOperationError" } },
         );
         expect(yield* modelFiles).toEqual([first.filename, `${first.filename}.verified`]);
-        expect(yield* listedVoice(speech)).toMatchObject({ state: "downloadable" });
+        // Listed as held, so a client can offer Remove without finishing the download.
+        expect(yield* listedVoice(speech)).toMatchObject({
+          state: "downloadable",
+          downloaded: first.size,
+        });
         yield* speech.removeModel(voice.id);
         expect(yield* modelFiles).toEqual([]);
+        expect(yield* listedVoice(speech)).not.toHaveProperty("downloaded");
       }).pipe(Effect.provide(voiceLayer(hub)));
     },
   );
