@@ -5,12 +5,24 @@ export const TOKEN_PREFIX =
 export const JWT = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/gu;
 export const CREDENTIAL_URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@]+@\S+/giu;
 
+/** Every match of `pattern`, overlapping ones too: one key's value can swallow the next key. */
+function matchSpans(text: string, pattern: RegExp): Array<[number, number]> {
+  const search = new RegExp(
+    pattern.source,
+    pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`,
+  );
+  const spans: Array<[number, number]> = [];
+  for (let match = search.exec(text); match !== null; match = search.exec(text)) {
+    spans.push([match.index, match.index + match[0].length]);
+    search.lastIndex = match.index + 1;
+  }
+  return spans;
+}
+
 /** Replaces the union of what the patterns match, so overlaps redact whole. */
 export const redactAll = (text: string, patterns: ReadonlyArray<RegExp>) => {
   const spans = patterns
-    .flatMap((pattern) =>
-      Array.from(text.matchAll(pattern), (match) => [match.index, match.index + match[0].length]),
-    )
+    .flatMap((pattern) => matchSpans(text, pattern))
     .sort(([a = 0], [b = 0]) => a - b);
   let result = "";
   let at = 0;

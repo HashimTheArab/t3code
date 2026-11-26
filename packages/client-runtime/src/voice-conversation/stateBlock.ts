@@ -1,4 +1,7 @@
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import type {
+  OrchestrationV2PendingRuntimeRequestSummary,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { isOrchestrationV2HeldRun } from "@t3tools/shared/orchestrationV2Timeline";
 import {
@@ -24,6 +27,8 @@ export const STATE_BLOCK_MAX_CHARS = 8_000;
 export interface ThreadStateInput {
   readonly projection: OrchestrationV2ThreadProjection;
   readonly requests: PendingRequestKinds;
+  /** The thread shell's `pendingRuntimeRequest`: the server's word on whether a card still asks. */
+  readonly pendingRequest: OrchestrationV2PendingRuntimeRequestSummary | null;
   readonly now: number; // epoch ms, so elapsed time is as of the build
   readonly projectTerms?: ReadonlyArray<string> | undefined;
 }
@@ -59,13 +64,19 @@ const SEND_MARKER = /<\s*\/?\s*send\s*\/?\s*>?/giu;
 // What a cut can leave of a marker; the next text could complete it.
 const PARTIAL_MARKER = /<\s*\/?\s*(?:s(?:e(?:n)?)?)?\s*$/iu;
 const HEX_RUN = /(?<![A-Za-z0-9])[0-9a-f]{32,}(?![A-Za-z0-9])/giu;
-// A value after a credential-looking key: quoted, past escaped quotes and to the end of the text
-// when the quote never closes, else up to whitespace. `=>` and `==` are code, not assignments.
+// A value after a credential-looking key, which may sit in quotes or inline code, on the same
+// line or after a line break: quoted, past escaped quotes and to the end of the text when the
+// quote never closes, else up to whitespace. `=>` and `==` are code, not assignments.
 const SECRET_PAIR = new RegExp(
-  String.raw`(?<=(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)["']?[ \t]*(?:[:=](?![=>])))[ \t]*(?:"(?:[^"\\]|\\[\s\S])*\\?(?:"|$)|'(?:[^'\\]|\\[\s\S])*\\?(?:'|$)|[^\s"'\x60,;]+)`,
+  String.raw`(?<=(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)["'\x60]?[ \t]*(?:[:=](?![=>])))[ \t]*(?:\r?\n[ \t]*){0,2}(?:"(?:[^"\\]|\\[\s\S])*\\?(?:"|$)|'(?:[^'\\]|\\[\s\S])*\\?(?:'|$)|\x60[^\x60]*(?:\x60|$)|[^\s"'\x60,;]+)`,
   "giu",
 );
-const BEARER = /(?<=\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/giu;
+// Basic credentials are short base64, so only an Authorization header marks them.
+const AUTH_SCHEME =
+  /(?<=\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}|(?<=\bauthorization["'\x60]?[ \t]*[:=][ \t]*["']?[ \t]*basic[ \t]+)[A-Za-z0-9+/=]{4,}/giu;
+// `user:pass@host` without a scheme; the host needs a dot or port, so `npm:react@latest` stays.
+const USER_PASS_HOST =
+  /(?<![\w.%+-])[\w.%+-]+:[^\s/@:'"\x60]+(?=@[A-Za-z][\w-]*(?:(?:\.[\w-]+)+|:\d))/gu;
 const LONG_RUN = /[A-Za-z0-9+/_=-]{32,}/gu;
 const WORD = /[A-Z]+(?![a-z])|[A-Z]?[a-z]+/gu;
 
@@ -92,10 +103,15 @@ const stripMarkers = (text: string) => {
 };
 
 const redact = (text: string) =>
-  redactAll(text, [CREDENTIAL_URL, TOKEN_PREFIX, JWT, HEX_RUN, SECRET_PAIR, BEARER]).replaceAll(
-    LONG_RUN,
-    (run) => (looksEncoded(run) ? REDACTED : run),
-  );
+  redactAll(text, [
+    CREDENTIAL_URL,
+    USER_PASS_HOST,
+    TOKEN_PREFIX,
+    JWT,
+    HEX_RUN,
+    SECRET_PAIR,
+    AUTH_SCHEME,
+  ]).replaceAll(LONG_RUN, (run) => (looksEncoded(run) ? REDACTED : run));
 
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff;
 
@@ -162,7 +178,10 @@ function statusLine(run: Run | null, active: boolean, now: number): string {
 }
 /* oxlint-enable t3code/no-untranslated-copy */
 
-/** The latest completed run's answers, newest reply first into the budget, shown oldest first. */
+/**
+ * The latest completed run's answers, newest reply first into the budget, shown oldest first and
+ * redacted once more together, since a key can end one reply and its value start the next.
+ */
 function lastAnswer(projection: OrchestrationV2ThreadProjection) {
   const completed = projection.runs
     .filter((run) => run.status === "completed")
@@ -188,7 +207,7 @@ function lastAnswer(projection: OrchestrationV2ThreadProjection) {
         break;
       }
     }
-    return { body: parts.join("\n\n"), cut };
+    return { runId: run.id, body: redact(parts.join("\n\n")), cut };
   }
   return null;
 }
@@ -278,15 +297,26 @@ export function buildThreadStateBlock(input: ThreadStateInput): string {
   const queued = getUserQueuedThreadRuns(projection).length;
   if (queued > 0) head.push(`Queued messages: ${queued}.`);
   // A link card waits on the user but not the agent, so it is outside the voice request gate.
-  const linkPending = projection.turnItems.some(
-    (item) => item.type === "link_request" && item.linkStatus === "pending",
-  );
+  // The shell names a card by its turn item id.
+  const card: string | null =
+    input.pendingRequest?.userOnly === true ? input.pendingRequest.id : null;
+  const linkPending =
+    card !== null &&
+    projection.visibleTurnItems.some(
+      ({ item, visibility, sourceThreadId }) =>
+        visibility === "local" &&
+        sourceThreadId === projection.thread.id &&
+        item.type === "link_request" &&
+        item.id === card,
+    );
   if (requests.onScreen || linkPending) head.push(`Pending: ${requestAnnouncement(null)}`);
   if (requests.secret) head.push("Pending: A secret request is pending.");
 
   const answer = lastAnswer(projection);
   if (answer !== null) {
-    head.push("Last answer:", ...fenced("last-answer", [answer.body]));
+    // An answer from before the current run never says how the current one went.
+    const label = answer.runId === run?.id ? "Last answer:" : "Last answer (from an earlier run):";
+    head.push(label, ...fenced("last-answer", [answer.body]));
     if (answer.cut) head.push("Last answer shortened; the full text is on screen.");
   }
 
