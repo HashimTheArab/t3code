@@ -201,8 +201,37 @@ export const EnvironmentSpeechModel = Schema.Struct({
 });
 export type EnvironmentSpeechModel = typeof EnvironmentSpeechModel.Type;
 
+export const SpeechFileSha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+export type SpeechFileSha256 = typeof SpeechFileSha256.Type;
+
+/** `name` is the file's path in the upstream repository; `sha256` addresses it on the voice file route. */
+export const EnvironmentSpeechVoiceFile = Schema.Struct({
+  name: Schema.String,
+  size: Schema.Finite,
+  sha256: SpeechFileSha256,
+});
+export type EnvironmentSpeechVoiceFile = typeof EnvironmentSpeechVoiceFile.Type;
+
+/** A voice the client synthesizes itself from files the environment downloads and serves. */
+export const EnvironmentSpeechVoice = Schema.Struct({
+  id: SpeechModelId,
+  name: Schema.String,
+  description: Schema.String,
+  size: Schema.Finite,
+  languages: Schema.Array(Schema.String),
+  /** SPDX id of the weights; the licence text is one of `files`. */
+  license: Schema.String,
+  state: EnvironmentSpeechModelState,
+  /** Bytes held: progress while downloading, else the verified part of an incomplete set. */
+  downloaded: Schema.optionalKey(Schema.Finite),
+  files: Schema.Array(EnvironmentSpeechVoiceFile),
+});
+export type EnvironmentSpeechVoice = typeof EnvironmentSpeechVoice.Type;
+
 export const EnvironmentSpeechModels = Schema.Struct({
   models: Schema.Array(EnvironmentSpeechModel),
+  // Older environments list no voices.
+  voices: Schema.optionalKey(Schema.Array(EnvironmentSpeechVoice)),
 });
 export type EnvironmentSpeechModels = typeof EnvironmentSpeechModels.Type;
 

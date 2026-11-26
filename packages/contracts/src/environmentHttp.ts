@@ -70,6 +70,7 @@ import {
   EnvironmentSpeechPostProcessingResult,
   EnvironmentSpeechStatus,
   EnvironmentSpeechTranscriptionResult,
+  SpeechFileSha256,
 } from "./speech.ts";
 import { PeerLinkClientPairingCredential, PeerLinkClientPairingRequest } from "./peerLink.ts";
 import { SecretReference } from "./secretReference.ts";
@@ -273,7 +274,10 @@ export class EnvironmentInternalError extends Schema.TaggedError<EnvironmentInte
   }
 }
 
-export const EnvironmentResourceNotFoundReason = Schema.Literals(["thread_not_found"]);
+export const EnvironmentResourceNotFoundReason = Schema.Literals([
+  "thread_not_found",
+  "voice_file_not_found",
+]);
 export type EnvironmentResourceNotFoundReason = typeof EnvironmentResourceNotFoundReason.Type;
 
 export class EnvironmentResourceNotFoundError extends Schema.TaggedError<EnvironmentResourceNotFoundError>()(
@@ -916,6 +920,21 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
       query: { benchmarks: Schema.optionalKey(Schema.Literal("1")) },
       success: EnvironmentSpeechModels,
       error: [...EnvironmentScopedOperationErrors, EnvironmentRequestInvalidError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    // Content-addressed: the URL, the ETag and the body's SHA-256 are the same value.
+    HttpApiEndpoint.get("voiceFile", "/api/voice/models/files/:sha256", {
+      headers: Schema.Struct({
+        ...OptionalBearerHeaders.fields,
+        "if-none-match": Schema.optionalKey(Schema.String),
+      }),
+      params: Schema.Struct({ sha256: SpeechFileSha256 }),
+      success: [
+        HttpApiSchema.StreamUint8Array({ contentType: "application/octet-stream" }),
+        HttpApiSchema.Empty(304),
+      ],
+      error: [...EnvironmentScopedOperationErrors, EnvironmentResourceNotFoundError],
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

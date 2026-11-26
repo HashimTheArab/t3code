@@ -6,6 +6,7 @@ import {
   effectiveSpeechLanguage,
   getSpeechModel,
   SPEECH_MODELS,
+  SPEECH_VOICES,
 } from "./model.ts";
 
 it("offers the full eligible catalog through one canonical registry", () => {
@@ -13,6 +14,11 @@ it("offers the full eligible catalog through one canonical registry", () => {
   expect(ids).toEqual(new Set(catalog.models.map((model) => model.id)));
   expect(ids.size).toBe(SPEECH_MODELS.length);
   expect(new Set(SPEECH_MODELS.map((model) => model.filename)).size).toBe(SPEECH_MODELS.length);
+  // Voice files share the models folder, and the file route finds them by digest.
+  const voiceFiles = SPEECH_VOICES.flatMap((voice) => voice.files);
+  const files = [...SPEECH_MODELS, ...voiceFiles];
+  expect(new Set(files.map((file) => file.filename)).size).toBe(files.length);
+  expect(new Set(voiceFiles.map((file) => file.sha256)).size).toBe(voiceFiles.length);
   expect(getSpeechModel(DEFAULT_SPEECH_MODEL_ID)).toBeDefined();
   for (const id of ["parakeet-ultra", "orukeet", "granite-speech-5.0-470m-turboctc"]) {
     expect(getSpeechModel(`handy-computer/${id}-gguf`)).toBeDefined();

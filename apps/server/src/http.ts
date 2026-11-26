@@ -674,7 +674,7 @@ const openStaticFile = Effect.fn("openStaticFile")(function* (filePath: string) 
   return info.type === "File" ? { file, info } : null;
 });
 
-const streamStaticFile = (file: FileSystem.File, size: bigint) =>
+export const streamStaticFile = (file: FileSystem.File, size: bigint) =>
   Stream.unfold(
     0n,
     Effect.fnUntraced(function* (offset: bigint) {

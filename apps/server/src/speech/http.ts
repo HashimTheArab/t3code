@@ -19,14 +19,17 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import {
   annotateEnvironmentRequest,
   failEnvironmentInternal,
   failEnvironmentInvalidRequest,
+  failEnvironmentNotFound,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import { streamStaticFile } from "../http.ts";
 import * as SpeechPostProcessing from "./postProcessing.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as SpeechService from "./SpeechService.ts";
@@ -167,6 +170,31 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
           return yield* speech
             .models(args.query.benchmarks === "1")
             .pipe(mapSpeechError, Effect.flatMap(withoutHostPaths));
+        }),
+      )
+      .handle(
+        "voiceFile",
+        Effect.fn("environment.voice.voiceFile")(function* (args) {
+          yield* guard(args.endpoint.name);
+          const { sha256 } = args.params;
+          // Opened in the request scope, which closes it after the body, a 304 or an error.
+          const opened = yield* speech.voiceFile(sha256);
+          if (!opened) return yield* failEnvironmentNotFound("voice_file_not_found");
+          const headers = {
+            etag: `"${sha256}"`,
+            // Revalidates for free through the ETag; no-transform keeps compression off the body.
+            "cache-control": "private, no-cache, no-transform",
+          };
+          const unchanged = args.headers["if-none-match"]?.split(",").some((value) => {
+            const candidate = value.trim();
+            return candidate === "*" || candidate.replace(/^W\//i, "") === headers.etag;
+          });
+          if (unchanged) return HttpServerResponse.empty({ status: 304, headers });
+          return HttpServerResponse.stream(streamStaticFile(opened.file, BigInt(opened.size)), {
+            contentType: "application/octet-stream",
+            contentLength: opened.size,
+            headers: { ...headers, "x-content-type-options": "nosniff" },
+          });
         }),
       )
       .handle(
