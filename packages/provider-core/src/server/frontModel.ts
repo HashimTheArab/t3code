@@ -23,6 +23,8 @@ export class FrontModelError extends Schema.TaggedError<FrontModelError>()("Fron
 // What a front-model CLI needs to start, sign in and reach the network. Nothing here configures it.
 const FRONT_MODEL_PROCESS_VARIABLES = [
   "PATH",
+  // Travels with PATH, or a same-named `mise x` wrapper resolves itself and loops (os-jank.ts).
+  "__MISE_DIFF",
   "HOME",
   "USER",
   "LOGNAME",
