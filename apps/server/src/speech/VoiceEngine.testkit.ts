@@ -1,5 +1,5 @@
 import type { FrontModelHistory, ThreadId } from "@t3tools/contracts";
-import type * as Cause from "effect/Cause";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -20,8 +20,10 @@ export interface FakeVoiceEngineOptions {
   /** Each gate stalls that call until the test completes it. */
   readonly openGate?: Deferred.Deferred<void>;
   readonly closeGate?: Deferred.Deferred<void>;
+  readonly contextGate?: Deferred.Deferred<void>;
   readonly failOpen?: boolean;
-  readonly failTurn?: boolean;
+  readonly failTurn?: "error" | "defect";
+  readonly failClose?: boolean;
 }
 
 /** A scripted engine at the vendor boundary: the test emits its events and reads its calls. */
@@ -51,15 +53,24 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
       yield* Effect.addFinalizer(() =>
         Queue.offer(calls, { type: "close" }).pipe(
           Effect.andThen(options.closeGate ? Deferred.await(options.closeGate) : Effect.void),
+          Effect.andThen(options.failClose ? Effect.die("scripted close failure") : Effect.void),
         ),
       );
       return {
         turn: (input) =>
           Queue.offer(calls, { type: "turn", ...input }).pipe(
-            Effect.andThen(options.failTurn ? Effect.fail(fail("turn")) : Effect.void),
+            Effect.andThen(
+              options.failTurn === "error"
+                ? Effect.fail(fail("turn"))
+                : options.failTurn === "defect"
+                  ? Effect.die("scripted turn defect")
+                  : Effect.void,
+            ),
           ),
         context: (stateBlock) =>
-          Queue.offer(calls, { type: "context", stateBlock }).pipe(Effect.asVoid),
+          Queue.offer(calls, { type: "context", stateBlock }).pipe(
+            Effect.andThen(options.contextGate ? Deferred.await(options.contextGate) : Effect.void),
+          ),
         interrupt: (input) =>
           Queue.offer(calls, { type: "interrupt", ...input }).pipe(Effect.asVoid),
         events: Stream.fromQueue(events),
@@ -83,6 +94,11 @@ export const makeFakeVoiceEngine = Effect.fn("test.makeFakeVoiceEngine")(functio
       ),
     /** Ends that session's events, as an engine that hung up. */
     hangUp: session.pipe(Effect.flatMap(Queue.end), Effect.asVoid),
+    /** Kills that session's events with a defect, as an adapter that threw. */
+    crash: session.pipe(
+      Effect.flatMap((queue) => Queue.failCause(queue, Cause.die("scripted events defect"))),
+      Effect.asVoid,
+    ),
   };
 });
 

@@ -37,7 +37,10 @@ export interface VoiceEngineSession {
     readonly transcript: string;
   }) => Effect.Effect<void, VoiceEngineError>;
   readonly context: (stateBlock: string) => Effect.Effect<void>;
-  /** The last reply was cut after `heardChars`; it always arrives before the next turn. */
+  /**
+   * The last reply was cut after `heardChars`; it always arrives before the next turn, and the
+   * session drops the rest of that reply.
+   */
   readonly interrupt: (input: {
     readonly replyId: string;
     readonly heardChars: number;

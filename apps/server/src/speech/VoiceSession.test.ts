@@ -49,9 +49,12 @@ const openSession = Effect.fn("test.openSession")(function* (
     readonly principal?: AuthSessionId;
     readonly thread?: string;
     readonly engine?: string;
+    /** Stops taking events after `ready` until completed. */
+    readonly stall?: Deferred.Deferred<void>;
   } = {},
 ) {
   const principal = options.principal ?? alice;
+  const stall = options.stall;
   const events = yield* Queue.unbounded<VoiceSessionEvent>();
   const fiber = yield* service
     .open(principal, {
@@ -60,7 +63,11 @@ const openSession = Effect.fn("test.openSession")(function* (
       history,
     })
     .pipe(
-      Stream.runForEach((event) => Queue.offer(events, event)),
+      Stream.runForEach((event) =>
+        Queue.offer(events, event).pipe(
+          Effect.andThen(stall && event.type === "ready" ? Deferred.await(stall) : Effect.void),
+        ),
+      ),
       Effect.forkScoped,
     );
   // A refused start fails the stream before `ready`.
@@ -144,44 +151,65 @@ it.effect("utterance ids are single-use, and only the replying turn's delegate i
     yield* session.send({ type: "utterance", utteranceId: "B", transcript: "and lint it" });
     yield* fake.emit(verbatim("dA2", "A"), verbatim("dB2", "B"), end("rB", "B"));
     assert.deepStrictEqual(yield* takeN(session.events, 2), [verbatim("dB2", "B"), end("rB", "B")]);
-    assert.strictEqual(
-      yield* session.refused({ type: "utterance", utteranceId: "B", transcript: "and lint it" }),
-      "utterance-claimed",
-    );
+    // A claim outlives the turns after it: replaying A after B is still refused.
+    for (const utteranceId of ["B", "A"]) {
+      assert.strictEqual(
+        yield* session.refused({ type: "utterance", utteranceId, transcript: "again" }),
+        "utterance-claimed",
+      );
+    }
+    yield* fake.emit(verbatim("dA3", "A"));
+    yield* session.send({ type: "utterance", utteranceId: "C", transcript: "thanks" });
+    yield* fake.emit(verbatim("dC", "C"), end("rC", "C"));
+    assert.deepStrictEqual(yield* takeN(session.events, 2), [verbatim("dC", "C"), end("rC", "C")]);
   }).pipe(Effect.scoped),
 );
 
-it.effect("a turn is busy until its reply ends, and an interrupt names the latest reply", () =>
-  Effect.gen(function* () {
-    const fake = yield* makeFakeVoiceEngine();
-    const session = yield* openSession(yield* serviceWith(fake.engine));
-    yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "status" });
-    yield* fake.emit(delta("r1", "u1", "Two tests fail."));
-    yield* session.next;
-    assert.strictEqual(
-      yield* session.refused({ type: "utterance", utteranceId: "u2", transcript: "which ones" }),
-      "turn-busy",
-    );
+it.effect(
+  "a turn is busy until its reply ends or is cut, and an interrupt names the latest reply",
+  () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeVoiceEngine();
+      const session = yield* openSession(yield* serviceWith(fake.engine));
+      yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "status" });
+      yield* fake.emit(delta("r1", "u1", "Two tests fail."));
+      yield* session.next;
+      assert.strictEqual(
+        yield* session.refused({ type: "utterance", utteranceId: "u2", transcript: "which ones" }),
+        "turn-busy",
+      );
 
-    // A cut after reply.end still reaches the engine, before the next turn.
-    yield* fake.emit(end("r1", "u1"));
-    yield* session.next;
-    yield* session.send({ type: "interrupt", replyId: "r1", heardChars: 4 });
-    yield* session.send({ type: "utterance", utteranceId: "u3", transcript: "which ones" });
-    assert.strictEqual(
-      yield* session.refused({ type: "interrupt", replyId: "r1", heardChars: 0 }),
-      "not-current",
-    );
-    yield* fake.emit(delta("r3", "u3", "The parser"));
-    yield* session.next;
-    yield* session.send({ type: "interrupt", replyId: "r3", heardChars: 2 });
-    assert.deepStrictEqual((yield* takeCalls(fake.calls, 5)).slice(1), [
-      { type: "turn", utteranceId: "u1", transcript: "status" },
-      { type: "interrupt", replyId: "r1", heardChars: 4 },
-      { type: "turn", utteranceId: "u3", transcript: "which ones" },
-      { type: "interrupt", replyId: "r3", heardChars: 2 },
-    ]);
-  }).pipe(Effect.scoped),
+      // A cut after reply.end still reaches the engine, before the next turn; a busy refusal
+      // leaves its id unclaimed.
+      yield* fake.emit(end("r1", "u1"));
+      yield* session.next;
+      yield* session.send({ type: "interrupt", replyId: "r1", heardChars: 4 });
+      yield* session.send({ type: "utterance", utteranceId: "u2", transcript: "which ones" });
+      assert.strictEqual(
+        yield* session.refused({ type: "interrupt", replyId: "r1", heardChars: 0 }),
+        "not-current",
+      );
+      yield* fake.emit(delta("r2", "u2", "The parser"));
+      yield* session.next;
+
+      // A barge-in mid-reply frees the turn at once; the cut reply's tail is dropped.
+      yield* session.send({ type: "interrupt", replyId: "r2", heardChars: 2 });
+      yield* session.send({ type: "utterance", utteranceId: "u3", transcript: "stop" });
+      yield* fake.emit(
+        delta("r2", "u2", " and the lexer."),
+        verbatim("d2", "u2"),
+        end("r2", "u2"),
+        delta("r3", "u3", "Stopping."),
+      );
+      assert.deepStrictEqual(yield* session.next, delta("r3", "u3", "Stopping."));
+      assert.deepStrictEqual((yield* takeCalls(fake.calls, 6)).slice(1), [
+        { type: "turn", utteranceId: "u1", transcript: "status" },
+        { type: "interrupt", replyId: "r1", heardChars: 4 },
+        { type: "turn", utteranceId: "u2", transcript: "which ones" },
+        { type: "interrupt", replyId: "r2", heardChars: 2 },
+        { type: "turn", utteranceId: "u3", transcript: "stop" },
+      ]);
+    }).pipe(Effect.scoped),
 );
 
 it.effect(
@@ -195,12 +223,18 @@ it.effect(
       yield* fake.emit(delta("rA", "A", "Let me"));
       yield* session.next;
       yield* session.send({ type: "interrupt", replyId: "rA", heardChars: 3 });
-      yield* fake.emit(end("rA", "A"));
-      yield* session.next;
       yield* session.send({ type: "utterance", utteranceId: "B", transcript: "never mind" });
       // One batch, so the engine order holds: the late delegate lands while B's reply still plays.
-      yield* fake.emit(delta("rB", "B", "Okay."), end("rB", "B"), verbatim("late-B", "B"));
-      yield* takeN(session.events, 2);
+      yield* fake.emit(
+        end("rA", "A"),
+        delta("rB", "B", "Okay."),
+        end("rB", "B"),
+        verbatim("late-B", "B"),
+      );
+      assert.deepStrictEqual(yield* takeN(session.events, 2), [
+        delta("rB", "B", "Okay."),
+        end("rB", "B"),
+      ]);
 
       yield* fake.emit(verbatim("late-A", "A"), verbatim("later-B", "B"));
       yield* session.send({ type: "utterance", utteranceId: "C", transcript: "thanks" });
@@ -209,34 +243,39 @@ it.effect(
     }).pipe(Effect.scoped),
 );
 
-it.effect("a failed turn is reported for its utterance and the session stays open", () =>
+it.effect("a failed or defective turn is reported for its utterance and frees the turn", () =>
   Effect.gen(function* () {
-    const fake = yield* makeFakeVoiceEngine({ failTurn: true });
-    const session = yield* openSession(yield* serviceWith(fake.engine));
-    yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "hello" });
-    assert.deepStrictEqual(yield* session.next, {
-      type: "error",
-      code: "turn-failed",
-      utteranceId: "u1",
-    });
-    yield* session.send({ type: "utterance", utteranceId: "u2", transcript: "hello?" });
-    assert.deepStrictEqual(yield* session.next, {
-      type: "error",
-      code: "turn-failed",
-      utteranceId: "u2",
-    });
+    for (const failTurn of ["error", "defect"] as const) {
+      const fake = yield* makeFakeVoiceEngine({ failTurn });
+      const session = yield* openSession(yield* serviceWith(fake.engine));
+      for (const utteranceId of ["u1", "u2"]) {
+        yield* session.send({ type: "utterance", utteranceId, transcript: "hello" });
+        assert.deepStrictEqual(yield* session.next, {
+          type: "error",
+          code: "turn-failed",
+          utteranceId,
+        });
+      }
+    }
   }).pipe(Effect.scoped),
 );
 
-it.effect("context updates reach the engine", () =>
+it.effect("context reaches the engine, and closing the session cancels a stalled update", () =>
   Effect.gen(function* () {
-    const fake = yield* makeFakeVoiceEngine();
+    const contextGate = yield* Deferred.make<void>();
+    const fake = yield* makeFakeVoiceEngine({ contextGate });
     const session = yield* openSession(yield* serviceWith(fake.engine));
-    yield* session.send({ type: "context", stateBlock: "Thread state: running." });
+    const updating = yield* session
+      .refused({ type: "context", stateBlock: "Thread state: running." })
+      .pipe(Effect.forkScoped);
     assert.deepStrictEqual((yield* takeCalls(fake.calls, 2))[1], {
       type: "context",
       stateBlock: "Thread state: running.",
     });
+    yield* session.send({ type: "end" });
+    // Released after teardown, it must not report success for a closed session.
+    yield* Deferred.succeed(contextGate, undefined);
+    assert.strictEqual(yield* Fiber.join(updating), "unknown-session");
   }).pipe(Effect.scoped),
 );
 
@@ -262,12 +301,53 @@ it.effect("End and a cancelled stream close the engine at once", () =>
   }).pipe(Effect.scoped),
 );
 
-it.effect("an engine that hangs up closes the session", () =>
+it.effect("an engine that hangs up or crashes closes the session and frees its thread", () =>
   Effect.gen(function* () {
     const fake = yield* makeFakeVoiceEngine();
-    const session = yield* openSession(yield* serviceWith(fake.engine));
-    yield* fake.hangUp;
-    assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "engine-closed" });
+    const service = yield* serviceWith(fake.engine);
+    for (const leave of [fake.hangUp, fake.crash]) {
+      const session = yield* openSession(service);
+      yield* leave;
+      assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "engine-closed" });
+      yield* Fiber.join(session.fiber);
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.effect("an engine whose cleanup fails still ends the session's stream", () =>
+  Effect.gen(function* () {
+    const fake = yield* makeFakeVoiceEngine({ failClose: true });
+    const service = yield* serviceWith(fake.engine);
+    const session = yield* openSession(service);
+    yield* session.send({ type: "end" });
+    assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "ended" });
+    yield* Fiber.join(session.fiber);
+    yield* openSession(service);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a client that stops taking events closes the session at the backlog limit", () =>
+  Effect.gen(function* () {
+    const stall = yield* Deferred.make<void>();
+    const fake = yield* makeFakeVoiceEngine();
+    const session = yield* openSession(yield* serviceWith(fake.engine), { stall });
+    yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "read it all" });
+    const deltas = Array.from({ length: VoiceSession.VOICE_SESSION_BACKLOG + 1 }, (_, index) =>
+      delta("r1", "u1", `word ${index}`),
+    );
+    yield* fake.emit(...deltas);
+    assert.deepStrictEqual(yield* takeCalls(fake.calls, 3), [
+      { type: "open", threadId: threadA, history },
+      { type: "turn", utteranceId: "u1", transcript: "read it all" },
+      { type: "close" },
+    ]);
+
+    yield* Deferred.succeed(stall, undefined);
+    const delivered = yield* takeN(session.events, VoiceSession.VOICE_SESSION_BACKLOG + 1);
+    assert.deepStrictEqual(delivered, [
+      ...deltas.slice(0, VoiceSession.VOICE_SESSION_BACKLOG),
+      { type: "closed", reason: "backlog" },
+    ]);
     yield* Fiber.join(session.fiber);
   }).pipe(Effect.scoped),
 );

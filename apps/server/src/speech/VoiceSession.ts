@@ -6,7 +6,7 @@ import {
   type VoiceSessionEvent,
   type VoiceSessionStart,
 } from "@t3tools/contracts";
-import type * as Cause from "effect/Cause";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -26,6 +26,10 @@ import * as VoiceEngine from "./VoiceEngine.ts";
 const VOICE_SESSIONS_PER_PRINCIPAL = 2;
 /** A standby keeps the engine open this long, so re-arming within it starts warm. */
 export const VOICE_ENGINE_GRACE = Duration.minutes(2);
+/** Events the client has not taken yet; past this the session closes instead of buffering more. */
+export const VOICE_SESSION_BACKLOG = 512;
+
+type CloseReason = Extract<VoiceSessionEvent, { readonly type: "closed" }>["reason"];
 
 export class VoiceSessionService extends Context.Service<
   VoiceSessionService,
@@ -95,19 +99,39 @@ const make = Effect.gen(function* () {
       return Effect.void;
     });
 
-  const close = Effect.fn("VoiceSession.close")(function* (
+  const teardown = Effect.fn("VoiceSession.close")(function* (
     session: Session,
-    reason: "ended" | "idle" | "engine-closed",
+    reason: CloseReason,
   ) {
-    if (session.closing) return;
-    session.closing = true;
     yield* Effect.uninterruptible(
       Scope.close(session.scope, Exit.void).pipe(
+        Effect.catchCause((cause) => Effect.logWarning("voice engine failed to close", { cause })),
         Effect.andThen(Queue.offer(session.events, { type: "closed", reason })),
         Effect.andThen(Queue.end(session.events)),
       ),
     );
   });
+
+  /** `detach` is for fibers the session scope owns: teardown waits on them, so it runs outside. */
+  const close = (session: Session, reason: CloseReason, detach = false) =>
+    Effect.suspend(() => {
+      if (session.closing) return Effect.void;
+      session.closing = true;
+      return detach
+        ? Effect.asVoid(Effect.forkIn(teardown(session, reason), session.outer))
+        : teardown(session, reason);
+    });
+
+  // A session closing cancels the call; the caller then sees the session gone.
+  const inSession = (session: Session, call: Effect.Effect<void>) =>
+    Effect.forkIn(call, session.scope).pipe(
+      Effect.flatMap(Fiber.await),
+      Effect.flatMap((exit) =>
+        Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+          ? Effect.fail(refuse("unknown-session"))
+          : exit,
+      ),
+    );
 
   const record = (
     session: Session,
@@ -124,6 +148,11 @@ const make = Effect.gen(function* () {
     session: Session,
     event: VoiceEngine.VoiceEngineEvent,
   ) {
+    if (session.closing) return;
+    if (Queue.sizeUnsafe(session.events) >= VOICE_SESSION_BACKLOG) {
+      yield* Effect.logWarning("voice session backlog full", { engine: session.engineId });
+      return yield* close(session, "backlog", true);
+    }
     const turn = session.turn;
     const current =
       turn !== null &&
@@ -200,9 +229,9 @@ const make = Effect.gen(function* () {
     });
     yield* opened.events.pipe(
       Stream.runForEach((event) => onEngineEvent(session, event)),
-      Effect.catch((cause) => Effect.logWarning("voice engine events failed", { cause })),
-      // Forked outside the session scope: closing it from inside would wait on itself.
-      Effect.andThen(Effect.forkIn(close(session, "engine-closed"), outer)),
+      // Any failure, defects too, is the engine going away; the session closing skips this.
+      Effect.catchCause((cause) => Effect.logWarning("voice engine events failed", { cause })),
+      Effect.andThen(close(session, "engine-closed", true)),
       Effect.forkIn(session.scope),
     );
   });
@@ -223,12 +252,13 @@ const make = Effect.gen(function* () {
     const { session, engine } = found;
     switch (message.type) {
       case "context":
-        return yield* engine.context(message.stateBlock);
+        return yield* inSession(session, engine.context(message.stateBlock));
       case "utterance": {
         const { utteranceId, transcript } = message;
         if (session.used.has(utteranceId)) return yield* refuse("utterance-claimed");
-        session.used.add(utteranceId);
+        // Refused before the claim, so a busy refusal neither grows `used` nor burns the id.
         if (session.turn !== null && !session.turn.ended) return yield* refuse("turn-busy");
+        session.used.add(utteranceId);
         session.turn = {
           utteranceId,
           startedAt: now,
@@ -239,7 +269,7 @@ const make = Effect.gen(function* () {
         };
         // Forked, so the send resolves on admission and closing the session cancels the call.
         return yield* engine.turn({ utteranceId, transcript }).pipe(
-          Effect.catch((cause) =>
+          Effect.catchCause((cause) =>
             Effect.logWarning("voice engine turn failed", { cause }).pipe(
               Effect.andThen(
                 Effect.suspend(() => {
@@ -258,12 +288,16 @@ const make = Effect.gen(function* () {
           Effect.asVoid,
         );
       }
-      case "interrupt":
-        if (session.turn?.replyId !== message.replyId) return yield* refuse("not-current");
-        return yield* engine.interrupt({
-          replyId: message.replyId,
-          heardChars: message.heardChars,
-        });
+      case "interrupt": {
+        const turn = session.turn;
+        if (turn === null || turn.replyId !== message.replyId) return yield* refuse("not-current");
+        // A cut reply is over for the client: the rest of it is dropped and the next turn admitted.
+        turn.ended = true;
+        return yield* inSession(
+          session,
+          engine.interrupt({ replyId: message.replyId, heardChars: message.heardChars }),
+        );
+      }
       case "standby":
         if (session.grace !== null) return;
         session.grace = yield* Effect.forkIn(

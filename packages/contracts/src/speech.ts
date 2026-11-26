@@ -515,10 +515,10 @@ export const VoiceSessionEvent = Schema.Union([
     code: Schema.Literal("turn-failed"),
     utteranceId: VoiceId,
   }),
-  // The last event before the stream completes.
+  // The last event before the stream completes; `backlog`: the client stopped taking events.
   Schema.Struct({
     type: Schema.Literal("closed"),
-    reason: Schema.Literals(["ended", "idle", "engine-closed"]),
+    reason: Schema.Literals(["ended", "idle", "engine-closed", "backlog"]),
   }),
 ]);
 export type VoiceSessionEvent = typeof VoiceSessionEvent.Type;
