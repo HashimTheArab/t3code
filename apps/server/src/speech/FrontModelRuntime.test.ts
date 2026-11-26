@@ -803,7 +803,8 @@ describe("warm Claude front model", () => {
             if (index < turns) assert.deepStrictEqual(yield* session.next, replyEnd(`u${index}`));
           }
           // The 20th turn closes its CLI before reply.end; a cut lands while the CLI is exiting.
-          assert.strictEqual(yield* h.cli.nextExit, h.cli.children[0]);
+          const exiting = yield* Effect.race(h.cli.nextExit, session.next.pipe(Effect.as(null)));
+          assert.strictEqual(exiting, h.cli.children[0], "retired before reply.end, with no cut");
           const cut = yield* session
             .send({ type: "interrupt", replyId: `u${turns}`, heardChars: 5 })
             .pipe(Effect.forkScoped);
