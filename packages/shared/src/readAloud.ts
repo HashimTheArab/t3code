@@ -191,6 +191,38 @@ export function readAloudLead(markdown: string, phrases: ReadAloudPhrases) {
 }
 
 /**
+ * The next unit of streamed plain text after `from`: its end offset and its speakable text, or null
+ * while none is complete. A boundary counts once text follows it, or at `final`; like
+ * `splitReadAloudText`, the first unit ends at a clause boundary.
+ */
+export function nextSpeechClause(
+  text: string,
+  from: number,
+  final: boolean,
+): { readonly end: number; readonly speech: string } | null {
+  const rest = text.slice(from);
+  const offset = rest.length - rest.trimStart().length;
+  if (offset === rest.length) return null;
+  const sentence = rest.slice(offset).matchAll(SENTENCE_BREAK).next().value;
+  const after = sentence && offset + sentence.index + sentence[0].length;
+  let end = after !== undefined && after < rest.length ? after : null;
+  if (from === 0) {
+    const clause = CLAUSE_END.exec(rest.slice(offset));
+    const at = clause && offset + clause.index + clause[0].length;
+    if (
+      at !== null &&
+      at < rest.length &&
+      (end === null || at < rest.slice(0, end).trimEnd().length)
+    )
+      end = at;
+  }
+  if (end === null && final) end = rest.length;
+  if (end === null) return null;
+  const speech = neutraliseCommands(rest.slice(0, end).replace(/\s+/g, " ").trim());
+  return { end: from + end, speech };
+}
+
+/**
  * Chunks of at most `limit` code points at sentence boundaries; only a single grapheme longer than
  * `limit` exceeds it. The first chunk ends at the first clause boundary so speech starts sooner.
  */
