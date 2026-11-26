@@ -233,9 +233,10 @@ describe("pcm player", () => {
     t.audio.advance(LEAD + 0.05);
     const next = source();
     const second = t.player.play(next.open, { signal: new AbortController().signal });
+    // Aborted at once: a source blocked in its read never settles from return() alone.
+    expect(t.chunks.state.signal?.aborted).toBe(true);
     await t.played;
     expect(t.outcome()).toBeInstanceOf(Error);
-    expect(t.chunks.state.signal!.aborted).toBe(true);
     expect(t.audio.nodes[0]!.stoppedAt).toBeCloseTo(LEAD + 0.05, 9);
     expect(t.player.playedMs()).toBe(0);
 
