@@ -509,8 +509,8 @@ function ActiveStrip(props: {
                   })}
             </p>
           ) : null}
-          {voice.captionsNotice === null ? null : (
-            <p className="text-muted-foreground">{voice.captionsNotice}</p>
+          {voice.voiceNotice === null ? null : (
+            <p className="text-muted-foreground">{voice.voiceNotice}</p>
           )}
         </ComposerBanner.Body>
       </ComposerBanner.Root>

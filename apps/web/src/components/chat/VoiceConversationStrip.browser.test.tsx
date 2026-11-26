@@ -37,7 +37,7 @@ function fakeVoice(patch: Partial<VoiceConversation> = {}) {
     latest: null,
     sending: false,
     resumeBlocked: null,
-    captionsNotice: null,
+    voiceNotice: null,
     listen: "hands-free",
     cloudNotice: null,
     acceptCloudNotice: vi.fn(),

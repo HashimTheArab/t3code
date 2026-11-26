@@ -135,6 +135,12 @@ thread ends it too, and the agent keeps working in text.
   **Read more** reads the rest. Choose the voice, **Captions only**, and the speaking rate
   in the same settings. **Stop audio**, or holding the dictation shortcut and talking,
   interrupts it. With **On headphones**, just talking interrupts it.
+- **Phonon (local, English)** is a natural English voice that runs in the page, offline once
+  downloaded. Its row in the same settings downloads it (about 62 MB) to the environment and
+  then keeps a copy on this device; **Remove** deletes this device's copy. With **Automatic**
+  chosen, English replies use it. Other languages, a device that cannot keep up (**Retry**
+  measures again), or a failure switch replies to a device voice, and the strip says why.
+  Pages served over plain http on a LAN cannot keep the copy, so the row is hidden there.
 - Speech never stops the agent and never answers an approval or question. Use the
   composer's Stop button, and answer requests on screen: the strip says **Answer on
   screen** and listens again once you have.
@@ -146,8 +152,8 @@ thread ends it too, and the agent keeps working in text.
 Audio leaves the device only for transcription, to your chosen destination, one
 utterance at a time. With a cloud destination, the first conversation after you choose
 it says so before the microphone opens: hands-free sends everything it hears as speech,
-nearby voices included, and each utterance is billed. Answers are read on this device;
-no text goes to a speech service.
+nearby voices included, and each utterance is billed. Answers are read on this device,
+Phonon included; no text goes to a speech service.
 
 ## Improve recognition
 
