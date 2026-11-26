@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Scheduler from "effect/Scheduler";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -351,6 +352,61 @@ it.effect("a cut keeps the turn busy until the engine applied it, and a lost cut
     assert.deepStrictEqual(yield* Queue.poll(stalled.calls), Option.some(cancelled("interrupt")));
     assert.deepStrictEqual(yield* other.next, { type: "closed", reason: "engine-closed" });
   }).pipe(Effect.scoped),
+);
+
+it.effect("a turn that fails while its cut is applying stays busy until the cut lands", () =>
+  Effect.gen(function* () {
+    const [turnGate, interruptGate] = [yield* Deferred.make<void>(), yield* Deferred.make<void>()];
+    const fake = yield* makeFakeVoiceEngine({ turnGate, interruptGate, failTurn: "error" });
+    const service = yield* serviceWith(fake.engine);
+    const session = yield* openSession(service);
+    yield* session.send({ type: "utterance", utteranceId: "u1", transcript: "read it" });
+    yield* fake.emit(delta("r1", "u1", "The first"));
+    yield* session.next;
+    const cutting = yield* session
+      .send({ type: "interrupt", replyId: "r1", heardChars: 3 })
+      .pipe(Effect.forkScoped);
+    yield* takeCalls(fake.calls, 3);
+    yield* Deferred.succeed(turnGate, undefined);
+    assert.deepStrictEqual(yield* session.next, {
+      type: "error",
+      code: "turn-failed",
+      utteranceId: "u1",
+    });
+    assert.strictEqual(yield* admit(service, session.sessionId, "u2", "the second"), "refused");
+    yield* Deferred.succeed(interruptGate, undefined);
+    yield* Fiber.join(cutting);
+    assert.strictEqual(yield* admit(service, session.sessionId, "u2", "the second"), "started");
+  }).pipe(Effect.scoped),
+);
+
+// Every op yields, and one side starts `lag` yields after the other, so the calls interleave at each step.
+it.effect("a bound transcript and a client utterance racing for one id start one turn", () =>
+  Effect.gen(function* () {
+    const fake = yield* makeFakeVoiceEngine();
+    const service = yield* serviceWith(fake.engine);
+    const after = <A, E>(yields: number, effect: Effect.Effect<A, E>) =>
+      Effect.forEach(Array.from({ length: Math.max(0, yields) }), () => Effect.yieldNow).pipe(
+        Effect.andThen(effect),
+      );
+    const started = [];
+    for (let lag = -4; lag <= 4; lag++) {
+      const session = yield* openSession(service, { thread: `thread-${lag}` });
+      const [admitted, sent] = yield* Effect.all(
+        [
+          after(-lag, admit(service, session.sessionId, "u1", "status")),
+          after(
+            lag,
+            session.send({ type: "utterance", utteranceId: "u1", transcript: "status" }),
+          ).pipe(Effect.isSuccess),
+        ],
+        { concurrency: "unbounded" },
+      );
+      started.push([admitted === "started", sent].filter(Boolean).length);
+      yield* session.send({ type: "end" });
+    }
+    assert.deepStrictEqual(started, Array<number>(9).fill(1));
+  }).pipe(Effect.scoped, Effect.provideService(Scheduler.MaxOpsBeforeYield, 1)),
 );
 
 it.effect("End and a cancelled stream close the engine at once", () =>

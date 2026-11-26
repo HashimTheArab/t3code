@@ -297,8 +297,7 @@ const make = Effect.gen(function* () {
     const busy = session.turn;
     if (busy !== null && (!busy.ended || busy.cut === "applying"))
       return yield* refuse("turn-busy");
-    if (heard && !(yield* enqueue(session, { type: "heard", utteranceId, transcript })))
-      return yield* refuse("unknown-session");
+    // Claimed before anything can yield, so a racing start for this id or turn is refused.
     session.used.add(utteranceId);
     session.turn = {
       utteranceId,
@@ -309,6 +308,8 @@ const make = Effect.gen(function* () {
       delegated: false,
       cut: null,
     };
+    if (heard && !(yield* enqueue(session, { type: "heard", utteranceId, transcript })))
+      return yield* refuse("unknown-session");
     // Forked, so admission resolves at once and closing the session cancels the call.
     yield* engine.turn({ utteranceId, transcript }).pipe(
       Effect.catchCause((cause) =>
@@ -316,7 +317,8 @@ const make = Effect.gen(function* () {
           Effect.andThen(
             Effect.suspend(() => {
               if (session.turn?.utteranceId !== utteranceId) return Effect.void;
-              session.turn = null;
+              // A cut still applying keeps the turn busy until the engine has its heardChars.
+              if (session.turn.cut !== "applying") session.turn = null;
               return enqueue(session, { type: "error", code: "turn-failed", utteranceId });
             }),
           ),
