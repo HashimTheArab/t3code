@@ -135,9 +135,9 @@ function fakeOutput(kind: SpeechOutput["kind"], sounds: FakeSound[], play: Play)
       },
     },
     player: {
-      async play(chunks, { signal, onStart }) {
+      async play(open, { signal, onStart }) {
         playedMs = 0;
-        const iterator = chunks[Symbol.asyncIterator]();
+        const iterator = open(signal)[Symbol.asyncIterator]();
         const aborted = new Promise<never>((_resolve, reject) => {
           signal.addEventListener("abort", () => reject(signal.reason), { once: true });
         });
@@ -2169,6 +2169,54 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
     h.pass(1);
     expect(h.status()).toEqual({ kind: "standby", reason: "idle" });
   });
+});
+
+it("a rendered source that fails to open rejects, and the queue moves on", async () => {
+  const output = createRenderedSpeechOutput({
+    source: {
+      stream(text) {
+        if (text === "First.") throw new Error("synthesizer unavailable");
+        return (async function* () {
+          yield new Int16Array(2_400);
+        })();
+      },
+    },
+    player: {
+      async play(open, { signal }) {
+        const iterator = open(signal)[Symbol.asyncIterator]();
+        while (!(await iterator.next()).done);
+      },
+      pause() {},
+      resume() {},
+      playedMs: () => 0,
+    },
+    cue: async () => {},
+  });
+  const queue = createSpeechQueue({
+    output,
+    voice: () => ({ id: null, language: "en", rate: 1 }),
+    requestSummary: () => undefined,
+    uiLocale: () => "en",
+    timer: () => () => {},
+    onChange() {},
+  });
+  const reports: Array<[string, boolean]> = [];
+  const second = deferred<void>();
+  const clause = (text: string) => ({
+    text,
+    audio() {},
+    done(reached: boolean) {
+      reports.push([text, reached]);
+      if (text === "Second.") second.resolve();
+    },
+  });
+  queue.clause(clause("First."));
+  queue.clause(clause("Second."));
+  await second.promise;
+  expect(reports).toEqual([
+    ["First.", false],
+    ["Second.", true],
+  ]);
 });
 
 describe("front model", () => {

@@ -42,18 +42,20 @@ export const PCM_SAMPLE_RATE = 24_000; // rendered voices deliver mono PCM16 at 
 
 /** Synthesizes one segment, streaming its audio; stops producing once `signal` aborts. */
 export interface PcmSource {
-  // A generator, so nothing runs (or throws) before the player starts the segment.
   stream(
     segment: string,
     options: { readonly voice: SpeechVoice; readonly rate: number; readonly signal: AbortSignal },
-  ): AsyncGenerator<Int16Array>;
+  ): AsyncIterable<Int16Array>;
 }
 
 /** The page's one output for rendered audio; a new segment replaces the one playing. */
 export interface PcmPlayer {
-  /** Settles once the last chunk played; rejects when `signal` aborts or the chunks fail. */
+  /**
+   * Settles once the last chunk played; rejects when `signal` aborts or the chunks fail. `open`
+   * runs inside playback; its signal also aborts when another segment replaces this one.
+   */
   play(
-    chunks: AsyncIterable<Int16Array>,
+    open: (signal: AbortSignal) => AsyncIterable<Int16Array>,
     options: { readonly signal: AbortSignal; readonly onStart?: (latencyMs?: number) => void },
   ): Promise<void>;
   pause(): void; // keeps the position; chunks keep arriving
@@ -71,7 +73,7 @@ export function createRenderedSpeechOutput(deps: {
   return {
     kind: "rendered",
     speak: (segment, { voice, rate, signal, onStart }) =>
-      player.play(source.stream(segment, { voice, rate, signal }), {
+      player.play((sourceSignal) => source.stream(segment, { voice, rate, signal: sourceSignal }), {
         signal,
         ...(onStart ? { onStart } : {}),
       }),

@@ -77,7 +77,7 @@ function source() {
   const waiting: Array<(result: IteratorResult<Int16Array>) => void> = [];
   const ready: IteratorResult<Int16Array>[] = [];
   let pulled = () => {};
-  const state = { returned: false };
+  const state = { returned: false, signal: null as AbortSignal | null };
   const deliver = (result: IteratorResult<Int16Array>) => {
     const pull = new Promise<void>((resolve) => {
       pulled = resolve;
@@ -102,7 +102,10 @@ function source() {
     }),
   };
   return {
-    iterable,
+    open: (signal: AbortSignal) => {
+      state.signal = signal;
+      return iterable;
+    },
     state,
     push: (ms: number) => deliver({ done: false, value: new Int16Array((ms * RATE) / 1000) }),
     end: () => void deliver({ done: true, value: undefined }),
@@ -117,7 +120,7 @@ function setup() {
   const starts: Array<number | undefined> = [];
   let outcome: "pending" | "resolved" | unknown = "pending";
   const played = player
-    .play(chunks.iterable, { signal: abort.signal, onStart: (ms) => starts.push(ms) })
+    .play(chunks.open, { signal: abort.signal, onStart: (ms) => starts.push(ms) })
     .then(
       () => {
         outcome = "resolved";
@@ -222,14 +225,15 @@ describe("pcm player", () => {
     expect(t.player.playedMs()).toBeCloseTo(300, 6);
   });
 
-  it("a new segment stops the one playing", async () => {
+  it("a new segment stops the one playing and cancels its synthesis", async () => {
     const t = setup();
-    await t.chunks.push(100);
+    await t.chunks.push(100); // the source is now blocked in its next read
     t.audio.advance(LEAD + 0.05);
     const next = source();
-    const second = t.player.play(next.iterable, { signal: new AbortController().signal });
+    const second = t.player.play(next.open, { signal: new AbortController().signal });
     await t.played;
     expect(t.outcome()).toBeInstanceOf(Error);
+    expect(t.chunks.state.signal!.aborted).toBe(true);
     expect(t.audio.nodes[0]!.stoppedAt).toBeCloseTo(LEAD + 0.05, 9);
     expect(t.player.playedMs()).toBe(0);
 
@@ -240,15 +244,31 @@ describe("pcm player", () => {
     expect(t.player.playedMs()).toBeCloseTo(100, 6);
   });
 
+  it("a playback failure after a chunk closes the source", async () => {
+    const audio = new FakeAudio();
+    const chunks = source();
+    const failure = new Error("onStart threw");
+    const played = createPcmPlayer(() => audio as unknown as AudioContext).play(chunks.open, {
+      signal: new AbortController().signal,
+      onStart: () => {
+        throw failure;
+      },
+    });
+    void chunks.push(100);
+    await expect(played).rejects.toBe(failure);
+    expect(chunks.state.returned).toBe(true);
+    expect(chunks.state.signal!.aborted).toBe(true);
+  });
+
   it("refuses to play before the start gesture primed the output", async () => {
     const audio = new FakeAudio();
     audio.state = "suspended";
     const player = createPcmPlayer(() => audio as unknown as AudioContext);
     await expect(
-      player.play(source().iterable, { signal: new AbortController().signal }),
+      player.play(source().open, { signal: new AbortController().signal }),
     ).rejects.toThrow();
     await expect(
-      createPcmPlayer(() => undefined).play(source().iterable, {
+      createPcmPlayer(() => undefined).play(source().open, {
         signal: new AbortController().signal,
       }),
     ).rejects.toThrow();

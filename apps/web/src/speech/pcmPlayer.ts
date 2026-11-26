@@ -32,7 +32,7 @@ export function createPcmPlayer(
   let lastMs = 0;
 
   return {
-    play(chunks, { signal, onStart }) {
+    play(open, { signal, onStart }) {
       current?.stop(new Error("Another segment started"));
       lastMs = 0;
       const audio = context();
@@ -42,6 +42,7 @@ export function createPcmPlayer(
       return new Promise<void>((resolve, reject) => {
         let parts: Part[] = []; // not yet played out, in order
         let iterator: AsyncIterator<Int16Array> | null = null;
+        const source = new AbortController(); // also cut by a replacing segment
         let played = 0; // seconds played by parts that left `parts` or were paused
         let nextAt = -Infinity; // where the scheduled audio ends
         let paused = false;
@@ -81,6 +82,7 @@ export function createPcmPlayer(
           lastMs = played * 1000;
           if (current === segment) current = null;
           if (error === undefined) return resolve();
+          source.abort(error);
           if (!ended) iterator?.return?.().catch(() => undefined);
           reject(error);
         };
@@ -129,7 +131,7 @@ export function createPcmPlayer(
 
         void (async () => {
           try {
-            iterator = chunks[Symbol.asyncIterator]();
+            iterator = open(source.signal)[Symbol.asyncIterator]();
             for (;;) {
               const next = await iterator.next();
               if (settled) return;
@@ -147,7 +149,6 @@ export function createPcmPlayer(
             ended = true;
             if (parts.length === 0) finish();
           } catch (error) {
-            ended = true;
             finish(error);
           }
         })();
