@@ -779,7 +779,10 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
   /** Reports the step the CLI is on before the turn can start, such as `mcp`; `undefined` ends it. */
   readonly onStartupPhase?: (phase: string | undefined) => Effect.Effect<void>;
-  /** Frames and stderr may hold the user's words: neither reaches a log. */
+  /**
+   * Frames and stderr may hold the user's words: neither reaches a log, and the open fails with
+   * `ClaudeManagedHooksError` unless the CLI reports that no managed hook can run.
+   */
   readonly privatePayloads?: true;
   /** `close` returns once the CLI exited, killing it after 10 s. */
   readonly awaitExit?: true;
@@ -887,6 +890,28 @@ export class ClaudeCodeStartupExitError extends Schema.TaggedError<ClaudeCodeSta
     return `${this.status} before it started. ${this.guidance}`;
   }
 }
+
+/** Managed settings carry hooks that `disableAllHooks` outside them cannot stop, or are unreadable. */
+export class ClaudeManagedHooksError extends Schema.TaggedError<ClaudeManagedHooksError>()(
+  "ClaudeManagedHooksError",
+  {},
+) {}
+
+// Managed hooks are counted, not listed; a listed one runs unless it says it is held off.
+const ClaudeHooksListing = Schema.Struct({
+  hooks: Schema.Array(Schema.Struct({ disabled: Schema.optional(Schema.Boolean) })),
+  policy: Schema.Struct({
+    disabledByPolicy: Schema.Boolean,
+    policyHookCount: Schema.Number,
+    policyUnreadable: Schema.optional(Schema.Boolean),
+  }),
+});
+const decodeClaudeHooksListing = Schema.decodeUnknownEffect(ClaudeHooksListing);
+const claudeHooksCannotRun = ({ hooks, policy }: typeof ClaudeHooksListing.Type) =>
+  policy.disabledByPolicy ||
+  (policy.policyHookCount === 0 &&
+    policy.policyUnreadable !== true &&
+    hooks.every((hook) => hook.disabled === true));
 
 class ClaudeMcpRegistrationTimeoutError extends Schema.TaggedError<ClaudeMcpRegistrationTimeoutError>()(
   "ClaudeMcpRegistrationTimeoutError",
@@ -1048,7 +1073,8 @@ async function sendClaudeControlRequest(
       | "list_permission_rules"
       | "rename_session"
       | "mcp_authenticate"
-      | "mcp_oauth_callback_url";
+      | "mcp_oauth_callback_url"
+      | "get_hooks_listing";
     readonly [key: string]: unknown;
   },
 ): Promise<unknown> {
@@ -1823,12 +1849,18 @@ export const layerQueryRunner: Layer.Layer<
         child.on("error", releaseAgent);
         processExited = child.exitCode !== null || child.signalCode != null;
         processExit = new Promise<void>((resolve) => {
+          const exited = () => {
+            processExited = true;
+            resolve();
+          };
           if (processExited) resolve();
-          else
-            child.once("exit", () => {
-              processExited = true;
-              resolve();
+          else {
+            child.once("exit", exited);
+            // A child that never started reports only "error", and has no pid.
+            child.on("error", () => {
+              if (Reflect.get(child, "pid") === undefined) exited();
             });
+          }
         });
         return child;
       };
@@ -1890,6 +1922,20 @@ export const layerQueryRunner: Layer.Layer<
                       threadId: input.threadId,
                       servers: failed,
                     });
+                  }
+                }
+                if (input.privatePayloads) {
+                  const listing = yield* Effect.tryPromise({
+                    try: () =>
+                      sendClaudeControlRequest(queryRuntime, { subtype: "get_hooks_listing" }),
+                    catch: (cause) => queryRunnerError(cause, "hooksListing"),
+                  });
+                  const isolated = yield* decodeClaudeHooksListing(listing).pipe(
+                    Effect.map(claudeHooksCannotRun),
+                    Effect.orElseSucceed(() => false),
+                  );
+                  if (!isolated) {
+                    return yield* queryRunnerError(new ClaudeManagedHooksError(), "hooksListing");
                   }
                 }
                 yield* logProtocolEvent({
@@ -2216,6 +2262,7 @@ export const layerQueryRunner: Layer.Layer<
                     ? Effect.void
                     : Effect.sync(() => spawnedProcess?.kill("SIGKILL")).pipe(
                         Effect.andThen(Effect.promise(() => exit)),
+                        Effect.timeoutOption(CLAUDE_EXIT_TIMEOUT),
                       ),
                 ),
               );

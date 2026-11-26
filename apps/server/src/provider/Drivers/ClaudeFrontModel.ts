@@ -5,6 +5,8 @@ import {
   ProviderDriverKind,
   type ProviderInstanceId,
   ProviderSessionId,
+  type ServerProviderUsageLimits,
+  type ServerProviderUsageWindow,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -16,6 +18,7 @@ import {
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -24,6 +27,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
@@ -31,12 +35,14 @@ import { compileClaudeModelSelection } from "../../claudeModelOptions.ts";
 import {
   ClaudeAgentSdkQueryRunner,
   type ClaudeAgentSdkQueryOptions,
+  ClaudeManagedHooksError,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import {
   claudeOverageAllowed,
   claudeRateLimitEventToUpdate,
   type ClaudeScopedLimitNames,
   isClaudeBlockedAssistantRateLimit,
+  windowLimitsModel,
 } from "../claudeUsageLimits.ts";
 import type { ClaudeModelCatalog } from "../ClaudeModelCatalog.ts";
 import type { ClaudeCapabilitiesProbe } from "../ClaudeProvider.ts";
@@ -103,8 +109,12 @@ const FIXED_VARIABLES = {
 export const claudeFrontModelEnv = Effect.fn("claudeFrontModelEnv")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   processEnv: NodeJS.ProcessEnv,
+  probeDir: string, // a relative CLAUDE_CONFIG_DIR resolves here, as it did for the probe
 ) {
-  const env = yield* makeClaudeEnvironment(config, processEnv);
+  const path = yield* Path.Path;
+  const env = { ...(yield* makeClaudeEnvironment(config, processEnv)) };
+  const configDir = env.CLAUDE_CONFIG_DIR?.trim();
+  if (configDir) env.CLAUDE_CONFIG_DIR = path.resolve(probeDir, configDir);
   const spawn: Record<string, string> = { ...FIXED_VARIABLES };
   for (const name of PROCESS_VARIABLES) {
     const value = env[name];
@@ -162,6 +172,8 @@ const reportsModel = (reported: ClaudeCapabilitiesProbe["models"], ids: Readonly
   );
 };
 
+const isManagedHooksError = Schema.is(ClaudeManagedHooksError);
+
 // Keys, cloud accounts and custom endpoints bill an API account, not the subscription.
 const METERED_AUTH: ReadonlySet<string> = new Set(["apiKey", "bedrock", "customEndpoint"]);
 
@@ -172,6 +184,23 @@ const AUTH_ERRORS: ReadonlySet<string> = new Set([
   "verification_required",
   "cloud_credential_error",
 ]);
+
+/**
+ * Whether a spent window stops Haiku: a model-scoped allowance stops only its model, and past a
+ * plan window the account keeps serving on extra usage until its spend cap.
+ */
+const usageLimited = (limits: ServerProviderUsageLimits | undefined, now: number) => {
+  const spent = (window: ServerProviderUsageWindow) =>
+    window.usedPercent >= 100 &&
+    !(window.resetsAt !== undefined && Date.parse(window.resetsAt) <= now);
+  const windows = limits?.windows ?? [];
+  const spend = windows.find(({ id }) => id === "monthly_spend");
+  if (spend !== undefined && !spent(spend) && limits?.zeroSpendCap !== true) return false;
+  return windows.some(
+    (window) =>
+      window.id !== "monthly_spend" && spent(window) && windowLimitsModel(window, FRONT_MODEL_SLUG),
+  );
+};
 
 /** Why a turn's `result` did not end it clean, given what the turn saw on the way. */
 const resultFailure = (
@@ -274,6 +303,14 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
     const executable = yield* resolveClaudeSdkExecutablePath(input.config.binaryPath, env);
     const processScope = yield* Scope.fork(instanceScope);
     yield* Effect.addFinalizer(() => Scope.close(processScope, Exit.void));
+    let reusable = true;
+    // Retiring the instance closes this CLI, so it is never reused after.
+    yield* Scope.addFinalizer(
+      processScope,
+      Effect.sync(() => {
+        reusable = false;
+      }),
+    );
     const session = yield* runner
       .open({
         threadId,
@@ -289,7 +326,13 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
         privatePayloads: true,
         awaitExit: true,
       })
-      .pipe(Effect.mapError(failedError));
+      .pipe(
+        Effect.mapError(({ cause }) =>
+          isManagedHooksError(cause)
+            ? new FrontModelError({ reason: "policy-blocked" })
+            : failedError(),
+        ),
+      );
     yield* Scope.addFinalizer(processScope, Effect.ignore(session.close));
     const pull = yield* Stream.toPull(session.messages).pipe(Scope.provide(processScope));
     let buffered: Array<SDKMessage> = [];
@@ -307,7 +350,6 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
       );
     });
 
-    let reusable = true;
     const userMessage = (content: string, composed: boolean): SDKUserMessage => ({
       type: "user",
       message: { role: "user", content },
@@ -386,13 +428,16 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
   });
 
   const frontModel: ProviderFrontModel = {
-    model: FRONT_MODEL_SLUG,
     authorize: Effect.fn("ClaudeFrontModel.authorize")(
       function* () {
         // Claude loads managed-mcp.json in place of all other MCP config and refuses strict mode.
         if (yield* hasClaudeManagedMcpConfig()) return { unavailable: "policy-blocked" } as const;
         if (!(yield* runnable)) return { unavailable: "not-configured" } as const;
-        const env = yield* claudeFrontModelEnv(input.config, input.processEnv);
+        const { usageLimits } = yield* input.snapshot.getSnapshot;
+        if (usageLimited(usageLimits, yield* Clock.currentTimeMillis)) {
+          return { unavailable: "usage-limit" } as const;
+        }
+        const env = yield* claudeFrontModelEnv(input.config, input.processEnv, input.stateDir);
         return {
           destination: ANTHROPIC_ORIGIN,
           label: `${input.displayName ?? "Claude"} (${new URL(ANTHROPIC_ORIGIN).host})`,

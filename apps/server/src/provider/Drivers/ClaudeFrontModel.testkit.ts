@@ -42,6 +42,20 @@ export interface FakeClaudeUserFrame {
   readonly composed: boolean;
 }
 
+/** What `get_hooks_listing` reports when no managed settings configure hooks. */
+export const NO_MANAGED_HOOKS = {
+  events: [],
+  hooks: [],
+  eventCatalog: [],
+  policy: {
+    disabledByPolicy: false,
+    managedOnly: false,
+    pluginOnly: false,
+    allDisabled: true,
+    policyHookCount: 0,
+  },
+};
+
 /**
  * A Claude CLI at the process boundary: it answers control requests, confirms `/clear` the way
  * CLI 2.1.304 does, and hands every other user frame to the test, which writes the reply.
@@ -57,6 +71,20 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
     const stdin = new NodeStream.PassThrough();
     const stdout = new NodeStream.PassThrough();
     const emitter = new NodeEvents.EventEmitter();
+    if (cli.failSpawns) {
+      // A launcher that cannot start the executable reports only "error", never "exit".
+      queueMicrotask(() => {
+        stdout.end();
+        emitter.emit("error", new Error("spawn claude ENOENT"));
+      });
+      return Object.assign(emitter, {
+        stdin,
+        stdout,
+        killed: false,
+        exitCode: null,
+        kill: () => false,
+      }) as unknown as SpawnedProcess;
+    }
     const child: FakeClaudeChild = {
       index: children.length,
       options,
@@ -68,6 +96,7 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
     };
     children.push(child);
     Queue.offerUnsafe(spawns, child);
+    cli.onSpawn?.(child);
     const exit = (code: number | null, signal: NodeJS.Signals | null) => {
       if (child.exited) return;
       const run = () => {
@@ -103,7 +132,11 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
           child.controls.push(frame.request);
           child.write({
             type: "control_response",
-            response: { subtype: "success", request_id: frame.request_id, response: {} },
+            response: {
+              subtype: "success",
+              request_id: frame.request_id,
+              response: frame.request.subtype === "get_hooks_listing" ? cli.hooksListing : {},
+            },
           });
         } else if (frame.type === "user") {
           const content = frame.message.content;
@@ -118,10 +151,16 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
     stdin.on("end", () => exit(0, null));
     return spawned as unknown as SpawnedProcess;
   };
-  return {
+  const cli = {
     spawn,
     children,
     clears,
+    /** The answer to `get_hooks_listing`. */
+    hooksListing: NO_MANAGED_HOOKS as object,
+    /** Runs as each CLI starts, before the SDK talks to it. */
+    onSpawn: undefined as ((child: FakeClaudeChild) => void) | undefined,
+    /** From now, starts fail the way a missing executable does. */
+    failSpawns: false,
     /** The next CLI started. */
     nextSpawn: Queue.take(spawns),
     /** The next turn the CLI received. */
@@ -136,6 +175,7 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
       for (const run of held.splice(0)) run();
     },
   };
+  return cli;
 });
 export type FakeClaudeCli = Effect.Success<ReturnType<typeof makeFakeClaudeCli>>;
 

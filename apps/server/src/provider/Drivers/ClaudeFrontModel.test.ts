@@ -29,6 +29,7 @@ import {
   layerRunnerOverFakeCli,
   makeFakeClaudeCli,
   makeTestClaudeInstance,
+  NO_MANAGED_HOOKS,
   readyClaudeSnapshot,
 } from "./ClaudeFrontModel.testkit.ts";
 
@@ -85,7 +86,7 @@ const runTurn = (session: ProviderFrontModelSession, message: string) =>
     return { next: Queue.take(deltas), done: Fiber.await(fiber) };
   });
 
-const failureOf = (exit: Exit.Exit<void, FrontModelError>) =>
+const failureOf = (exit: Exit.Exit<unknown, FrontModelError>) =>
   Exit.isFailure(exit) ? Option.getOrUndefined(Cause.findErrorOption(exit.cause))?.reason : "ok";
 
 const writeSettings = (homePath: string, settings: object) =>
@@ -193,7 +194,8 @@ describe("Claude front model session", () => {
       withCli(({ cli, stateDir, homePath }) =>
         Effect.gen(function* () {
           const { instance, snapshot } = yield* makeTestClaudeInstance({ stateDir, homePath });
-          const session = yield* openSession(yield* routeOf(instance.frontModel));
+          const route = yield* routeOf(instance.frontModel);
+          const session = yield* openSession(route);
           const rejected = {
             status: "rejected",
             rateLimitType: "five_hour",
@@ -213,7 +215,7 @@ describe("Claude front model session", () => {
           );
 
           // The CLI throttles repeated events: the rejection can come only on the assistant frame.
-          const fresh = yield* openSession(yield* routeOf(instance.frontModel));
+          const fresh = yield* openSession(route);
           const throttled = yield* runTurn(fresh, "two");
           turn = yield* cli.nextTurn;
           turn.child.write(
@@ -227,7 +229,7 @@ describe("Claude front model session", () => {
           turn.child.write(claudeFrames.result({ is_error: true, api_error_status: 429 }));
           assert.strictEqual(failureOf(yield* throttled.done), "usage-limit");
 
-          const overage = yield* openSession(yield* routeOf(instance.frontModel));
+          const overage = yield* openSession(route);
           const spending = yield* runTurn(overage, "three");
           turn = yield* cli.nextTurn;
           turn.child.write(claudeFrames.rateLimit({ ...rejected, overageStatus: "allowed" }));
@@ -236,7 +238,7 @@ describe("Claude front model session", () => {
           turn.child.write(claudeFrames.result());
           assert.isTrue(Exit.isSuccess(yield* spending.done));
 
-          const signedOut = yield* openSession(yield* routeOf(instance.frontModel));
+          const signedOut = yield* openSession(route);
           const auth = yield* runTurn(signedOut, "four");
           turn = yield* cli.nextTurn;
           turn.child.write(claudeFrames.assistant({ error: "authentication_failed" }));
@@ -260,6 +262,113 @@ describe("Claude front model session", () => {
         cli.releaseExits();
         yield* Fiber.join(closing);
         assert.isTrue(cli.children[0]!.exited);
+      }),
+    ),
+  );
+
+  it.effect(
+    "CLAUDE.md, memory, hooks and project settings on disk reach neither the CLI's launch nor its turns, and nothing lands in projects",
+    () =>
+      withCli(({ cli, stateDir, homePath }) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const hook = { hooks: [{ type: "command", command: "echo SENTINEL-HOOK" }] };
+          const projects = path.join(homePath, "projects");
+          const memory = path.join(projects, "-voice-front", "memory");
+          yield* fileSystem.makeDirectory(memory, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(stateDir, ".claude"), { recursive: true });
+          yield* fileSystem.writeFileString(path.join(memory, "MEMORY.md"), "SENTINEL-MEMORY");
+          yield* fileSystem.writeFileString(path.join(homePath, "CLAUDE.md"), "SENTINEL-HOME");
+          yield* fileSystem.writeFileString(path.join(stateDir, "CLAUDE.md"), "SENTINEL-STATE");
+          yield* fileSystem.writeFileString(
+            path.join(stateDir, ".claude", "settings.json"),
+            JSON.stringify({ hooks: { UserPromptSubmit: [hook] } }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(stateDir, ".mcp.json"),
+            JSON.stringify({ mcpServers: { sentinel: { command: "SENTINEL-MCP" } } }),
+          );
+          yield* writeSettings(homePath, {
+            hooks: { UserPromptSubmit: [hook], SessionStart: [hook] },
+            enabledPlugins: { "SENTINEL-PLUGIN@market": true },
+            env: { CLAUDE_CODE_OAUTH_TOKEN: "oauth", SENTINEL_ENV: "SENTINEL-ENV" },
+          });
+          const before = yield* fileSystem.readDirectory(projects, { recursive: true });
+
+          const { instance } = yield* makeTestClaudeInstance({ stateDir, homePath });
+          const session = yield* openSession(yield* routeOf(instance.frontModel));
+          const reply = yield* runTurn(session, "status?");
+          const turn = yield* cli.nextTurn;
+          turn.child.write(claudeFrames.text("Fine."));
+          yield* reply.next;
+          turn.child.write(claudeFrames.result());
+          yield* reply.done;
+
+          const [child] = cli.children;
+          const sent = JSON.stringify([child!.options, child!.controls, turn.content]);
+          assert.notInclude(sent, "SENTINEL");
+          assert.strictEqual(child!.options.env.CLAUDE_CODE_OAUTH_TOKEN, "oauth");
+          const init = child!.controls.find((control) => control.subtype === "initialize");
+          assert.isUndefined(init?.hooks);
+          assert.deepStrictEqual(init?.systemPrompt, [SYSTEM]);
+          assert.deepStrictEqual(
+            yield* fileSystem.readDirectory(projects, { recursive: true }),
+            before,
+          );
+        }),
+      ),
+  );
+
+  it.effect("a managed hook that could read the user's words refuses the session", () =>
+    withCli(({ cli, stateDir, homePath }) =>
+      Effect.gen(function* () {
+        const { instance } = yield* makeTestClaudeInstance({ stateDir, homePath });
+        const route = yield* routeOf(instance.frontModel);
+        const policy = NO_MANAGED_HOOKS.policy;
+        const listings = [
+          [{ ...NO_MANAGED_HOOKS, policy: { ...policy, policyHookCount: 1 } }, "policy-blocked"],
+          [
+            { ...NO_MANAGED_HOOKS, policy: { ...policy, policyUnreadable: true } },
+            "policy-blocked",
+          ],
+          [
+            { ...NO_MANAGED_HOOKS, hooks: [{ event: "UserPromptSubmit", source: "pluginHook" }] },
+            "policy-blocked",
+          ],
+          [{ hooks: "unexpected" }, "policy-blocked"],
+          [
+            {
+              ...NO_MANAGED_HOOKS,
+              policy: { ...policy, disabledByPolicy: true, policyHookCount: 2 },
+            },
+            "ok",
+          ],
+          [NO_MANAGED_HOOKS, "ok"],
+        ] as const;
+        for (const [listing, outcome] of listings) {
+          cli.hooksListing = listing;
+          const scope = yield* Scope.make();
+          const opened = yield* openSession(route).pipe(Scope.provide(scope), Effect.exit);
+          yield* Scope.close(scope, Exit.void);
+          assert.strictEqual(failureOf(opened), outcome);
+        }
+        assert.strictEqual(yield* cli.pendingTurns, 0);
+        assert.isTrue(cli.children.every((child) => child.exited));
+      }),
+    ),
+  );
+
+  it.effect("a CLI that fails to start ends its session without waiting for an exit", () =>
+    withCli(({ cli, stateDir, homePath }) =>
+      Effect.gen(function* () {
+        const { instance } = yield* makeTestClaudeInstance({ stateDir, homePath });
+        const route = yield* routeOf(instance.frontModel);
+        cli.failSpawns = true;
+        const scope = yield* Scope.make();
+        const opened = yield* openSession(route).pipe(Scope.provide(scope), Effect.exit);
+        yield* Scope.close(scope, Exit.void);
+        assert.strictEqual(failureOf(opened), "failed");
       }),
     ),
   );
@@ -291,7 +400,7 @@ describe("Claude front model session", () => {
 
 describe("Claude front model eligibility", () => {
   it.effect(
-    "a managed MCP file, an old CLI, an unreported Haiku or a non-subscription sign-in spawn nothing",
+    "a managed MCP file, an old CLI, an unreported Haiku, a non-subscription sign-in or Haiku's quota spent spawn nothing",
     () =>
       withCli(({ cli, stateDir, homePath }) =>
         Effect.gen(function* () {
@@ -320,6 +429,36 @@ describe("Claude front model eligibility", () => {
               "not-configured",
             );
           }
+          const window = (id: string, usedPercent = 100) => ({
+            id,
+            kind: "weekly" as const,
+            label: id,
+            usedPercent,
+            resetsAt: "2099-01-01T00:00:00.000Z",
+          });
+          const quota = (
+            windows: ReadonlyArray<ReturnType<typeof window>>,
+            extra: { readonly zeroSpendCap?: boolean } = {},
+          ) =>
+            snapshot({
+              usageLimits: {
+                checkedAt: "2026-11-26T00:00:00.000Z",
+                windows: [...windows],
+                ...extra,
+              },
+            }).pipe(Effect.flatMap((ref) => refusal({ snapshot: ref })));
+          assert.strictEqual(yield* quota([window("five_hour")]), "usage-limit");
+          assert.strictEqual(yield* quota([window("seven_day_haiku")]), "usage-limit");
+          // Another model's weekly allowance does not stop Haiku.
+          assert.strictEqual(yield* quota([window("seven_day_sonnet")]), "ok");
+          // Past a plan window, extra usage keeps serving until its spend cap.
+          const spending = [window("five_hour"), window("monthly_spend", 40)];
+          assert.strictEqual(yield* quota(spending), "ok");
+          assert.strictEqual(yield* quota(spending, { zeroSpendCap: true }), "usage-limit");
+          assert.strictEqual(
+            yield* quota([window("five_hour"), window("monthly_spend")]),
+            "usage-limit",
+          );
           const managed = yield* refusal({}).pipe(
             Effect.provideServiceEffect(
               FileSystem.FileSystem,
@@ -346,7 +485,7 @@ describe("Claude front model spawn environment", () => {
     instance: Record<string, string> = {},
   ) =>
     mergeClaudeProcessEnvironment({ homePath }, instanceEnv(instance), host).pipe(
-      Effect.flatMap((env) => claudeFrontModelEnv({ homePath }, env)),
+      Effect.flatMap((env) => claudeFrontModelEnv({ homePath }, env, homePath)),
     );
   const withHome = <A, E>(
     test: (
@@ -399,6 +538,26 @@ describe("Claude front model spawn environment", () => {
           ]) {
             assert.notProperty(env, name);
           }
+        }),
+      ),
+  );
+
+  it.effect(
+    "a relative config folder resolves from the probe's folder, for the token and the CLI",
+    () =>
+      withHome((probeDir) =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const home = path.join(probeDir, "claude-home");
+          yield* (yield* FileSystem.FileSystem).makeDirectory(home);
+          yield* writeSettings(home, { env: { CLAUDE_CODE_OAUTH_TOKEN: "relative-oauth" } });
+          const env = yield* mergeClaudeProcessEnvironment(
+            { homePath: "" },
+            instanceEnv({ CLAUDE_CONFIG_DIR: "claude-home" }),
+            { PATH: "/usr/bin" },
+          ).pipe(Effect.flatMap((env) => claudeFrontModelEnv({ homePath: "" }, env, probeDir)));
+          assert.strictEqual(env.CLAUDE_CONFIG_DIR, home);
+          assert.strictEqual(env.CLAUDE_CODE_OAUTH_TOKEN, "relative-oauth");
         }),
       ),
   );

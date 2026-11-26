@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off -- a token rotating mid-spawn must land synchronously.
+import * as NodeFS from "node:fs";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -20,6 +23,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -27,7 +31,8 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
-import type * as Scope from "effect/Scope";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -41,6 +46,7 @@ import {
   layerRunnerOverFakeCli,
   makeFakeClaudeCli,
   makeTestClaudeInstance,
+  NO_MANAGED_HOOKS,
   readyClaudeSnapshot,
 } from "../provider/Drivers/ClaudeFrontModel.testkit.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -81,9 +87,16 @@ const MANAGED: ManagedPolicySummary = {
 const THREAD = ThreadId.make("thread-a");
 const PROJECT = ProjectId.make("project-a");
 
-/** Instances and threads are data the engine reads; `instances` holds what the registry has. */
-const layerData = (instances: Ref.Ref<ProviderInstance | undefined>) =>
-  Layer.mergeAll(
+/**
+ * Instances and threads are data the engine reads; `instances` holds what the registry has.
+ * `onThreadRead(n)` runs at the nth thread read, which each eligibility check makes once.
+ */
+const layerData = (
+  instances: Ref.Ref<ProviderInstance | undefined>,
+  onThreadRead: (read: number) => Effect.Effect<void> = () => Effect.void,
+) => {
+  let reads = 0;
+  return Layer.mergeAll(
     Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
       getInstance: (id) =>
         Ref.get(instances).pipe(
@@ -92,13 +105,16 @@ const layerData = (instances: Ref.Ref<ProviderInstance | undefined>) =>
     }),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
       getThreadShell: (threadId) =>
-        Effect.succeed(
-          threadId === THREAD || threadId === ThreadId.make("thread-b")
-            ? ({ projectId: PROJECT } as OrchestrationV2ThreadShell)
-            : null,
+        Effect.suspend(() => onThreadRead(++reads)).pipe(
+          Effect.as(
+            threadId === THREAD || threadId === ThreadId.make("thread-b")
+              ? ({ projectId: PROJECT } as OrchestrationV2ThreadShell)
+              : null,
+          ),
         ),
     }),
   );
+};
 
 const layerVoice = <E>(
   settings: Layer.Layer<ServerSettings.ServerSettingsService, E>,
@@ -606,6 +622,8 @@ interface Subscription {
   readonly cli: FakeClaudeCli;
   readonly snapshot: Ref.Ref<ServerProvider>;
   readonly homePath: string;
+  /** Retires the instance, closing what it started, and registers a rebuilt one with its config. */
+  readonly rebuildInstance: Effect.Effect<void>;
 }
 
 /** The real voice sessions, cascade engine, Claude front model, SDK and runner, over a fake CLI. */
@@ -618,22 +636,38 @@ const subscription = <A, E>(
     readonly before?: (
       homePath: string,
     ) => Effect.Effect<void, never, FileSystem.FileSystem | Path.Path>;
+    readonly cli?: (cli: FakeClaudeCli) => void;
+    readonly onThreadRead?: (
+      read: number,
+      settings: ServerSettings.ServerSettingsService["Service"],
+    ) => Effect.Effect<void>;
   } = {},
 ) =>
   Effect.gen(function* () {
     const cli = yield* makeFakeClaudeCli();
+    options.cli?.(cli);
     const fileSystem = yield* FileSystem.FileSystem;
     const stateDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-voice-state-" });
     const homePath = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-voice-home-" });
     if (options.before) yield* options.before(homePath);
     const runners = yield* Layer.build(layerRunnerOverFakeCli(cli));
     const snapshot = yield* Ref.make(readyClaudeSnapshot(options.snapshot));
-    const { instance } = yield* makeTestClaudeInstance({ stateDir, homePath, snapshot }).pipe(
-      Effect.provideService(
-        ClaudeAdapterV2.ClaudeAgentSdkQueryRunner,
-        Context.get(runners, ClaudeAdapterV2.ClaudeAgentSdkQueryRunner),
-      ),
-    );
+    const scope = yield* Effect.scope;
+    // Each instance lives in its own scope, as the registry keeps it.
+    const build = Effect.gen(function* () {
+      const instanceScope = yield* Scope.fork(scope);
+      const { instance } = yield* makeTestClaudeInstance({ stateDir, homePath, snapshot }).pipe(
+        Effect.provideService(
+          ClaudeAdapterV2.ClaudeAgentSdkQueryRunner,
+          Context.get(runners, ClaudeAdapterV2.ClaudeAgentSdkQueryRunner),
+        ),
+        Scope.provide(instanceScope),
+      );
+      return { instance, scope: instanceScope };
+    });
+    let current = yield* build;
+    const instances = yield* Ref.make<ProviderInstance | undefined>(current.instance);
+    let settings: ServerSettings.ServerSettingsService["Service"] | undefined;
     const context = yield* Layer.build(
       layerVoice(
         ServerSettings.layerTest(
@@ -641,15 +675,23 @@ const subscription = <A, E>(
           options.policy,
         ),
         undefined,
-        layerData(yield* Ref.make<ProviderInstance | undefined>(instance)),
+        layerData(instances, (read) =>
+          options.onThreadRead && settings ? options.onThreadRead(read, settings) : Effect.void,
+        ),
       ),
     );
+    settings = Context.get(context, ServerSettings.ServerSettingsService);
     return yield* test({
       service: Context.get(context, VoiceSession.VoiceSessionService),
-      settings: Context.get(context, ServerSettings.ServerSettingsService),
+      settings,
       cli,
       snapshot,
       homePath,
+      rebuildInstance: Effect.gen(function* () {
+        yield* Scope.close(current.scope, Exit.void);
+        current = yield* build;
+        yield* Ref.set(instances, current.instance);
+      }).pipe(Effect.provide(NodeServices.layer), Effect.orDie),
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
@@ -847,7 +889,7 @@ describe("warm Claude front model", () => {
   });
 
   it.effect(
-    "an instance off for the project, outside the allow-list, signed out, unchecked or out of quota spawns nothing",
+    "an instance off for the project, outside the allow-list, signed out, unchecked, out of quota or under managed hooks is refused",
     () =>
       Effect.gen(function* () {
         const exhausted = {
@@ -881,13 +923,27 @@ describe("warm Claude front model", () => {
           [{ snapshot: { auth: { status: "unknown" } } }, "not-configured"],
           [{ snapshot: exhausted }, "usage-limit"],
           [{ settings: { voiceFrontModelConsent: { [ANTHROPIC]: false } } }, "consent-required"],
+          [
+            {
+              cli: (cli: FakeClaudeCli) => {
+                cli.hooksListing = {
+                  ...NO_MANAGED_HOOKS,
+                  policy: { ...NO_MANAGED_HOOKS.policy, policyHookCount: 1 },
+                };
+              },
+            },
+            "policy-blocked",
+          ],
         ] as const;
         for (const [options, code] of refusals) {
           yield* subscription(
             (h) =>
               Effect.gen(function* () {
                 assert.strictEqual(yield* refusedStart(h, SUBSCRIPTION), code);
-                assert.strictEqual(h.cli.children.length, 0);
+                // A managed hook is only known once the CLI is up; it never hears a turn.
+                assert.isTrue(h.cli.children.every((child) => child.exited));
+                assert.strictEqual(yield* h.cli.pendingTurns, 0);
+                if (code !== "policy-blocked") assert.strictEqual(h.cli.children.length, 0);
               }),
             options as Parameters<typeof subscription>[1],
           );
@@ -917,28 +973,198 @@ describe("warm Claude front model", () => {
     ),
   );
 
-  it.effect("an allowed-overage event that fills the window still hands on a clean reply", () =>
+  it.effect(
+    "a window spending extra usage, or another model's allowance, does not stop the next turn",
+    () =>
+      subscription(
+        (h) =>
+          Effect.gen(function* () {
+            const session = yield* openSubscription(h);
+            yield* session.send(say("u1", "push it"));
+            const turn = yield* h.cli.nextTurn;
+            turn.child.write(
+              claudeFrames.rateLimit({
+                status: "rejected",
+                rateLimitType: "five_hour",
+                utilization: 1,
+                resetsAt: 4_102_444_800,
+                overageStatus: "allowed",
+              }),
+            );
+            answer(turn, "Pushing. <send/>");
+            assert.deepStrictEqual(yield* session.next, delta("u1", "Pushing. "));
+            assert.deepStrictEqual(yield* session.next, verbatim("u1"));
+            assert.deepStrictEqual(yield* session.next, replyEnd("u1"));
+            const windows = (yield* Ref.get(h.snapshot)).usageLimits?.windows ?? [];
+            assert.strictEqual(windows.find(({ id }) => id === "five_hour")?.usedPercent, 100);
+
+            yield* session.send(say("u2", "and the lint"));
+            const next = yield* h.cli.nextTurn;
+            answer(next, "Clean.");
+            assert.deepStrictEqual(yield* session.next, delta("u2", "Clean."));
+            assert.deepStrictEqual(yield* session.next, replyEnd("u2"));
+          }),
+        {
+          snapshot: {
+            usageLimits: {
+              checkedAt: "2026-11-26T00:00:00.000Z",
+              windows: [
+                {
+                  id: "seven_day_sonnet",
+                  kind: "weekly",
+                  label: "Weekly · Sonnet",
+                  usedPercent: 100,
+                  resetsAt: "2099-01-01T00:00:00.000Z",
+                },
+                // What the probe reports for an account with extra usage on.
+                { id: "monthly_spend", kind: "monthly", label: "Monthly spend", usedPercent: 40 },
+              ],
+            },
+          },
+        },
+      ),
+  );
+
+  it.effect(
+    "a sign-in rotated after the turn's check fails only that turn, sending nothing",
+    () => {
+      const writeToken = (homePath: string, token: string) =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          yield* fileSystem
+            .writeFileString(
+              path.join(homePath, "settings.json"),
+              JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: token } }),
+            )
+            .pipe(Effect.orDie);
+        });
+      let rotate: (() => void) | undefined;
+      return subscription(
+        (h) =>
+          Effect.gen(function* () {
+            const session = yield* openSubscription(h);
+            yield* h.cli.nextSpawn;
+            yield* writeToken(h.homePath, "second-token");
+            const path = (yield* Path.Path).join(h.homePath, "settings.json");
+            // The CLI for the second token starts, then the token rotates again before the hand-off.
+            rotate = () =>
+              NodeFS.writeFileSync(
+                path,
+                JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: "third-token" } }),
+              );
+            yield* session.send(say("u1", "status"));
+            const second = yield* h.cli.nextSpawn;
+            assert.strictEqual(second.options.env.CLAUDE_CODE_OAUTH_TOKEN, "second-token");
+            assert.deepStrictEqual(yield* session.next, {
+              type: "error",
+              code: "turn-failed",
+              utteranceId: "u1",
+              reason: "failed",
+            });
+            assert.strictEqual(yield* h.cli.pendingTurns, 0);
+            assert.isTrue(second.exited);
+
+            yield* session.send(say("u2", "status"));
+            const turn = yield* h.cli.nextTurn;
+            assert.strictEqual(turn.child.options.env.CLAUDE_CODE_OAUTH_TOKEN, "third-token");
+          }),
+        {
+          before: (homePath) => writeToken(homePath, "first-token"),
+          cli: (cli) => {
+            cli.onSpawn = () => {
+              const run = rotate;
+              rotate = undefined;
+              run?.();
+            };
+          },
+        },
+      );
+    },
+  );
+
+  it.effect("a rebuilt instance replaces the CLI its predecessor closed", () =>
     subscription((h) =>
       Effect.gen(function* () {
         const session = yield* openSubscription(h);
-        yield* session.send(say("u1", "push it"));
-        const turn = yield* h.cli.nextTurn;
-        turn.child.write(
-          claudeFrames.rateLimit({
-            status: "rejected",
-            rateLimitType: "five_hour",
-            utilization: 1,
-            resetsAt: 4_102_444_800,
-            overageStatus: "allowed",
-          }),
-        );
-        answer(turn, "Pushing. <send/>");
-        assert.deepStrictEqual(yield* session.next, delta("u1", "Pushing. "));
-        assert.deepStrictEqual(yield* session.next, verbatim("u1"));
-        assert.deepStrictEqual(yield* session.next, replyEnd("u1"));
-        const windows = (yield* Ref.get(h.snapshot)).usageLimits?.windows ?? [];
-        assert.strictEqual(windows.find(({ id }) => id === "five_hour")?.usedPercent, 100);
+        yield* session.send(say("u1", "status"));
+        const first = yield* h.cli.nextTurn;
+        answer(first, "Fine.");
+        yield* session.next;
+        yield* session.next;
+
+        yield* h.rebuildInstance;
+        assert.isTrue(first.child.exited);
+        yield* session.send(say("u2", "and now"));
+        const second = yield* h.cli.nextTurn;
+        assert.notStrictEqual(second.child, first.child);
+        answer(second, "Done.");
+        assert.deepStrictEqual(yield* session.next, delta("u2", "Done."));
+        assert.deepStrictEqual(yield* session.next, replyEnd("u2"));
       }),
     ),
   );
+
+  it.effect("consent revoked after the turn's check stops the hand-off itself", () =>
+    subscription(
+      (h) =>
+        Effect.gen(function* () {
+          const session = yield* openSubscription(h);
+          const child = yield* h.cli.nextSpawn;
+          yield* session.send(say("u1", "push it"));
+          assert.deepStrictEqual(yield* session.next, {
+            type: "closed",
+            reason: "consent-required",
+          });
+          assert.isTrue(child.exited);
+          assert.strictEqual(yield* h.cli.pendingTurns, 0);
+        }),
+      {
+        // Read 2 is the turn's own check; the guard before the hand-off is read 3.
+        onThreadRead: (read, settings) =>
+          read === 2
+            ? settings
+                .updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } })
+                .pipe(Effect.orDie, Effect.asVoid)
+            : Effect.void,
+      },
+    ),
+  );
+
+  it.effect("a revocation during the hand-off's check lands after the CLI has the words", () => {
+    let holding: Deferred.Deferred<void> | undefined;
+    const entered = Deferred.makeUnsafe<void>();
+    return subscription(
+      (h) =>
+        Effect.gen(function* () {
+          const session = yield* openSubscription(h);
+          holding = Deferred.makeUnsafe<void>();
+          yield* session.send(say("u1", "push it"));
+          yield* Deferred.await(entered);
+          const revoking = yield* h.settings
+            .updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } })
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          // The check holds the settings, so the revocation waits for the hand-off.
+          assert.isTrue((yield* h.settings.getSettings).voiceFrontModelConsent[ANTHROPIC]);
+          yield* Deferred.succeed(holding, undefined);
+          const turn = yield* h.cli.nextTurn;
+          assert.strictEqual(turn.content.includes("push it"), true);
+          yield* Fiber.join(revoking);
+          answer(turn, "Pushing.");
+          yield* session.next;
+          yield* session.next;
+          yield* session.send(say("u2", "and the rest"));
+          assert.deepStrictEqual(yield* session.next, {
+            type: "closed",
+            reason: "consent-required",
+          });
+        }),
+      {
+        onThreadRead: (read) =>
+          read === 3 && holding !== undefined
+            ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(holding)))
+            : Effect.void,
+      },
+    );
+  });
 });

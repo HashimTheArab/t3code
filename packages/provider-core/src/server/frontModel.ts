@@ -7,7 +7,7 @@ import type * as Stream from "effect/Stream";
 /**
  * Why a front-model request failed, as a code only: vendor text and request details can echo the
  * key or the user's words. `incomplete` is a reply cut short (output limit, refusal, no end);
- * `usage-limit` and `auth-failed` mean the account can no longer run it.
+ * `usage-limit`, `auth-failed` and `policy-blocked` mean the instance can no longer run it.
  */
 export class FrontModelError extends Schema.TaggedError<FrontModelError>()("FrontModelError", {
   reason: Schema.Literals([
@@ -15,16 +15,16 @@ export class FrontModelError extends Schema.TaggedError<FrontModelError>()("Fron
     "incomplete",
     "usage-limit",
     "auth-failed",
+    "policy-blocked",
   ]),
   status: Schema.optional(Schema.Number),
 }) {}
 
 /** A provider instance's own model as a voice front model, on the user's sign-in. */
 export interface ProviderFrontModel {
-  readonly model: string; // checked against the instance's usage windows
-  /** Where this instance would send the user's words now, or why it cannot. */
+  /** Where this instance would send the user's words now, or why it cannot, quota included. */
   authorize(): Effect.Effect<
-    FrontModelRoute | { readonly unavailable: "not-configured" | "policy-blocked" }
+    FrontModelRoute | { readonly unavailable: "not-configured" | "policy-blocked" | "usage-limit" }
   >;
 }
 

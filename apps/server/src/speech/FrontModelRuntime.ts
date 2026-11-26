@@ -10,7 +10,6 @@ import {
   VOICE_REWRITE_MAX_CHARS,
 } from "@t3tools/contracts";
 import { FrontModelError, type FrontModelRoute } from "@t3tools/provider-core/server/frontModel";
-import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -154,9 +153,7 @@ const providerInstanceRuntime = (
     if (snapshot.auth.status !== "authenticated") {
       return { unavailable: "not-configured" } as const;
     }
-    if (exhaustedUsageWindow(snapshot, yield* Clock.currentTimeMillis, frontModel.model)) {
-      return { unavailable: "usage-limit" } as const;
-    }
+    // Quota rules differ per provider (model scopes, overage), so the instance applies its own.
     return yield* frontModel.authorize();
   }),
   open: (grant, system, recheck, threadId) =>
@@ -173,7 +170,8 @@ const providerInstanceRuntime = (
 
 const isAccountLoss = (
   reason: FrontModelError["reason"],
-): reason is "usage-limit" | "auth-failed" => reason === "usage-limit" || reason === "auth-failed";
+): reason is "usage-limit" | "auth-failed" | "policy-blocked" =>
+  reason === "usage-limit" || reason === "auth-failed" || reason === "policy-blocked";
 
 type Exchange = {
   readonly user: string;
@@ -241,21 +239,33 @@ export const makeCascadeEngine = (
     // The one close path: the session closes with `code`, which cancels any turn in flight.
     const lose = (code: FrontModelUnavailable) =>
       Queue.fail(events, error("events", { unavailable: code })).pipe(Effect.asVoid);
-    // Under one snapshot, so a revocation lands either before the check or after `send`.
+    // Under one snapshot, so a revocation lands either before the check or after `send`. A new
+    // launch (a rotated sign-in) fails only this turn; the next one reopens on it.
     const recheck = (grant: FrontModelGrant, send: Effect.Effect<void> = Effect.void) =>
       settings
         .withSettingsSnapshot((snapshot) =>
           check(snapshot).pipe(
-            Effect.flatMap((now) =>
-              typeof now !== "string" && now.destination === grant.destination
-                ? send.pipe(Effect.as(true))
-                : lose(typeof now === "string" ? now : "consent-required").pipe(Effect.as(false)),
-            ),
+            Effect.flatMap((now) => {
+              if (typeof now === "string" || now.destination !== grant.destination) {
+                return lose(typeof now === "string" ? now : "consent-required").pipe(
+                  Effect.as("lost" as const),
+                );
+              }
+              return now.launch === grant.launch
+                ? send.pipe(Effect.as("sent" as const))
+                : Effect.succeed("relaunch" as const);
+            }),
           ),
         )
         .pipe(
           Effect.mapError(() => new FrontModelError({ reason: "failed" })),
-          Effect.flatMap((sent) => (sent ? Effect.void : Effect.interrupt)),
+          Effect.flatMap((outcome) =>
+            outcome === "sent"
+              ? Effect.void
+              : outcome === "lost"
+                ? Effect.interrupt
+                : Effect.fail(new FrontModelError({ reason: "failed" })),
+          ),
         );
 
     let live: {
@@ -272,7 +282,13 @@ export const makeCascadeEngine = (
     const ensure = (grant: FrontModelGrant) =>
       Effect.suspend(() => {
         const current = live;
-        if (current !== null && current.launch === grant.launch) return Effect.succeed(current);
+        // A session its instance retired is no longer reusable, though its launch is unchanged.
+        if (
+          current !== null &&
+          current.launch === grant.launch &&
+          current.session.reusable?.() !== false
+        )
+          return Effect.succeed(current);
         return (current === null ? Effect.void : close(current)).pipe(
           Effect.andThen(
             Effect.uninterruptibleMask((restore) =>
@@ -303,6 +319,16 @@ export const makeCascadeEngine = (
       return spent ? close(current) : Effect.void;
     });
     yield* ensure(opened).pipe(Effect.mapError(({ reason }) => failed("open", reason)));
+    // Null once the instance can no longer run it; the session then closes with why.
+    const ensureLive = (grant: FrontModelGrant) =>
+      ensure(grant).pipe(
+        Effect.catchTags({
+          FrontModelError: ({ reason }) =>
+            isAccountLoss(reason)
+              ? lose(reason).pipe(Effect.as(null))
+              : Effect.fail(failed("turn", reason)),
+        }),
+      );
 
     let committed: FrontModelHistory = history;
     let last: Exchange | null = null;
@@ -315,9 +341,8 @@ export const makeCascadeEngine = (
       last = exchange;
       const grant = yield* fresh("turn");
       if (typeof grant === "string") return yield* lose(grant).pipe(Effect.as(null));
-      const runner = yield* ensure(grant).pipe(
-        Effect.mapError(({ reason }) => failed("turn", reason)),
-      );
+      const runner = yield* ensureLive(grant);
+      if (runner === null) return null;
       runner.turns++;
       const parser = createReplyParser();
       const finish = yield* runner.session
@@ -386,8 +411,8 @@ export const makeCascadeEngine = (
       prewarm: Effect.gen(function* () {
         const grant = yield* fresh("turn");
         if (typeof grant === "string") return yield* lose(grant);
-        const { session } = yield* ensure(grant);
-        yield* session.prewarm(grant);
+        const runner = yield* ensureLive(grant);
+        if (runner !== null) yield* runner.session.prewarm(grant);
       }).pipe(
         Effect.catch((cause) =>
           Effect.logInfo("front model prewarm failed", {
