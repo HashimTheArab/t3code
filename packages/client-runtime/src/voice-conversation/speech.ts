@@ -42,10 +42,11 @@ export const PCM_SAMPLE_RATE = 24_000; // rendered voices deliver mono PCM16 at 
 
 /** Synthesizes one segment, streaming its audio; stops producing once `signal` aborts. */
 export interface PcmSource {
+  // A generator, so nothing runs (or throws) before the player starts the segment.
   stream(
     segment: string,
     options: { readonly voice: SpeechVoice; readonly rate: number; readonly signal: AbortSignal },
-  ): AsyncIterable<Int16Array>;
+  ): AsyncGenerator<Int16Array>;
 }
 
 /** The page's one output for rendered audio; a new segment replaces the one playing. */
@@ -69,14 +70,11 @@ export function createRenderedSpeechOutput(deps: {
   const { source, player } = deps;
   return {
     kind: "rendered",
-    speak(segment, { voice, rate, signal, onStart }) {
-      // Opened by the player, so it starts the segment (and its playedMs) before any failure.
-      const chunks = {
-        [Symbol.asyncIterator]: () =>
-          source.stream(segment, { voice, rate, signal })[Symbol.asyncIterator](),
-      };
-      return player.play(chunks, { signal, ...(onStart ? { onStart } : {}) });
-    },
+    speak: (segment, { voice, rate, signal, onStart }) =>
+      player.play(source.stream(segment, { voice, rate, signal }), {
+        signal,
+        ...(onStart ? { onStart } : {}),
+      }),
     cue: deps.cue,
     pause: () => player.pause(),
     resume: () => player.resume(),
@@ -106,10 +104,9 @@ export interface SpeechClause {
   audio(latencyMs?: number): void;
   /**
    * Once, however it leaves the queue. `reached`: its sound ended on its own, or Voice off turned
-   * replies into captions only, so the user reads it instead. `heardMs`: a rendered clause cut
-   * mid-sound, how much of its audio had played.
+   * replies into captions only, so the user reads it instead.
    */
-  done(reached: boolean, heardMs?: number): void;
+  done(reached: boolean, heardMs?: number): void; // heardMs: audio played before a rendered cut
 }
 
 type Item =

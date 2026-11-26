@@ -26,12 +26,9 @@ function toBuffer(audio: AudioContext, pcm: Int16Array) {
 export function createPcmPlayer(
   context: () => AudioContext | undefined = notificationAudioContext,
 ): PcmPlayer {
-  let current: {
-    stop(reason: unknown): void;
-    pause(): void;
-    resume(): void;
-    playedMs(): number;
-  } | null = null;
+  let current:
+    | (Pick<PcmPlayer, "pause" | "resume" | "playedMs"> & { stop(reason: unknown): void })
+    | null = null;
   let lastMs = 0;
 
   return {
@@ -43,7 +40,7 @@ export function createPcmPlayer(
         return Promise.reject(new Error("Rendered speech needs the audio output primed at start"));
       }
       return new Promise<void>((resolve, reject) => {
-        const parts: Part[] = []; // not yet played out, in order
+        let parts: Part[] = []; // not yet played out, in order
         let iterator: AsyncIterator<Int16Array> | null = null;
         let played = 0; // seconds played by parts that left `parts` or were paused
         let nextAt = -Infinity; // where the scheduled audio ends
@@ -73,9 +70,7 @@ export function createPcmPlayer(
             part.node.stop();
             part.node = null;
           }
-          for (let index = parts.length - 1; index >= 0; index--) {
-            if (parts[index]!.offset >= parts[index]!.buffer.duration) parts.splice(index, 1);
-          }
+          parts = parts.filter((part) => part.offset < part.buffer.duration);
         };
 
         const finish = (error?: unknown) => {

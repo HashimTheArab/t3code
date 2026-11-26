@@ -103,6 +103,16 @@ type Play = (
   onStart?: (latencyMs?: number) => void,
 ) => Promise<void>;
 
+// Records each sound in `sounds`; it ends when the test resolves its `done`.
+function recordSounds(sounds: FakeSound[], gateOpen: () => boolean): Play {
+  return (text, voice, rate, signal, onStart) => {
+    const done = deferred<void>();
+    const settled = done.promise;
+    sounds.push({ text, voice, rate, signal, gateOpen: gateOpen(), done, onStart, settled });
+    return done.promise;
+  };
+}
+
 // A rendered voice fakes its engine and audio device: each segment is one 100 ms chunk, and its
 // stream stays open until the test ends the sound.
 function fakeOutput(kind: SpeechOutput["kind"], sounds: FakeSound[], play: Play): SpeechOutput {
@@ -118,12 +128,10 @@ function fakeOutput(kind: SpeechOutput["kind"], sounds: FakeSound[], play: Play)
   let playedMs = 0;
   const output = createRenderedSpeechOutput({
     source: {
-      stream(text, { voice, rate, signal }) {
+      async *stream(text, { voice, rate, signal }) {
         const ended = play(text, voice, rate, signal);
-        return (async function* () {
-          yield new Int16Array(2_400);
-          await ended;
-        })();
+        yield new Int16Array(2_400);
+        await ended;
       },
     },
     player: {
@@ -350,12 +358,7 @@ async function harness(
   const sounds: FakeSound[] = [];
   const requests = new Map<string, string | null>(); // open requests and their summaries
   const gateOpen = () => capture.gate.at(-1) ?? capture.gatedAtOpen === false;
-  const play: Play = (text, voice, rate, signal, onStart) => {
-    const done = deferred<void>();
-    const settled = done.promise;
-    sounds.push({ text, voice, rate, signal, gateOpen: gateOpen(), done, onStart, settled });
-    return done.promise;
-  };
+  const play = recordSounds(sounds, gateOpen);
   // Granted capture delivers its first frame at once.
   const grant = async () => {
     capture.live = true;
@@ -2129,21 +2132,11 @@ describe.each<SpeechOutput["kind"]>(["device", "rendered"])("conversation speech
   it("a clause cut mid-sound reports the audio it played where the output can tell", async () => {
     const sounds: FakeSound[] = [];
     const queue = createSpeechQueue({
-      output: fakeOutput(output, sounds, (text, voice, rate, signal) => {
-        const done = deferred<void>();
-        const settled = done.promise;
-        sounds.push({
-          text,
-          voice,
-          rate,
-          signal,
-          gateOpen: false,
-          done,
-          onStart: undefined,
-          settled,
-        });
-        return done.promise;
-      }),
+      output: fakeOutput(
+        output,
+        sounds,
+        recordSounds(sounds, () => false),
+      ),
       voice: () => ({ id: null, language: "en", rate: 1 }),
       requestSummary: () => undefined,
       uiLocale: () => "en",
