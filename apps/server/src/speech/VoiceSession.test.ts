@@ -216,9 +216,9 @@ it.effect(
       assert.deepStrictEqual(yield* session.next, delta("r3", "u3", "Stopping."));
       assert.deepStrictEqual((yield* takeCalls(fake.calls, 6)).slice(1), [
         { type: "turn", utteranceId: "u1", transcript: "status" },
-        { type: "interrupt", replyId: "r1", heardChars: 4 },
+        { type: "interrupt", heardChars: 4 },
         { type: "turn", utteranceId: "u2", transcript: "which ones" },
-        { type: "interrupt", replyId: "r2", heardChars: 2 },
+        { type: "interrupt", heardChars: 2 },
         { type: "turn", utteranceId: "u3", transcript: "stop" },
       ]);
     }).pipe(Effect.scoped),
@@ -317,7 +317,7 @@ it.effect("a cut keeps the turn busy until the engine applied it, and a lost cut
       .pipe(Effect.forkScoped);
     assert.deepStrictEqual((yield* takeCalls(fake.calls, 3)).slice(1), [
       { type: "turn", utteranceId: "u1", transcript: "status" },
-      { type: "interrupt", replyId: "r1", heardChars: 4 },
+      { type: "interrupt", heardChars: 4 },
     ]);
     assert.strictEqual(
       yield* session.refused({ type: "utterance", utteranceId: "u2", transcript: "which ones" }),
@@ -396,7 +396,7 @@ it.effect(
       yield* session.send({ type: "interrupt", replyId: "r1", heardChars: 3 });
       assert.deepStrictEqual((yield* takeCalls(fake.calls, 4)).slice(1), [
         { type: "turn", utteranceId: "u1", transcript: "read it" },
-        { type: "interrupt", replyId: "r1", heardChars: 3 },
+        { type: "interrupt", heardChars: 3 },
         cancelled("turn"),
       ]);
       yield* session.send({ type: "utterance", utteranceId: "u2", transcript: "the second" });

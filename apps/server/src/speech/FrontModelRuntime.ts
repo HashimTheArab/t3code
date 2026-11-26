@@ -35,16 +35,16 @@ import { createReplyParser, FRONT_MODEL_PROMPT, frontModelTurn } from "./frontMo
 import * as VoiceEngine from "./VoiceEngine.ts";
 
 /** What one settings snapshot lets a runtime dispatch to. */
-export interface FrontModelGrant {
+interface FrontModelGrant {
   readonly destination: string; // where the user's words go; consent is recorded per destination
   readonly launch?: string; // what a live runtime was started with; another one reopens it
 }
 
 /**
  * A model the voice front can run on. The `cascade` engine owns the rest: consent, history,
- * pre-warm, the standby grace and recycling.
+ * pre-warm and recycling.
  */
-export interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGrant> {
+interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGrant> {
   readonly kind: FrontModelRuntimeSelection["kind"];
   /**
    * This runtime's eligibility: where `settings` would dispatch, or why not. A spent usage window
@@ -63,7 +63,7 @@ export interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGra
   ): Effect.Effect<FrontModelRuntimeSession<Grant>, FrontModelError, Scope.Scope>;
 }
 
-export interface FrontModelRuntimeSession<Grant extends FrontModelGrant = FrontModelGrant> {
+interface FrontModelRuntimeSession<Grant extends FrontModelGrant = FrontModelGrant> {
   /** One reply's text deltas, dispatched with `grant`; ending the stream early aborts it. */
   turn(grant: Grant, message: string): Stream.Stream<string, FrontModelError>;
   prewarm(grant: Grant): Effect.Effect<void, FrontModelError>;
@@ -402,7 +402,7 @@ const makeCascadeEngine = (
           stateBlock = block;
         }),
       // The session lets through only a cut of the current reply, which `last` holds.
-      interrupt: ({ heardChars }) =>
+      interrupt: (heardChars) =>
         Effect.sync(() => {
           if (last !== null) last.heardChars = heardChars;
         }),

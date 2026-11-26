@@ -1,4 +1,3 @@
-import type { ThreadId } from "@t3tools/contracts";
 import {
   FrontModelError,
   type FrontModelRoute,
@@ -449,8 +448,7 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
             launch: [...spawned, snapshot.auth.email ?? "", snapshot.auth.workspaceId ?? ""].join(
               "\0",
             ),
-            open: ({ system }: { readonly threadId: ThreadId; readonly system: string }) =>
-              openSession(system),
+            open: ({ system }) => openSession(system),
           } satisfies FrontModelRoute;
         }),
       ),

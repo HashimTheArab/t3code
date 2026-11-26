@@ -433,7 +433,7 @@ const make = Effect.gen(function* () {
         return yield* inSession(
           session,
           engine
-            .interrupt({ replyId: message.replyId, heardChars: message.heardChars })
+            .interrupt(message.heardChars)
             .pipe(Effect.andThen(turn.fiber === null ? Effect.void : Fiber.interrupt(turn.fiber))),
         ).pipe(
           Effect.onExit((exit) =>

@@ -49,10 +49,7 @@ export interface VoiceEngineSession {
    * The last reply was cut after `heardChars`; it always arrives before the next turn, and the
    * session drops the rest of that reply.
    */
-  readonly interrupt: (input: {
-    readonly replyId: string;
-    readonly heardChars: number;
-  }) => Effect.Effect<void>;
+  readonly interrupt: (heardChars: number) => Effect.Effect<void>;
   /** A hint that a turn is likely soon, so a sleeping runtime wakes; never sent during a turn. */
   readonly prewarm: Effect.Effect<void>;
   /** Ending or failing closes the voice session. */
