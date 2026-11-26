@@ -163,6 +163,34 @@ function makeWindow(
   };
 }
 
+/** A rejected window does not block while the account may spend overage. */
+export const claudeOverageAllowed = (
+  info: Pick<SDKRateLimitInfo, "isUsingOverage" | "overageInUse"> & {
+    readonly overageStatus?: string | undefined;
+  },
+) =>
+  info.overageStatus === "allowed" ||
+  info.overageStatus === "allowed_warning" ||
+  info.isUsingOverage === true ||
+  info.overageInUse === true;
+
+// The CLI throttles unchanged rate_limit_event frames, but repeats this
+// undeclared payload on each blocked assistant response.
+export const isClaudeBlockedAssistantRateLimit = Schema.is(
+  Schema.Struct({
+    api_error_params: Schema.Struct({
+      rate_limit_info: Schema.Struct({
+        status: Schema.Literal("rejected"),
+        rateLimitType: Schema.optionalKey(Schema.Unknown),
+        resetsAt: Schema.optionalKey(Schema.Unknown),
+        overageStatus: Schema.optionalKey(Schema.String),
+        isUsingOverage: Schema.optionalKey(Schema.Boolean),
+        overageInUse: Schema.optionalKey(Schema.Boolean),
+      }),
+    }),
+  }),
+);
+
 /** Stream utilization is 0-1. Drop unnamed overage buckets until probed to avoid unreconcilable rows. */
 export function claudeRateLimitEventToUpdate(
   info: SDKRateLimitInfo,

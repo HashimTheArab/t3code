@@ -973,7 +973,11 @@ const layerMakeRoutes = Layer.mergeAll(
   // One registry shared by every connection; the same TextGenerators instance text generation uses.
   Layer.provide(
     VoiceSession.layer.pipe(
-      Layer.provide(FrontModelRuntime.layer.pipe(Layer.provide(TextGenerators.layer))),
+      Layer.provide(
+        FrontModelRuntime.layer.pipe(
+          Layer.provide(Layer.merge(TextGenerators.layer, ProjectionStoreV2.layer)),
+        ),
+      ),
     ),
   ),
   Layer.provide(layerServerSettings),

@@ -26,6 +26,7 @@ import {
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { claudeUsageReader } from "./claudeUsage.ts";
+import { makeClaudeFrontModel } from "./ClaudeFrontModel.ts";
 import { makeClaudeScopedLimitNames } from "../claudeUsageLimits.ts";
 import * as ClaudeResetCredits from "../claudeResetCredits.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
@@ -352,6 +353,20 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       ),
     );
 
+    const frontModel = yield* makeClaudeFrontModel({
+      instanceId,
+      displayName,
+      config: effectiveConfig,
+      processEnv,
+      stateDir,
+      snapshot,
+      modelCatalog,
+      probedModels: Ref.get(lastGoodCapabilities).pipe(
+        Effect.map((capabilities) => capabilities?.models),
+      ),
+      scopedLimitNames,
+    });
+
     // Same rules as Codex: serialised on the config directory that holds the
     // login, one request id kept until Claude answers (a cooldown or rate
     // limit is an answer), then a re-probe.
@@ -442,6 +457,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         ),
       orchestrationAdapter,
       textGeneration,
+      frontModel,
       consumeResetCredit,
     } satisfies ProviderInstance;
   }),
