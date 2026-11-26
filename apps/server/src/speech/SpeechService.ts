@@ -40,12 +40,7 @@ import {
   SPEECH_MODELS,
   type SpeechModel,
 } from "./model.ts";
-import {
-  createEndpointer,
-  type EndpointerEvent,
-  TURN_VERDICT_MS,
-  VAD_FRAME_SAMPLES,
-} from "./endpointer.ts";
+import { createEndpointer, type EndpointerEvent, VAD_FRAME_SAMPLES } from "./endpointer.ts";
 import {
   listNativeSpeechGpuDevices,
   loadNativeSpeechModel,
@@ -226,8 +221,8 @@ const UNLOAD_MILLISECONDS: Record<Exclude<SpeechModelUnloadTimeout, "never">, nu
 // A VAD request that misses its deadline kills the worker, so a late reply can never reach another stream.
 const VAD_LOAD_DEADLINE = "5 seconds";
 const VAD_CALL_DEADLINE = "2 seconds";
-// A bound stream scores no frame while its ask is out, so the ask may not outlast the silence rule.
-const TURN_PREDICT_DEADLINE = Duration.millis(TURN_VERDICT_MS);
+// A verdict after the 22nd silent frame can no longer extend the pause.
+const TURN_PREDICT_DEADLINE = "1 second";
 const TURN_RETRY_MILLISECONDS = 10 * 60_000;
 // A second recording waits this long for the single slot before it is refused as busy.
 const SLOT_WAIT_MILLISECONDS = 2_000;
@@ -1125,6 +1120,7 @@ const make = Effect.gen(function* () {
     let byteLength = 0;
     let scored = 0; // samples Silero has scored; Smart Turn judges only these
     let cutoff: number | undefined;
+    let ignoredPause: number | undefined; // its verdict came too late for a bound stream's wait
     // A local transcription of a held provisional endpoint, reused only for the same range. A
     // discarded one is awaited, not interrupted: interrupting kills the speech process.
     let prefetch:
@@ -1155,20 +1151,27 @@ const make = Effect.gen(function* () {
         Effect.andThen(transcribeRange(end)),
       );
     const applyVerdict = (pause: number) => (probability: number) => {
+      if (pause === ignoredPause) return;
       if (probability <= SMART_TURN_UNFINISHED) endpointer.extend(pause);
       if (provisional && probability >= SMART_TURN_FINISHED) endpointer.endEarly(pause);
     };
-    const judge = (end: number) => {
+    const ask = (end: number) => {
       const worker = turn;
       const pause = worker ? endpointer.askTurn() : undefined;
-      return worker && pause !== undefined
-        ? judgePause(
-            worker,
-            copyReceived(Math.max(0, end - SMART_TURN_SAMPLES), end),
-            applyVerdict(pause),
-          )
-        : Effect.void;
+      if (!worker || pause === undefined) return undefined;
+      const pcm = copyReceived(Math.max(0, end - SMART_TURN_SAMPLES), end);
+      return { pause, judging: judgePause(worker, pcm, applyVerdict(pause)) };
     };
+    // Scoring waits for the verdict only as long as the silence rule would; a later one is ignored
+    // for that pause, and the ask keeps running in the service scope, so its worker survives.
+    const judgeInline = Effect.fnUntraced(function* (end: number) {
+      const asked = ask(end);
+      if (!asked) return;
+      const budget = endpointer.silenceLeftMs();
+      const judging = yield* Effect.forkIn(asked.judging, scope);
+      if (Option.isNone(yield* Fiber.await(judging).pipe(Effect.timeoutOption(budget))))
+        ignoredPause = asked.pause;
+    });
     const stream: EndpointingStream = {
       feed: Effect.fnUntraced(function* (bytes) {
         if (cutoff !== undefined) return [];
@@ -1205,7 +1208,7 @@ const make = Effect.gen(function* () {
             scored += VAD_FRAME_SAMPLES;
             if (held !== undefined && endpointer.held === undefined && !endpointer.done)
               yield* Metrics.increment(Metrics.voiceFalseCutoffs, { merged: "true" });
-            yield* judge(scored);
+            yield* judgeInline(scored);
           }
         } else events.push(...endpointer.push(probabilities.value));
         for (const event of events) {
@@ -1218,7 +1221,8 @@ const make = Effect.gen(function* () {
         if (held !== undefined && !transcribe && prefetch?.end !== held && idle) {
           prefetch = { end: held, fiber: yield* Effect.forkIn(transcribeRange(held), streamScope) };
         }
-        if (!provisional) yield* judge(byteLength / 4).pipe(Effect.forkIn(streamScope));
+        const asked = provisional ? undefined : ask(byteLength / 4);
+        if (asked) yield* Effect.forkIn(asked.judging, streamScope);
         return events;
       }),
       finish: (endSample) =>

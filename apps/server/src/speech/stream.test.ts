@@ -1875,27 +1875,76 @@ it.live(
     ),
 );
 
+const directLayer = speechLayer.pipe(Layer.provide(NodeServices.layer));
+const silentFrames = (frames: number) => new Uint8Array(samples(frames * 512, 0).buffer);
+/** A stream opened on the service itself, with Smart Turn loaded and `speech` scored. */
+const openDirect = (provisional: boolean) =>
+  Effect.gen(function* () {
+    const stream = (yield* (yield* SpeechService.SpeechService).startEndpointingStream(
+      DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+      undefined,
+      provisional,
+    ))!;
+    yield* wait(journal.seen("turn-loaded:0"));
+    expect(yield* stream.feed(new Uint8Array(speech.buffer))).toEqual([
+      { type: "speech-start", startSample: 0 },
+    ]);
+    return stream;
+  });
+/** A second unbound stream's first pause asks the same worker again. */
+const asksAgain = Effect.gen(function* () {
+  expect(turnWorkers[0]?.dispose).not.toHaveBeenCalled();
+  const stream = yield* openDirect(false);
+  yield* stream.feed(silentFrames(6));
+  yield* wait(journal.seen("turn-asked:0:2"));
+  expect(loadTurn).toHaveBeenCalledOnce();
+}).pipe(Effect.scoped);
+
 it.effect("a stalled Smart Turn ask on a bound stream ends the pause by the 22-frame rule", () =>
   Effect.gen(function* () {
     loadTurn.mockImplementation(async () => fakeTurn());
-    const speechService = yield* SpeechService.SpeechService;
-    const stream = yield* speechService.startEndpointingStream(
-      DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-      undefined,
-      true,
-    );
-    yield* wait(journal.seen("turn-loaded:0"));
-    expect(yield* stream!.feed(new Uint8Array(speech.buffer))).toEqual([
-      { type: "speech-start", startSample: 0 },
-    ]);
-    // All 22 silent frames are already here; only the ask at the sixth can hold them back.
-    const feeding = yield* stream!
-      .feed(new Uint8Array(samples(22 * 512, 0).buffer))
-      .pipe(Effect.forkChild);
+    yield* Effect.gen(function* () {
+      const stream = yield* openDirect(true);
+      // All 22 silent frames are already here; only the ask at the sixth can hold them back.
+      const feeding = yield* stream.feed(silentFrames(22)).pipe(Effect.forkChild);
+      yield* wait(journal.seen("turn-asked:0:1"));
+      yield* TestClock.adjust("511 millis");
+      expect(feeding.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 millis");
+      expect(yield* Fiber.join(feeding)).toEqual([finalCut]);
+    }).pipe(Effect.scoped);
+    // Missing the silence budget is not a worker fault: Smart Turn stays loaded and enabled.
+    turnWorkers[0]!.verdicts[0]!.resolve(0.9);
+    yield* asksAgain;
+  }).pipe(Effect.provide(directLayer)),
+);
+
+it.effect("a bound stream ignores a verdict that lands after its wait gave up", () =>
+  Effect.gen(function* () {
+    loadTurn.mockImplementation(async () => fakeTurn());
+    const stream = yield* openDirect(true);
+    const feeding = yield* stream.feed(silentFrames(6)).pipe(Effect.forkChild);
     yield* wait(journal.seen("turn-asked:0:1"));
-    yield* TestClock.adjust("511 millis");
-    expect(feeding.pollUnsafe()).toBeUndefined();
-    yield* TestClock.adjust("1 millis");
-    expect(yield* Fiber.join(feeding)).toEqual([finalCut]);
-  }).pipe(Effect.scoped, Effect.provide(speechLayer.pipe(Layer.provide(NodeServices.layer)))),
+    yield* TestClock.adjust("512 millis");
+    expect(yield* Fiber.join(feeding)).toEqual([]);
+    yield* answer(0, 1, 0.9);
+    // Scored late, the pause still ends on the 22-frame rule and never provisionally.
+    expect(yield* stream.feed(silentFrames(16))).toEqual([finalCut]);
+  }).pipe(Effect.scoped, Effect.provide(directLayer)),
+);
+
+it.effect("an unbound stream applies a verdict slower than 600 ms and keeps Smart Turn", () =>
+  Effect.gen(function* () {
+    loadTurn.mockImplementation(async () => fakeTurn());
+    yield* Effect.gen(function* () {
+      const stream = yield* openDirect(false);
+      expect(yield* stream.feed(silentFrames(6))).toEqual([]);
+      yield* wait(journal.seen("turn-asked:0:1"));
+      yield* TestClock.adjust("700 millis");
+      yield* answer(0, 1, 0.2);
+      // The unfinished thought holds the pause past the 22nd silent frame.
+      expect(yield* stream.feed(silentFrames(16))).toEqual([]);
+    }).pipe(Effect.scoped);
+    yield* asksAgain;
+  }).pipe(Effect.provide(directLayer)),
 );
