@@ -33,14 +33,19 @@ interface VoiceLock {
   readonly release: () => void;
 }
 
-// The origin's one voice lock, taken before any microphone without waiting: null without Web
-// Locks, and a grant that lands after `signal` aborted is never kept.
-async function takeVoiceLock(signal: AbortSignal): Promise<VoiceLock | null> {
-  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
-  if (locks === undefined) return null;
+/**
+ * An origin Web Lock taken without waiting: null while a conflicting holder has it. A grant that
+ * lands after `signal` aborted is released, and the call rejects with the abort.
+ */
+export async function takeLock(
+  locks: LockManager,
+  name: string,
+  mode: LockMode,
+  signal: AbortSignal,
+): Promise<VoiceLock | null> {
   const granted = Promise.withResolvers<VoiceLock | null>();
   locks
-    .request("t3code:voice", { ifAvailable: true }, (lock) => {
+    .request(name, { mode, ifAvailable: true }, (lock) => {
       if (lock === null) return granted.resolve(null);
       const held = Promise.withResolvers<void>();
       granted.resolve({ release: () => held.resolve() });
@@ -48,11 +53,19 @@ async function takeVoiceLock(signal: AbortSignal): Promise<VoiceLock | null> {
     })
     .catch(granted.reject);
   const lock = await granted.promise;
-  if (lock === null) throw new VoiceBusyError();
-  if (signal.aborted) {
+  if (lock !== null && signal.aborted) {
     lock.release();
     signal.throwIfAborted();
   }
+  return lock;
+}
+
+// The origin's one voice lock, taken before any microphone without waiting; null without Web Locks.
+async function takeVoiceLock(signal: AbortSignal): Promise<VoiceLock | null> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (locks === undefined) return null;
+  const lock = await takeLock(locks, "t3code:voice", "exclusive", signal);
+  if (lock === null) throw new VoiceBusyError();
   return lock;
 }
 

@@ -78,6 +78,7 @@
     "lucide-react": "^0.564.0",
     "pdfjs-dist": "6.4.299",
     "pele": "catalog:",
+    "phonon-tts": "0.7.1",
     "property-information": "^7.2.0",
     "react": "catalog:",
     "react-dom": "catalog:",

@@ -286,6 +286,13 @@
   ],
   "packageOverrides": [
     {
+      "name": "phonon-tts",
+      "version": "0.7.1",
+      "license": "MIT OR Apache-2.0",
+      "sourceUrl": "https://github.com/gradium-ai/xn-ptts/tree/main/ptts-wasm",
+      "noticeFile": "scripts/licenses/phonon-tts.LICENSE"
+    },
+    {
       "name": "onnxruntime-web",
       "version": "1.31.1",
       "license": "MIT",
