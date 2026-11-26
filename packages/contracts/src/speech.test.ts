@@ -197,6 +197,8 @@ const voiceEvents: ReadonlyArray<VoiceSessionEvent> = [
   { type: "error", code: "turn-failed", utteranceId: "u1", reason: "rejected-key" },
   { type: "closed", reason: "idle" },
   { type: "closed", reason: "consent-required" },
+  { type: "closed", reason: "usage-limit" },
+  { type: "closed", reason: "auth-failed" },
 ];
 
 const decodeVoiceMessage = Schema.decodeUnknownSync(VoiceSessionClientMessage);
@@ -220,7 +222,9 @@ it("voice session messages round-trip and unknown or out-of-bounds ones are reje
   };
   expect(decodeVoiceStart(cascade)).toEqual(cascade);
   expect(() => decodeVoiceStart({ ...cascade, runtime: { kind: "claude" } })).toThrow();
-  for (const code of ["session-limit", "policy-blocked"] as const) {
+  const subscription = { ...cascade, runtime: { kind: "providerInstance", instanceId: "claude" } };
+  expect(decodeVoiceStart(subscription)).toEqual(subscription);
+  for (const code of ["session-limit", "policy-blocked", "usage-limit", "auth-failed"] as const) {
     expect(encodeVoiceError(new VoiceSessionError({ code }))).toEqual({
       _tag: "VoiceSessionError",
       code,

@@ -509,6 +509,11 @@ export const FrontModelRuntimeSelection = Schema.Union([
     instanceId: ProviderInstanceId,
     model: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
   }),
+  // A warm session of a provider instance on the user's own sign-in; the instance picks the model.
+  Schema.Struct({
+    kind: Schema.Literal("providerInstance"),
+    instanceId: ProviderInstanceId,
+  }),
 ]);
 export type FrontModelRuntimeSelection = typeof FrontModelRuntimeSelection.Type;
 
@@ -518,6 +523,9 @@ export const FrontModelUnavailable = Schema.Literals([
   "policy-blocked",
   // The user's words and thread state would go to a host they have not approved.
   "consent-required",
+  // The provider account is out of quota, or signed out; the client falls back to direct relay.
+  "usage-limit",
+  "auth-failed",
 ]);
 export type FrontModelUnavailable = typeof FrontModelUnavailable.Type;
 
