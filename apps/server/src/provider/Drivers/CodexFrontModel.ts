@@ -326,19 +326,23 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
           Effect.andThen(client.notify("initialized", undefined)),
           Effect.mapError(failedError),
         );
-      const account = yield* rpc("account/read", { refreshWorkspaceMetadata: true });
-      if (at(account, "account") == null) {
-        return yield* new FrontModelError({ reason: "auth-failed" });
-      }
-      // The origin this sign-in's requests go to; a workspace or FedRAMP account can route elsewhere.
-      const backend = at(account, "workspaceRouting.backendOrigin");
-      if (
-        at(account, "account.type") !== "chatgpt" ||
-        typeof backend !== "string" ||
-        URL.parse(backend)?.origin !== CHATGPT_ORIGIN
-      ) {
-        return yield* unverified();
-      }
+      // Codex reloads auth in-process, so the destination is read again before every turn.
+      const verifyAccount = Effect.gen(function* () {
+        const account = yield* rpc("account/read", { refreshWorkspaceMetadata: true });
+        if (at(account, "account") == null) {
+          return yield* new FrontModelError({ reason: "auth-failed" });
+        }
+        // The origin this sign-in's requests go to; a workspace or FedRAMP account can route elsewhere.
+        const backend = at(account, "workspaceRouting.backendOrigin");
+        if (
+          at(account, "account.type") !== "chatgpt" ||
+          typeof backend !== "string" ||
+          URL.parse(backend)?.origin !== CHATGPT_ORIGIN
+        ) {
+          return yield* unverified();
+        }
+      });
+      yield* verifyAccount;
       let thread = yield* Deferred.make<string, FrontModelError>();
       yield* Deferred.succeed(thread, yield* startThread);
 
@@ -357,6 +361,7 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
             clean = false;
             const threadId = yield* Deferred.await(thread);
             if (tripped) return yield* failedError();
+            yield* verifyAccount;
             const turnScope = yield* Effect.scope;
             let handOff:
               | Exit.Exit<Effect.Effect<unknown, CodexError.CodexAppServerError>, unknown>

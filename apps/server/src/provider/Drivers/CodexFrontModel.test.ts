@@ -166,16 +166,19 @@ describe("Codex front model session", () => {
               assert.isTrue(session.reusable());
             }
             assert.strictEqual(app.children.length, 1);
-            // Each finished thread is unsubscribed before the next one starts.
-            assert.deepStrictEqual(methods(app).slice(4, 13), [
+            // Each finished thread is unsubscribed before the next one starts, and each turn
+            // re-reads the sign-in's destination first.
+            assert.deepStrictEqual(methods(app).slice(4, 15), [
               "mcpServerStatus/list",
               "mcpServerStatus/list",
+              "account/read",
               "turn/start",
               "thread/unsubscribe",
               "config/read",
               "thread/start",
               "mcpServerStatus/list",
               "mcpServerStatus/list",
+              "account/read",
               "turn/start",
             ]);
             // Every page of each thread's MCP runtime is read before its turn.
@@ -361,6 +364,28 @@ describe("Codex front model session", () => {
           );
         }
       }),
+  );
+
+  it.effect("a sign-in that moves to another origin mid-conversation sends no turn there", () =>
+    withApp(({ app, frontModel }) =>
+      Effect.gen(function* () {
+        const session = yield* openSession(frontModel);
+        app.account = {
+          ...app.account,
+          workspaceRouting: {
+            ...app.account.workspaceRouting,
+            backendOrigin: "https://gov.chatgpt.com",
+          },
+        };
+        const turn = yield* runTurn(session, "status");
+        const outcome = yield* Effect.raceFirst(
+          turn.done.pipe(Effect.map(failureOf)),
+          app.nextTurn.pipe(Effect.as("sent")),
+        );
+        assert.strictEqual(outcome, "policy-blocked");
+        assert.notInclude(methods(app), "turn/start");
+      }),
+    ),
   );
 
   it.effect("each way a turn ends maps to its reason", () =>
