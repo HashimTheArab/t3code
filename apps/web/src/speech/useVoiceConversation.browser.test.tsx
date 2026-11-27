@@ -30,6 +30,7 @@ import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
+import stylesheet from "~/index.css?inline";
 
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform takes seconds; see ChatView tests.
@@ -123,8 +124,8 @@ const withQueuedRun = (thread: FakeThread): FakeThread => ({
     },
   ],
 });
-// A link card at the live end of a history long enough to scroll it out of view.
-const LINK_BASE = threadWithHistory("shortcut-link", 20);
+// A link card at the live end of a history long enough that scrolling up unmounts it.
+const LINK_BASE = threadWithHistory("shortcut-link", 60);
 const LINK_THREAD: FakeThread = {
   ...LINK_BASE,
   items: [
@@ -1382,22 +1383,33 @@ it("Talk with a pending question focuses it and captures nothing; Stop agent foc
   expect(voice()?.state?.status.kind).not.toBe("paused");
 });
 
-it("Talk with a link card scrolled out of view focuses it into view, capturing nothing", async () => {
+it("Talk with a link card the list unmounted focuses it once scrolled back, capturing nothing", async () => {
+  // The app's own layout bounds the timeline to the viewport, so the list virtualizes.
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  await page.viewport(1280, 800);
   await using app = await openApp(
     THREADS.shortcutLink,
     {},
     SHORTCUTS,
-    "Answer 19 for shortcut-link.",
+    "Answer 59 for shortcut-link.",
   );
   using shell = fakeShortcutBridge();
   await startListening(app.devices);
   await vi.waitFor(() => expect(shell.requests).toHaveLength(1));
   const card = page.getByRole("group", { name: "Link request" });
   await expect.element(card).toBeInTheDocument();
-  let scroller = card.element().parentElement!;
-  while (scroller.scrollHeight <= scroller.clientHeight) scroller = scroller.parentElement!;
-  scroller.scrollTop = 0;
-  await expect.element(card).not.toBeInViewport();
+  const scroller = document.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  // Scrolling through hands the card's row container to other rows.
+  for (const turn of [45, 30, 15, 0]) {
+    scroller.scrollTop = (scroller.scrollHeight * turn) / 60;
+    await expect
+      .element(page.getByText(`Answer ${turn + 1} for shortcut-link.`))
+      .toBeInTheDocument();
+  }
+  await expect.element(card).not.toBeInTheDocument();
   expect(voice()?.state?.gate).toEqual([]); // a link card stays outside the capture gate
 
   shell.press("talk");

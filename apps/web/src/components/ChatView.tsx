@@ -2325,12 +2325,14 @@ export default function ChatView(props: ChatViewProps) {
     setTimelineAnchor,
   });
   const focusVoiceTarget = useStableCallback((target: string) => {
-    const shown = workspaceLayoutElement?.querySelector<HTMLElement>(
-      `[data-voice-target="${CSS.escape(target)}"]`,
-    );
+    const find = () =>
+      workspaceLayoutElement?.querySelector<HTMLElement>(
+        `[data-voice-target="${CSS.escape(target)}"]`,
+      );
+    const shown = find();
     // A pending request sits at the live end, where the list virtualizes rows away when scrolled up.
     if (shown) shown.focus();
-    else scrollToEnd();
+    else void scrollToEnd().then(() => find()?.focus());
   });
 
   useFocusComposerOnThreadOpen(

@@ -302,6 +302,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     pageScrollControllerRef.current?.releaseActiveKey();
   };
   const onComposerPageScrollReleaseStable = useStableCallback(onComposerPageScrollRelease);
+  // Settles once the end rows have rendered.
   const scrollToEnd = (animated: boolean = false) => {
     // Stops a running position restore; follow itself is re-armed below.
     viewportRef.current?.navigate({ releasesFollow: false });
@@ -311,21 +312,25 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     setTimelineAnchor(releaseChatTimelineAnchor);
     // The anchored end space must be gone before the scroll measures, or the
     // list lands short of the real end.
-    requestAnimationFrame(() => {
-      const list = legendListRef.current;
-      if (!list) return;
-      void Promise.resolve(
-        list.scrollToEnd?.({
-          animated: animated && !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
-        }),
-      ).then(() =>
-        settleListScroll(
-          list,
-          measuredEndOffset,
-          () => readCurrentFollow().mode !== "following" || legendListRef.current !== list,
-        ),
-      );
-    });
+    return new Promise<void>((resolve) =>
+      requestAnimationFrame(() => {
+        const list = legendListRef.current;
+        if (!list) return resolve();
+        void Promise.resolve(
+          list.scrollToEnd?.({
+            animated: animated && !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+          }),
+        )
+          .then(() =>
+            settleListScroll(
+              list,
+              measuredEndOffset,
+              () => readCurrentFollow().mode !== "following" || legendListRef.current !== list,
+            ),
+          )
+          .then(resolve);
+      }),
+    );
   };
   const scrollToEndStable = useStableCallback(scrollToEnd);
   // The list does not follow footer layout, so the resting composer cannot scroll it. Growth
