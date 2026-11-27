@@ -15,6 +15,8 @@ const ENGLISH: SpeechVoice = { id: null, language: "en-US" };
 // Every segment is a second long.
 function fakePlayer() {
   let heard = 0;
+  const ducks: boolean[] = [];
+  let waiting = Promise.withResolvers<void>();
   const plays: Array<{ fail(error: unknown): void; hear(ms: number): void; start(): void }> = [];
   const player: PcmPlayer = {
     play: (_open, { signal, onStart }) =>
@@ -28,12 +30,14 @@ function fakePlayer() {
           },
           start: () => onStart?.(30),
         });
+        waiting.resolve();
+        waiting = Promise.withResolvers<void>();
       }),
-    duck() {},
+    duck: (on) => ducks.push(on),
     playedMs: () => heard,
     heard: () => heard / 1000,
   };
-  return { player, plays };
+  return { player, plays, ducks, next: () => waiting.promise };
 }
 
 // System speech: each sound waits for the test; `next` resolves when the next one starts.
@@ -56,7 +60,7 @@ function fakeDevice(starts: boolean) {
 }
 
 function setup({ deviceStarts = true } = {}) {
-  const { player, plays } = fakePlayer();
+  const { player, plays, ducks, next } = fakePlayer();
   const device = fakeDevice(deviceStarts);
   const fallbacks: unknown[] = [];
   const output = createFallbackSpeechOutput({
@@ -69,7 +73,7 @@ function setup({ deviceStarts = true } = {}) {
     renders: (voice) => voice.id === null && voice.language.startsWith("en"),
     onFallback: (error) => fallbacks.push(error),
   });
-  return { output, plays, device, fallbacks };
+  return { output, plays, ducks, next, device, fallbacks };
 }
 
 const crash = new Error("worker crashed");
@@ -131,6 +135,35 @@ describe("createFallbackSpeechOutput", () => {
     void h.output.speak("Hello.", { voice: ENGLISH, rate: 1, signal: live() });
     expect(h.plays).toHaveLength(1);
     expect(h.fallbacks).toEqual([]);
+  });
+
+  it("over a rendered fallback, it still renders, ducks and reports heard after its fall, and closes both", async () => {
+    const h = setup();
+    const outer = fakePlayer();
+    const closed: string[] = [];
+    const output = createFallbackSpeechOutput({
+      rendered: createRenderedSpeechOutput({
+        source: { stream: async function* () {}, close: () => closed.push("outer") },
+        player: outer.player,
+        cue: async () => {},
+      }),
+      device: h.output,
+      renders: (voice) => voice.reply === true,
+      onFallback() {},
+    });
+    const reply = { ...ENGLISH, reply: true as const };
+    expect(output.rendersNext(reply)).toBe(true);
+    void output.speak("Hello.", { voice: reply, rate: 1, signal: live() });
+    const inner = h.next();
+    outer.plays[0]!.fail(crash); // before any of it was heard
+    await inner; // the inner rendered voice took the segment
+    expect(output.rendersNext(reply)).toBe(true);
+    output.duck(true);
+    expect(h.ducks).toEqual([true]);
+    h.plays[0]!.hear(500);
+    expect(output.heard()).toBe(0.5);
+    output.close?.();
+    expect(closed).toEqual(["outer"]);
   });
 });
 
@@ -227,5 +260,16 @@ describe("speech queue with a rendered voice", () => {
     expect(h.fallbacks).toEqual([crash]);
     queue.stop();
     expect(reports.at(-1)).toEqual(["let me look.", false, undefined]);
+  });
+
+  it("end closes the output, so a socket held between segments is released", () => {
+    const h = setup();
+    const closed: string[] = [];
+    const { queue } = queueOn({
+      ...h,
+      output: { ...h.output, close: () => closed.push("closed") },
+    });
+    queue.end();
+    expect(closed).toEqual(["closed"]);
   });
 });

@@ -19,6 +19,7 @@ export type SpeechCue =
 export interface SpeechVoice {
   readonly id: string | null;
   readonly language: string;
+  readonly reply?: true; // agent text, which a reply voice such as ElevenLabs may speak
 }
 
 /** Where speech and cues play; each call settles when its sound ends or `signal` aborts, and rejects, never throws. */
@@ -34,6 +35,7 @@ interface SpeechOutputBase {
     },
   ): Promise<void>;
   cue(kind: SpeechCue, options: { readonly signal: AbortSignal }): Promise<void>;
+  close?(): void; // the conversation ended: release what stays open between segments
 }
 
 export type SpeechOutput =
@@ -54,6 +56,7 @@ export interface PcmSource {
     segment: string,
     options: { readonly voice: SpeechVoice; readonly rate: number; readonly signal: AbortSignal },
   ): AsyncIterable<Int16Array>;
+  close?(): void;
 }
 
 /** The page's one output for rendered audio; a new segment replaces the one playing. */
@@ -92,6 +95,7 @@ export function createRenderedSpeechOutput(deps: {
     playedMs: () => player.playedMs(),
     heard: () => player.heard(),
     rendersNext: () => true,
+    ...(source.close ? { close: () => source.close?.() } : {}),
   };
 }
 
@@ -99,6 +103,7 @@ export function createRenderedSpeechOutput(deps: {
  * Speaks through `rendered` until its first failure, then through `device` for good, reporting the
  * failure once. A segment that failed before any of it was heard is spoken again by `device`;
  * otherwise the failure stands, so the queue keeps the rendered cut and nothing is repeated.
+ * A rendered `device` still ducks and reports what was heard of the sounds it takes.
  */
 export function createFallbackSpeechOutput(deps: {
   readonly rendered: ReturnType<typeof createRenderedSpeechOutput>;
@@ -109,6 +114,7 @@ export function createFallbackSpeechOutput(deps: {
 }): RenderedSpeechOutput {
   let fallen = false;
   let last: "rendered" | "device" = "device";
+  const inner = deps.device.kind === "rendered" ? deps.device : null;
   const rendersNext = (voice: SpeechVoice) => !fallen && deps.renders(voice);
   return {
     kind: "rendered",
@@ -140,9 +146,16 @@ export function createFallbackSpeechOutput(deps: {
       }
     },
     cue: (kind, options) => deps.device.cue(kind, options),
-    duck: (on) => deps.rendered.duck(on),
-    heard: () => (last === "rendered" ? deps.rendered.heard() : undefined),
-    rendersNext,
+    duck(on) {
+      deps.rendered.duck(on);
+      inner?.duck(on);
+    },
+    heard: () => (last === "rendered" ? deps.rendered.heard() : inner?.heard()),
+    rendersNext: (voice) => rendersNext(voice) || (inner?.rendersNext(voice) ?? false),
+    close() {
+      deps.rendered.close?.();
+      deps.device.close?.();
+    },
   };
 }
 
@@ -234,7 +247,7 @@ export function createSpeechQueue(
 
   const voiceOf = (item: Item, agent: SpeechVoice): SpeechVoice =>
     isAgentText(item)
-      ? { id: agent.id, language: agent.language }
+      ? { id: agent.id, language: agent.language, reply: true }
       : { id: null, language: deps.uiLocale() };
   // Plays in the page, where it can be ducked; cues never do.
   const renders = (item: Item) =>
@@ -459,6 +472,7 @@ export function createSpeechQueue(
     end() {
       ended = true;
       stop();
+      deps.output.close?.();
     },
   };
 }
