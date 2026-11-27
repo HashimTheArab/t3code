@@ -17,7 +17,8 @@ export type SpokenRecoveryReason =
   | { readonly kind: "refused"; readonly refusal: SpokenRefusal }
   | { readonly kind: "failed" }
   | { readonly kind: "preceding-unsent" } // never submitted: the message before it was not sent
-  | { readonly kind: "front-model" }; // the front model failed or was cut before it passed it on
+  | { readonly kind: "front-model" } // the front model failed or was cut before it passed it on
+  | { readonly kind: "capped" }; // a Talk press's hold reached its cap before the second press
 
 /** `unsent`: nothing was sent, or the server refused it; `uncertain`: it may have committed. */
 export type SpokenSubmitOutcome =

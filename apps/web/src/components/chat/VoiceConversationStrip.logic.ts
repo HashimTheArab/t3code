@@ -14,6 +14,7 @@ export type VoiceStripPhase =
   | {
       readonly kind:
         | "ended"
+        | "opening"
         | "muted"
         | "hearing"
         | "transcribing"
@@ -36,6 +37,7 @@ export function voiceStripPhase(state: ConversationState, working: boolean): Voi
     case "standby":
       return status;
     case "ended":
+    case "opening":
     case "muted":
     case "transcribing":
       return { kind: status.kind };

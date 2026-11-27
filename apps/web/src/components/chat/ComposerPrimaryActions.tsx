@@ -61,6 +61,8 @@ interface ComposerPrimaryActionsProps {
   canResume?: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage?: boolean;
+  /** Stop beside Send while a draft would hide it, as the Stop agent shortcut asked. */
+  revealStop?: boolean;
   onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
   onResume?: () => void;
   onPreviousPendingQuestion: () => void;
@@ -167,6 +169,7 @@ function StopGenerationButton({
             )}
             onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
             disabled={!canOperateThread || isStopDisabled}
+            data-voice-target="stop"
             onClick={() => {
               if (!canOperateThread || isStopDisabled) return;
               onStopRequested();
@@ -189,7 +192,7 @@ function StopGenerationButton({
   );
 }
 
-/** The collapsed mobile composer's Stop, shown in place of `children` while a turn can be stopped. */
+/** The collapsed mobile composer's Stop, shown in place of `children` while a turn can be stopped, or beside them when revealed. */
 export function CollapsedComposerStopAction({
   children,
   canOperateThread,
@@ -197,6 +200,7 @@ export function CollapsedComposerStopAction({
   runId,
   hasSendableContent,
   isEditingQueuedMessage,
+  revealStop = false,
   onInterrupt,
 }: {
   children: ReactNode;
@@ -205,17 +209,11 @@ export function CollapsedComposerStopAction({
   runId: string | null;
   hasSendableContent: boolean;
   isEditingQueuedMessage: boolean;
+  revealStop?: boolean;
   onInterrupt: () => void;
 }) {
   const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
-  if (
-    !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
-    hasSendableContent ||
-    isEditingQueuedMessage
-  ) {
-    return children;
-  }
-  return (
+  const stop = (
     <span
       data-chat-composer-transition-actions="true"
       data-chat-composer-collapsed-controls="true"
@@ -231,6 +229,20 @@ export function CollapsedComposerStopAction({
       />
     </span>
   );
+  if (
+    !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
+    hasSendableContent ||
+    isEditingQueuedMessage
+  ) {
+    if (!(revealStop && canInterrupt)) return children;
+    return (
+      <>
+        {children}
+        {stop}
+      </>
+    );
+  }
+  return stop;
 }
 
 export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
@@ -254,6 +266,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   canResume = false,
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
+  revealStop = false,
   onSubmitMessage,
   onResume,
   onPreviousPendingQuestion,
@@ -299,7 +312,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const withStopButton = (action: ReactNode) => (
     <>
       {action}
-      {stopPhase === "pending" || stopPhase === "timedOut"
+      {stopPhase === "pending" || stopPhase === "timedOut" || revealStop
         ? renderStopGenerationButton(false)
         : null}
     </>

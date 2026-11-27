@@ -13,7 +13,14 @@ import type {
 import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
-import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
+import {
+  type ClientSettings,
+  type QuitConfirmationMode,
+  type SnapShotKeyChord,
+  SnapShotShortcut,
+  type VoiceConversationShortcuts,
+  type VoiceShortcutAction,
+} from "./settings.ts";
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
 
@@ -1160,6 +1167,13 @@ export interface DesktopBridge {
     shortcut: SnapShotShortcut,
   ) => Promise<DesktopSnapShotShortcutAvailability>;
   setSnapShotShortcutSuppressed: (suppressed: boolean) => Promise<void>;
+  /** Replaces the global voice shortcuts (null clears them); resolves the actions the system refused. */
+  setVoiceShortcuts: (
+    shortcuts: VoiceConversationShortcuts | null,
+  ) => Promise<readonly VoiceShortcutAction[]>;
+  /** Whether the system would register `shortcut` for this app now. */
+  checkVoiceShortcut: (shortcut: SnapShotKeyChord) => Promise<boolean>;
+  onVoiceShortcut: (listener: (action: VoiceShortcutAction) => void) => () => void;
   listPendingSnapShots: () => Promise<readonly DesktopPendingSnapShot[]>;
   readSnapShot: (id: string) => Promise<DesktopSnapShot>;
   setSnapShotAnimationDestination: (

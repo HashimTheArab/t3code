@@ -46,6 +46,8 @@ export interface ThreadEventReducer {
   /** The request gate: a request of the thread or one of its children is open. */
   pendingRequest(): boolean;
   pendingRequestKinds(): PendingRequestKinds;
+  /** The oldest open request's key: `request:`, `secret:` or `child:` and its id. */
+  firstPendingRequest(): string | null;
 }
 
 /** `secret` is a pending secret request; `onScreen` is any other request, the children's too. */
@@ -263,6 +265,7 @@ export function createThreadEventReducer(): ThreadEventReducer {
     },
     requestSummary: (key) => announced.get(key),
     pendingRequest: () => announced.size > 0,
+    firstPendingRequest: () => announced.keys().next().value ?? null,
     pendingRequestKinds: () => {
       const keys = [...announced.keys()];
       const secret = keys.filter((key) => key.startsWith("secret:")).length;

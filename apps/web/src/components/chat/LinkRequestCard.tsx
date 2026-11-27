@@ -126,7 +126,12 @@ function PendingLinkRequest(props: {
   return (
     <div
       data-v2-item-type={item.type}
-      className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4"
+      // The voice Talk shortcut focuses the card itself, so the next key keeps its meaning.
+      data-voice-target={`link:${item.id}`}
+      tabIndex={-1}
+      role="group"
+      aria-label={gt("Link request")}
+      className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
       <div className="flex min-w-0 flex-col gap-1">
         <p className="text-sm font-medium text-foreground">

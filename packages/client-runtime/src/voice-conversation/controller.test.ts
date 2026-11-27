@@ -3592,3 +3592,251 @@ describe("front model", () => {
     });
   });
 });
+
+describe("global shortcut presses", () => {
+  const talk = (h: Harness, hidden = true, linkPending = false) =>
+    h.controller.press("talk", { hidden, linkPending });
+
+  it("a Talk press pair is one hold and one send, the start tone before it opens and the end tone after its seal", async () => {
+    const h = await harness();
+    expect(talk(h)).toBe("done");
+    expect(h.status()).toEqual({ kind: "opening" });
+    expect(h.heard()).toEqual(["cue:talk-start"]);
+    expect(h.sounds[0]!.gateOpen).toBe(false); // hands-free capture closed through the tone
+    await h.played();
+    expect(h.utterances).toHaveLength(0); // the echo tail
+    h.pass(300);
+    const held = h.utterances[0]!;
+    expect(held.start).toEqual({ kind: "held", at: h.clock, maxMs: 300_000 });
+    expect(h.state().utterance).toEqual({
+      mode: "held",
+      phase: "hearing",
+      text: "",
+      toggled: true,
+    });
+    held.streams[0]!.resolve("ok");
+    h.pass(2000);
+
+    expect(talk(h)).toBe("done");
+    expect(held.seals).toEqual([{ at: h.clock }]);
+    expect(h.heard()).toEqual(["cue:talk-start", "cue:talk-end"]);
+    await h.played();
+    await h.finish(held, "run the tests");
+    expect(h.texts()).toEqual(["run the tests"]);
+    expect(h.utterances).toHaveLength(1);
+  });
+
+  it("on headphones the hold still waits for the start tone, and a visible press plays no tone", async () => {
+    const h = await harness();
+    h.controller.headphones(true);
+    talk(h);
+    expect(h.utterances).toHaveLength(0);
+    await h.played();
+    expect(h.utterances).toHaveLength(1);
+    talk(h);
+
+    const quiet = await harness();
+    talk(quiet, false);
+    expect(quiet.utterances).toHaveLength(1);
+    talk(quiet, false);
+    expect(quiet.heard()).toEqual([]);
+  });
+
+  it("a silent press pair sends nothing", async () => {
+    const h = await harness();
+    talk(h, false);
+    const held = h.utterances[0]!;
+    held.streams[0]!.resolve("ok");
+    h.pass(1000);
+    talk(h, false);
+    await h.finish(held, "");
+    expect(h.texts()).toEqual([]);
+    expect(h.items()).toEqual([]);
+  });
+
+  it("Stop audio stops playback; Stop agent leaves the run and the sends alone", async () => {
+    const h = await harness({ view: idle({ running: true }) });
+    await h.say("keep going");
+    h.controller.threadEvents([answer("r1", "Halfway there.")]);
+    const playing = h.sounds.findLast((sound) => sound.text === "Halfway there.")!;
+    expect(h.controller.press("stopAudio", { hidden: true })).toBe("done");
+    expect(playing.signal.aborted).toBe(true);
+
+    expect(h.controller.press("stopAgent", { hidden: true })).toBe("stop-agent");
+    expect(h.items()).toEqual([["keep going", "sending", null]]);
+    expect(h.status()).toEqual({ kind: "sending" });
+  });
+
+  it.each([
+    ["a pending request", { pendingRequest: true }, false],
+    ["a link card", {}, true],
+  ])("with %s Talk asks for it to be revealed and opens no capture", async (_label, view, link) => {
+    const h = await harness({ view: idle(view) });
+    expect(talk(h, true, link)).toBe("request");
+    expect(h.utterances).toHaveLength(0);
+    expect(h.heard()).toEqual([]);
+    expect(h.status().kind).not.toBe("opening");
+  });
+
+  it("from standby a press reopens capture gated and holds from its first frame; a second press before it closes back to standby", async () => {
+    let opens = 0;
+    const reopened = [deferred<void>(), deferred<void>()];
+    const h = await harness({ prompt: true, open: () => reopened[opens++ - 1]?.resolve() });
+    await h.grant();
+    h.pass(5 * MINUTE);
+    expect(h.status()).toEqual({ kind: "standby", reason: "idle" });
+
+    talk(h, false);
+    expect(h.status()).toEqual({ kind: "opening" });
+    await reopened[0]!.promise;
+    expect(h.capture.gatedAtOpen).toBe(true);
+    talk(h, false); // the first frame never came
+    expect(h.status()).toEqual({ kind: "standby", reason: "idle" });
+    expect(h.capture.closes).toBe(2);
+    await h.grant();
+    expect(h.utterances).toHaveLength(0);
+
+    talk(h, false);
+    await reopened[1]!.promise;
+    expect(h.onset()).toBeNull(); // no hands-free utterance while it opens
+    await h.grant();
+    expect(h.utterances).toHaveLength(1);
+    expect(h.state().utterance?.toggled).toBe(true);
+  });
+
+  it.each([
+    ["a request", (h: Harness) => h.request(true)],
+    ["mute", (h: Harness) => h.controller.mute(true)],
+    ["Cancel", (h: Harness) => h.controller.cancelTalk()],
+  ])("%s while capture reopens cancels the press back to standby", async (_label, cancel) => {
+    let opens = 0;
+    const reopened = deferred<void>();
+    const h = await harness({ prompt: true, open: () => opens++ === 1 && reopened.resolve() });
+    await h.grant();
+    h.pass(5 * MINUTE);
+    talk(h, false);
+    await reopened.promise;
+    cancel(h);
+    expect(h.status()).toEqual({ kind: "standby", reason: "idle" });
+    await h.grant();
+    expect(h.utterances).toHaveLength(0);
+    expect(h.submits).toEqual([]);
+  });
+
+  it("from standby a hidden press plays the start tone only once capture delivers its first frame", async () => {
+    let opens = 0;
+    const reopened = deferred<void>();
+    const h = await harness({ prompt: true, open: () => opens++ === 1 && reopened.resolve() });
+    await h.grant();
+    h.pass(5 * MINUTE);
+    talk(h);
+    await reopened.promise;
+    expect(h.heard()).toEqual([]); // speech after a tone now would be lost
+    await h.grant();
+    expect(h.heard()).toEqual(["cue:talk-start"]);
+    expect(h.utterances).toHaveLength(0);
+    await h.played();
+    h.pass(300);
+    expect(h.utterances).toHaveLength(1);
+  });
+
+  it("Talk from standby while dictation holds the microphone shows it busy, not opening", async () => {
+    const h = await harness();
+    h.pass(5 * MINUTE);
+    const typing = dictation();
+    await typing.start();
+    talk(h, false);
+    await h.controller.resume(); // settles after the press's own reopen
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-busy" });
+    await typing.stop();
+  });
+
+  it("a second press while standby's teardown runs reopens nothing", async () => {
+    let released = Promise.resolve();
+    const teardown = deferred<void>();
+    const h = await harness({ close: () => released });
+    released = teardown.promise;
+    h.pass(5 * MINUTE);
+    talk(h, false);
+    talk(h, false);
+    teardown.resolve();
+    await h.controller.resume(); // runs after the press's own wait for the teardown
+    expect(h.capture.opens).toBe(2);
+    expect(h.status()).toEqual({ kind: "listening" });
+  });
+
+  it("a Talk press before capture's first frame opens the hold at that frame", async () => {
+    const h = await harness({ prompt: true });
+    expect(talk(h, false)).toBe("done");
+    expect(h.status()).toEqual({ kind: "opening" });
+    await h.grant();
+    expect(h.utterances).toHaveLength(1);
+    expect(h.state().utterance?.toggled).toBe(true);
+  });
+
+  it("a request during a Talk hold seals it unsent, and the next press asks for the request", async () => {
+    const h = await harness();
+    talk(h, false);
+    const held = h.utterances[0]!;
+    held.streams[0]!.resolve("ok");
+    h.pass(1000);
+    h.request(true);
+    await h.finish(held, "half a thought");
+    expect(h.items()).toEqual([["half a thought", "unsent", "request"]]);
+    expect(talk(h, false)).toBe("request");
+    expect(h.utterances).toHaveLength(1);
+    expect(h.texts()).toEqual([]);
+  });
+
+  it("a Talk hold that reaches its cap is offered back, never sent", async () => {
+    const h = await harness();
+    talk(h, false);
+    const held = h.utterances[0]!;
+    held.streams[0]!.resolve("ok");
+    held.events.capped({ endSample: h.pass(300_000) });
+    await h.finish(held, "a forgotten second press");
+    expect(h.items()).toEqual([["a forgotten second press", "unsent", "capped"]]);
+    expect(h.texts()).toEqual([]);
+  });
+
+  it("each hold keeps its input: a key-up cannot end a Talk hold, and Talk over a held key is refused without a tone", async () => {
+    const h = await harness();
+    talk(h, false);
+    const toggled = h.utterances[0]!;
+    h.controller.hold.release();
+    h.controller.hold.cancel();
+    expect(toggled.seals).toEqual([]);
+    expect(toggled.cancelled).toBe(false);
+    expect(h.controller.hold.start()).toBe(false);
+    h.controller.cancelTalk();
+    expect(toggled.cancelled).toBe(true);
+
+    expect(h.controller.hold.start()).toBe(true);
+    expect(talk(h)).toBe("refused");
+    expect(h.state().notice?.kind).toBe("talk-refused");
+    expect(h.heard()).toEqual([]);
+    h.controller.hold.release();
+    expect(h.utterances[1]!.seals).toHaveLength(1);
+  });
+
+  it("a muted conversation refuses Talk with a tone when hidden", async () => {
+    const h = await harness();
+    h.controller.mute(true);
+    expect(talk(h)).toBe("refused");
+    expect(h.heard()).toEqual(["cue:error"]);
+    expect(h.utterances).toHaveLength(0);
+  });
+
+  it("presses are presence: no presence standby while they continue, and one thirty minutes after the last", async () => {
+    const h = await harness({ view: idle({ running: true }) });
+    for (let n = 0; n < 3; n++) {
+      h.pass(20 * MINUTE);
+      h.controller.press(n === 1 ? "stopAgent" : "stopAudio", { hidden: true });
+    }
+    expect(h.status()).toEqual({ kind: "listening" });
+    h.pass(30 * MINUTE - 1);
+    expect(h.status()).toEqual({ kind: "listening" });
+    h.pass(1);
+    expect(h.status()).toEqual({ kind: "standby", reason: "presence" });
+  });
+});

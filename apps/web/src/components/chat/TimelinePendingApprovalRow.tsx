@@ -54,6 +54,8 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
       role="group"
       aria-label={m(presentation.label)}
       data-v2-item-type="approval_request"
+      data-voice-target={`request:${approval.requestId}`}
+      tabIndex={-1}
       wrapLabel
       icon={
         <ToolActivityIconView

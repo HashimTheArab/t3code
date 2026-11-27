@@ -10,6 +10,9 @@ import {
   DesktopCaptureConfigRequest,
   DesktopCaptureConfigPreview,
   DesktopCaptureConfigApplied,
+  SnapShotKeyChord,
+  VoiceConversationShortcuts,
+  VoiceShortcutAction,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -20,6 +23,8 @@ import type * as Electron from "electron";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
 import * as DesktopSnapShot from "../../snapShot/DesktopSnapShot.ts";
+import { toElectronAccelerator } from "../../snapShot/snapShot.ts";
+import { makeVoiceShortcuts } from "../../speech/DesktopVoiceShortcuts.ts";
 import { m } from "../../i18n/messages.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
@@ -238,4 +243,36 @@ export const acknowledgeSnapShot = DesktopIpc.makeIpcMethod({
     yield* ensureTrustedSnapShotSender(event);
     yield* (yield* DesktopSnapShot.DesktopSnapShot).acknowledge(id);
   }),
+});
+
+/** Global voice shortcuts for the main window's open conversation, released on quit. */
+export const installVoiceShortcuts = Effect.fn("desktop.ipc.installVoiceShortcuts")(function* () {
+  const ipc = yield* DesktopIpc.DesktopIpc;
+  const shortcuts = makeVoiceShortcuts();
+  yield* ipc.handle(
+    DesktopIpc.makeIpcMethod({
+      channel: IpcChannels.SET_VOICE_SHORTCUTS_CHANNEL,
+      payload: Schema.NullOr(VoiceConversationShortcuts),
+      result: Schema.Array(VoiceShortcutAction),
+      handler: Effect.fn("desktop.ipc.setVoiceShortcuts")(function* (chosen, event) {
+        const window = yield* ensureTrustedSnapShotSender(event);
+        return shortcuts.set(chosen, window.webContents);
+      }),
+    }),
+  );
+  yield* ipc.handle(
+    DesktopIpc.makeIpcMethod({
+      channel: IpcChannels.CHECK_VOICE_SHORTCUT_CHANNEL,
+      payload: SnapShotKeyChord,
+      result: Schema.Boolean,
+      handler: Effect.fn("desktop.ipc.checkVoiceShortcut")(function* (chord, event) {
+        yield* ensureTrustedSnapShotSender(event);
+        const accelerator = toElectronAccelerator(chord);
+        return (
+          shortcuts.holds(accelerator) || DesktopSnapShot.probeGlobalShortcut(accelerator).available
+        );
+      }),
+    }),
+  );
+  yield* Effect.addFinalizer(() => Effect.sync(shortcuts.release));
 });

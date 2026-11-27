@@ -11,7 +11,12 @@ import {
   type VoiceSessionStart,
   WS_METHODS,
 } from "@t3tools/contracts";
-import { type ClientSettings, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  type ClientSettings,
+  DEFAULT_CLIENT_SETTINGS,
+  type VoiceConversationShortcuts,
+  type VoiceShortcutAction,
+} from "@t3tools/contracts/settings";
 import {
   compileResolvedKeybindingsConfig,
   DEFAULT_RESOLVED_KEYBINDINGS,
@@ -25,6 +30,8 @@ import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
+import stylesheet from "~/index.css?inline";
+import { formatSnapShotShortcutLabel } from "~/lib/snapShotShortcut";
 
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform takes seconds; see ChatView tests.
@@ -118,8 +125,36 @@ const withQueuedRun = (thread: FakeThread): FakeThread => ({
     },
   ],
 });
+// A link card at the live end of a history long enough that scrolling up unmounts it.
+const LINK_BASE = threadWithHistory("shortcut-link", 60);
+const LINK_THREAD: FakeThread = {
+  ...LINK_BASE,
+  items: [
+    ...LINK_BASE.items,
+    {
+      ...LINK_BASE.items.at(-1)!,
+      id: "shortcut-link-card",
+      ordinal: LINK_BASE.items.length,
+      status: "waiting",
+      completedAt: null,
+      type: "link_request",
+      reason: "To run the tests on the vps",
+      linkStatus: "pending",
+    } as unknown as FakeThread["items"][number],
+  ],
+  pendingRuntimeRequest: {
+    id: RuntimeRequestId.make("shortcut-link-card"),
+    kind: "user_input",
+    createdAt: LINK_BASE.items[0]!.updatedAt,
+    userOnly: true,
+  } as unknown as NonNullable<FakeThread["pendingRuntimeRequest"]>,
+};
 const THREADS = {
   voice: threadWithHistory("voice", 1),
+  shortcuts: threadWithHistory("shortcuts", 1),
+  shortcutCollapsed: threadWithHistory("shortcut-collapsed", 1),
+  shortcutRequest: threadWithQuestion("shortcut-request", "Which file should change?"),
+  shortcutLink: LINK_THREAD,
   reconnect: threadWithHistory("reconnect", 1),
   resend: threadWithHistory("resend", 1),
   lane: threadWithHistory("lane", 1),
@@ -170,6 +205,7 @@ async function openApp(
   open: FakeThread,
   options: Parameters<typeof installFakeEnvironment>[1] = {},
   settings: Partial<ClientSettings> = {},
+  shown = `Answer 0 for ${open.id}.`, // visible once the thread has rendered
 ) {
   const threads = [open, ...Object.values(THREADS).filter((thread) => thread.id !== open.id)];
   const resources = new AsyncDisposableStack();
@@ -200,7 +236,7 @@ async function openApp(
   });
   resources.defer(() => screen[Symbol.asyncDispose]());
   resources.defer(() => voice()?.end());
-  await expect.element(page.getByText(`Answer 0 for ${open.id}.`)).toBeVisible();
+  await expect.element(page.getByText(shown)).toBeVisible();
   return { router, devices, [Symbol.asyncDispose]: () => resources.disposeAsync() };
 }
 
@@ -1236,4 +1272,217 @@ it("a front model the server refuses for consent says so, and Switch to direct r
   await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
   expect(spokenSends()[0]).toMatchObject({ text: "push main" });
   expect(sessions.types()).toEqual([]);
+});
+
+const chord = (key: string) => ({
+  key,
+  metaKey: false,
+  ctrlKey: false,
+  shiftKey: true,
+  altKey: true,
+  modKey: false,
+});
+const SHORTCUTS = {
+  voiceConversationShortcuts: { talk: chord("t"), stopAudio: null, stopAgent: chord("a") },
+} satisfies Partial<ClientSettings>;
+
+/** The desktop shell's voice shortcut IPC: what the page asked to register, and its presses. */
+function fakeShortcutBridge(
+  taken: ReadonlyArray<string> = [],
+  refused: ReadonlyArray<VoiceShortcutAction> = [], // claimed by another app after any check
+) {
+  const requests: Array<VoiceConversationShortcuts | null> = [];
+  const listeners = new Set<(action: VoiceShortcutAction) => void>();
+  const reveals = vi.fn(async () => {});
+  const stub = stubGlobal("desktopBridge", {
+    setVoiceShortcuts: async (shortcuts: VoiceConversationShortcuts | null) => {
+      requests.push(shortcuts);
+      return shortcuts === null ? [] : refused.filter((action) => shortcuts[action] !== null);
+    },
+    checkVoiceShortcut: async (shortcut: { key: string }) => !taken.includes(shortcut.key),
+    onVoiceShortcut: (listener: (action: VoiceShortcutAction) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    revealWindow: reveals,
+    // Read by layout and routing once a bridge exists.
+    getWindowZoomFactor: () => 1,
+    getLocalEnvironmentEnabled: () => true,
+    getLocalEnvironmentBootstraps: () => [],
+    onMenuAction: () => () => undefined,
+    setSnapShotShortcutSuppressed: async () => {},
+  });
+  return {
+    requests,
+    reveals,
+    press(action: VoiceShortcutAction) {
+      for (const listener of listeners) listener(action);
+    },
+    [Symbol.dispose]: () => stub[Symbol.dispose](),
+  };
+}
+
+const focusedTarget = () => document.activeElement?.getAttribute("data-voice-target") ?? null;
+
+it("desktop shortcuts register only for an open conversation, stand down under Settings, report taken chords there each time, and clear at End", async () => {
+  await using app = await openApp(THREADS.shortcuts, {}, SHORTCUTS);
+  using shell = fakeShortcutBridge(["t", "x"]); // another app took Talk's saved chord
+  expect(shell.requests).toEqual([]);
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(shell.requests).toEqual([SHORTCUTS.voiceConversationShortcuts]));
+
+  shell.press("talk");
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "opening" })); // no frame yet
+  app.devices.play(200, "silence");
+  await vi.waitFor(() => expect(voice()?.state?.utterance?.toggled).toBe(true));
+  app.devices.play(800, "speech");
+  shell.press("talk");
+  await vi.waitFor(() => expect(app.devices.uploads).toHaveLength(1));
+  app.devices.uploads[0]!.respond("from the editor");
+  await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
+  expect(spokenSends()[0]).toMatchObject({ text: "from the editor" });
+
+  const taken = page.getByText("Taken by another app or shortcut.");
+  await app.router.navigate({ to: "/settings/voice" });
+  await vi.waitFor(() => expect(shell.requests.at(-1)).toBeNull());
+  shell.press("talk"); // delivered before the clear landed
+  expect(voice()?.state?.utterance).toBeNull();
+  await vi.waitFor(() => expect(taken.elements()).toHaveLength(1));
+  // A pointer click lands on the settings overlay's inert backdrop in this harness.
+  const record = page.getByRole("button", { name: "Stop agent shortcut" }).element() as HTMLElement;
+  record.focus();
+  record.click();
+  await expect.element(page.getByText("Press your shortcut. Esc cancels.")).toBeVisible();
+  await userEvent.keyboard("{Alt>}{Shift>}x{/Shift}{/Alt}");
+  await vi.waitFor(() => expect(taken.elements()).toHaveLength(2));
+  const recorded = { ...SHORTCUTS.voiceConversationShortcuts, stopAgent: chord("x") };
+
+  app.router.history.back();
+  await vi.waitFor(() => expect(shell.requests.at(-1)).toEqual(recorded));
+  await app.router.navigate({ to: "/settings/voice" });
+  await vi.waitFor(() => expect(taken.elements()).toHaveLength(2));
+  const clear = page.getByRole("button", { name: "Clear Stop agent shortcut" }).element();
+  (clear as HTMLElement).click(); // the inert backdrop takes pointer clicks, as above
+  await vi.waitFor(() => expect(taken.elements()).toHaveLength(1));
+  app.router.history.back();
+  await vi.waitFor(() => expect(shell.requests.at(-1)).toEqual({ ...recorded, stopAgent: null }));
+  voice()!.end();
+  await vi.waitFor(() => expect(shell.requests.at(-1)).toBeNull());
+  expect(spokenSends()).toHaveLength(1);
+});
+it("a chord the system refuses when the conversation registers it is named on the strip until End", async () => {
+  await using app = await openApp(THREADS.shortcuts, {}, SHORTCUTS);
+  using shell = fakeShortcutBridge([], ["stopAgent"]);
+  await startListening(app.devices);
+  const notice = page.getByText(
+    `Could not register: ${formatSnapShotShortcutLabel(SHORTCUTS.voiceConversationShortcuts.stopAgent)}.`,
+  );
+  await expect.element(notice).toBeVisible();
+  expect(shell.requests).toEqual([SHORTCUTS.voiceConversationShortcuts]);
+  voice()!.end();
+  await vi.waitFor(() => expect(shell.requests.at(-1)).toBeNull());
+  await expect.element(notice).not.toBeInTheDocument();
+});
+it("Talk with a pending question focuses it and captures nothing; Stop agent focuses Stop without stopping the run, a draft notwithstanding", async () => {
+  const thread = THREADS.shortcutRequest;
+  await using app = await openApp(thread, {}, SHORTCUTS);
+  using shell = fakeShortcutBridge();
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(voice()?.state?.gate).toEqual(["request"]));
+  await vi.waitFor(() => expect(shell.requests).toHaveLength(1));
+
+  shell.press("talk");
+  await vi.waitFor(() => expect(focusedTarget()).toBe("request:shortcut-request-request"));
+  expect(shell.reveals).toHaveBeenCalledOnce();
+  expect(voice()?.state?.utterance).toBeNull();
+  expect(app.devices.uploads).toEqual([]);
+
+  const request = thread.runtimeRequests![0]!;
+  await emitThreadEvent(thread.id, {
+    type: "runtime-request.updated",
+    payload: { ...request, status: "resolved", resolvedAt: request.createdAt },
+  });
+  const run = runningRun(thread.id, `${thread.id}-run-1`, 2, `${thread.id}-user-1`);
+  await emitThreadEvent(thread.id, { type: "run.created", payload: run });
+  await expect.element(page.getByRole("button", { name: "Stop generation" })).toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.type(editor, "a draft"); // Steer takes Stop's place
+  await expect
+    .element(page.getByRole("button", { name: "Stop generation" }))
+    .not.toBeInTheDocument();
+  shell.press("stopAgent");
+  await vi.waitFor(() => expect(focusedTarget()).toBe("stop"));
+  await expect.element(editor).toHaveTextContent("a draft");
+  expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toEqual([]);
+  expect(voice()?.state?.status.kind).not.toBe("paused");
+});
+
+it("Stop agent focuses Stop beside a collapsed composer's draft without stopping, leaving it collapsed after the run", async () => {
+  await page.viewport(390, 844); // a narrow desktop window
+  const thread = THREADS.shortcutCollapsed;
+  await using app = await openApp(thread, {}, SHORTCUTS);
+  using shell = fakeShortcutBridge();
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(shell.requests).toHaveLength(1));
+  const run = runningRun(thread.id, `${thread.id}-run-1`, 2, `${thread.id}-user-1`);
+  await emitThreadEvent(thread.id, { type: "run.created", payload: run });
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.type(editor, "a draft");
+  (editor.element() as HTMLElement).blur(); // T3 Code went behind the editor
+  await expect.element(page.getByRole("button", { name: "Expand composer" })).toBeVisible();
+
+  shell.press("stopAgent");
+  await vi.waitFor(() => expect(focusedTarget()).toBe("stop"));
+  await expect.element(page.getByRole("button", { name: "Stop generation" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Expand composer" })).toBeVisible();
+  expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toEqual([]);
+
+  await emitThreadEvent(thread.id, {
+    type: "run.updated",
+    payload: { ...run, status: "completed", completedAt: run.startedAt },
+  });
+  await expect
+    .element(page.getByRole("button", { name: "Stop generation" }))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "Expand composer" })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Expand composer" }))
+    .toHaveTextContent("a draft");
+});
+
+it("Talk with a link card the list unmounted focuses it once scrolled back, capturing nothing", async () => {
+  // The app's own layout bounds the timeline to the viewport, so the list virtualizes.
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  await page.viewport(1280, 800);
+  await using app = await openApp(
+    THREADS.shortcutLink,
+    {},
+    SHORTCUTS,
+    "Answer 59 for shortcut-link.",
+  );
+  using shell = fakeShortcutBridge();
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(shell.requests).toHaveLength(1));
+  const card = page.getByRole("group", { name: "Link request" });
+  await expect.element(card).toBeInTheDocument();
+  const scroller = document.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  // Scrolling through hands the card's row container to other rows.
+  for (const turn of [45, 30, 15, 0]) {
+    scroller.scrollTop = (scroller.scrollHeight * turn) / 60;
+    await expect
+      .element(page.getByText(`Answer ${turn + 1} for shortcut-link.`))
+      .toBeInTheDocument();
+  }
+  await expect.element(card).not.toBeInTheDocument();
+  expect(voice()?.state?.gate).toEqual([]); // a link card stays outside the capture gate
+
+  shell.press("talk");
+  await vi.waitFor(() => expect(focusedTarget()).toBe("link:shortcut-link-card"));
+  await expect.element(card).toBeInViewport();
+  expect(voice()?.state?.utterance).toBeNull();
+  expect(voice()?.state?.status).toEqual({ kind: "listening" });
+  expect(app.devices.uploads).toEqual([]);
 });

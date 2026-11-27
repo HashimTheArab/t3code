@@ -95,6 +95,7 @@ function PendingSecretRequestForm(props: {
   readonly item: SecretRequestItem;
 }) {
   const { item } = props;
+  const gt = useGT();
   const messages = useMessages();
   const formId = useId();
   const errorId = useId();
@@ -188,7 +189,10 @@ function PendingSecretRequestForm(props: {
   return (
     <form
       data-v2-item-type={item.type}
-      className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4"
+      data-voice-target={`secret:${item.id}`}
+      tabIndex={-1}
+      aria-label={gt("Secret request: {label}", { label: item.label })}
+      className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/60 bg-card p-4 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       onSubmit={onSubmit}
       autoComplete="off"
       // On click, not pointerdown: the mousedown that follows a pointerdown

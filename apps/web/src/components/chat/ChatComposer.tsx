@@ -377,6 +377,8 @@ export interface ChatComposerHandle {
   };
   validateProviderInput: (providerInput: string) => boolean;
   setMultipleModelSelections: (selections: ReadonlyArray<ModelSelection>) => void;
+  /** Shows Stop beside Send for the current run in either layout, so a draft does not hide it. */
+  revealStop: () => void;
 }
 
 export interface ChatComposerProps {
@@ -1114,6 +1116,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const [isDragOverComposer, setIsDragOverComposer] = useState(false);
   const [isComposerFooterCompact, setIsComposerFooterCompact] = useState(false);
   const [isComposerPrimaryActionsCompact, setIsComposerPrimaryActionsCompact] = useState(false);
+  // The thread whose Stop stays beside Send until its run can no longer be interrupted.
+  const [stopRevealedThreadId, setStopRevealedThreadId] = useState<ThreadId | null>(null);
+  if (stopRevealedThreadId !== null && !canInterrupt) setStopRevealedThreadId(null);
+  const stopRevealed = stopRevealedThreadId !== null && stopRevealedThreadId === activeThreadId;
   const [isComposerModelPickerOpen, setIsComposerModelPickerOpen] = useState(false);
   const isMobileViewport = useMediaQuery("max-sm");
   const isSoftwareKeyboardOpen = useSoftwareKeyboardOpen();
@@ -3538,6 +3544,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         selectedProviderModels,
       }),
       setMultipleModelSelections,
+      revealStop: () => {
+        if (!canInterrupt) return;
+        flushSync(() => setStopRevealedThreadId(activeThreadId));
+      },
       validateProviderInput: (providerInput: string) => {
         const validationMessage = getComposerSubmissionValidationMessage({
           prompt: promptRef.current,
@@ -3551,6 +3561,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }),
     [
       activeThread,
+      activeThreadId,
+      canInterrupt,
       addComposerAttachments,
       addComposerFoldersStable,
       foldPastedText,
@@ -3823,6 +3835,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   runId={activeThread?.runtime?.activeRunId ?? null}
                   hasSendableContent={hasMessageToSend}
                   isEditingQueuedMessage={isEditingQueuedMessage}
+                  revealStop={stopRevealed}
                   onInterrupt={handleInterruptPrimaryActionStable}
                 >
                   <button
@@ -4152,6 +4165,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     canResume={showResumeAction}
                     preserveComposerFocusOnPointerDown={isMobileViewport}
                     isEditingQueuedMessage={isEditingQueuedMessage}
+                    revealStop={stopRevealed}
                     onSubmitMessage={handleSubmitMessageStable}
                     onResume={onResume}
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}

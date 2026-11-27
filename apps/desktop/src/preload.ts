@@ -7,6 +7,7 @@ import type {
   DesktopPreviewRecordingInputEvent,
   DesktopPreviewTabState,
   DesktopSnapShotEvent,
+  VoiceShortcutAction,
 } from "@t3tools/contracts";
 import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
@@ -30,6 +31,12 @@ function isSnapShotEvent(value: unknown): value is DesktopSnapShotEvent {
     (id === undefined || typeof id === "string")
   );
 }
+
+const VOICE_SHORTCUT_ACTIONS: ReadonlySet<unknown> = new Set<VoiceShortcutAction>([
+  "talk",
+  "stopAudio",
+  "stopAgent",
+]);
 
 exposeClerkBridge({ passkeys: true });
 
@@ -177,6 +184,19 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.CHECK_SNAP_SHOT_SHORTCUT_CHANNEL, shortcut),
   setSnapShotShortcutSuppressed: (suppressed) =>
     ipcRenderer.invoke(IpcChannels.SET_SNAP_SHOT_SHORTCUT_SUPPRESSED_CHANNEL, suppressed),
+  setVoiceShortcuts: (shortcuts) =>
+    ipcRenderer.invoke(IpcChannels.SET_VOICE_SHORTCUTS_CHANNEL, shortcuts),
+  checkVoiceShortcut: (shortcut) =>
+    ipcRenderer.invoke(IpcChannels.CHECK_VOICE_SHORTCUT_CHANNEL, shortcut),
+  onVoiceShortcut: (listener) => {
+    const wrappedListener = (_event: Electron.IpcRendererEvent, action: unknown) => {
+      if (VOICE_SHORTCUT_ACTIONS.has(action)) listener(action as VoiceShortcutAction);
+    };
+    ipcRenderer.on(IpcChannels.VOICE_SHORTCUT_CHANNEL, wrappedListener);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.VOICE_SHORTCUT_CHANNEL, wrappedListener);
+    };
+  },
   listPendingSnapShots: () => ipcRenderer.invoke(IpcChannels.LIST_PENDING_SNAP_SHOTS_CHANNEL),
   readSnapShot: (id) => ipcRenderer.invoke(IpcChannels.READ_SNAP_SHOT_CHANNEL, id),
   setSnapShotAnimationDestination: (destination) =>

@@ -12,6 +12,7 @@ import {
   PauseIcon,
   PlayIcon,
   RotateCcwIcon,
+  SendIcon,
   SquareIcon,
   Volume2Icon,
   VolumeOffIcon,
@@ -74,6 +75,8 @@ function phaseLabel(phase: VoiceStripPhase, resolve: MessageResolver): string {
         : resolve(msg("Standby after a quiet spell"));
     case "ended":
       return resolve(msg("Voice conversation ended"));
+    case "opening":
+      return resolve(msg("Opening microphone"));
     case "muted":
       return resolve(msg("Muted", { $context: "voice conversation status" }));
     case "hearing":
@@ -126,6 +129,9 @@ function deliveryLabel(delivery: SpokenDelivery, resolve: MessageResolver): stri
       if (reason.kind === "front-model") {
         return resolve(msg("Not sent: voice replies did not pass it on"));
       }
+      if (reason.kind === "capped") {
+        return resolve(msg("Not sent: Talk was left on for five minutes"));
+      }
       return resolve(msg("Not sent", { $context: "voice message status" }));
     }
   }
@@ -148,6 +154,8 @@ function noticeLabel(
       return resolve(
         msg("Live transcription is busy with another recording. Try again in a moment."),
       );
+    case "talk-refused":
+      return resolve(msg("Talk shortcut ignored: voice is not listening for it now"));
   }
 }
 
@@ -473,7 +481,8 @@ function ActiveStrip(props: {
     notice !== null &&
     notice.kind !== "too-short" &&
     notice.kind !== "didnt-catch-that" &&
-    notice.kind !== "transcription-busy"
+    notice.kind !== "transcription-busy" &&
+    notice.kind !== "talk-refused"
       ? (state.transcript?.text ?? "")
       : "";
 
@@ -484,7 +493,7 @@ function ActiveStrip(props: {
       <MoonIcon />
     ) : phase.kind === "muted" ? (
       <MicOffIcon />
-    ) : phase.kind === "hearing" ? (
+    ) : phase.kind === "hearing" || phase.kind === "opening" ? (
       <MicIcon />
     ) : (
       <AudioLinesIcon />
@@ -507,7 +516,28 @@ function ActiveStrip(props: {
             ) : null}
           </ComposerBanner.Content>
           <ComposerBanner.Actions>
-            {pushToTalk && !held ? <HoldToTalkButton hold={voice.hold} /> : null}
+            {phase.kind === "opening" || state.utterance?.toggled ? (
+              <>
+                {phase.kind === "opening" ? null : (
+                  <StripButton
+                    label={gt("Send", {
+                      $context: "ends a Talk shortcut's recording and sends it",
+                    })}
+                    onClick={() => voice.press("talk")}
+                  >
+                    <SendIcon />
+                  </StripButton>
+                )}
+                <StripButton
+                  label={gt("Cancel", { $context: "drops a Talk shortcut's recording unsent" })}
+                  onClick={voice.cancelTalk}
+                >
+                  <XIcon />
+                </StripButton>
+              </>
+            ) : pushToTalk && !held ? (
+              <HoldToTalkButton hold={voice.hold} />
+            ) : null}
             {held ? (
               <StripButton
                 label={gt("Resume", { $context: "resumes listening in a voice conversation" })}

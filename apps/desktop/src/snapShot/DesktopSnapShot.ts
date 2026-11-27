@@ -745,7 +745,7 @@ function observedPairMessage(
   return base;
 }
 
-function probeGlobalShortcut(accelerator: string): DesktopSnapShotShortcutAvailability {
+export function probeGlobalShortcut(accelerator: string): DesktopSnapShotShortcutAvailability {
   try {
     if (!Electron.globalShortcut.register(accelerator, () => undefined)) {
       return {

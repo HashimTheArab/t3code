@@ -2011,6 +2011,7 @@ export default function ChatView(props: ChatViewProps) {
     editing: queuedRunEdit.isEditing,
     readEditing: () => hasOpenQueuedRunEdit(routeThreadRef),
     acknowledged: serverAcknowledgedUserMessageIds,
+    focusTarget: (target) => focusVoiceTarget(target),
   });
   const canInterruptRunningThread =
     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
@@ -2322,6 +2323,17 @@ export default function ChatView(props: ChatViewProps) {
     timelineEntries,
     timelineAnchorMessageId,
     setTimelineAnchor,
+  });
+  const focusVoiceTarget = useStableCallback((target: string) => {
+    const find = () =>
+      workspaceLayoutElement?.querySelector<HTMLElement>(
+        `[data-voice-target="${CSS.escape(target)}"]`,
+      );
+    if (target === "stop" && !find()) composerRef.current?.revealStop(); // a draft hides Stop
+    const shown = find();
+    // A pending request sits at the live end, where the list virtualizes rows away when scrolled up.
+    if (shown) shown.focus();
+    else void scrollToEnd().then((settled) => settled && find()?.focus());
   });
 
   useFocusComposerOnThreadOpen(

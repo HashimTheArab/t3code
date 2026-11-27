@@ -396,6 +396,14 @@ export const VOICE_CONVERSATION_CAPTIONS_ONLY = "none";
 export const VoiceConversationRate = Schema.Number.check(
   Schema.isBetween({ minimum: 0.5, maximum: 2 }),
 );
+export const VoiceShortcutAction = Schema.Literals(["talk", "stopAudio", "stopAgent"]);
+export type VoiceShortcutAction = typeof VoiceShortcutAction.Type;
+/** Desktop global shortcuts, registered only while a conversation is active; each is opt-in. */
+export const VoiceConversationShortcuts = Schema.Record(
+  VoiceShortcutAction,
+  Schema.NullOr(SnapShotKeyChord),
+);
+export type VoiceConversationShortcuts = typeof VoiceConversationShortcuts.Type;
 
 export const VoiceMicrophoneEntry = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("default") }),
@@ -604,6 +612,11 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(VOICE_CONVERSATION_AUTOMATIC)),
   ),
   voiceConversationRate: VoiceConversationRate.pipe(Schema.withDecodingDefault(Effect.succeed(1))),
+  voiceConversationShortcuts: VoiceConversationShortcuts.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed({ talk: null, stopAudio: null, stopAgent: null } as const),
+    ),
+  ),
   // Per environment id; a missing entry is direct relay.
   voiceFrontModels: Schema.Record(Schema.String, FrontModelRuntimeSelection).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
@@ -2208,6 +2221,7 @@ export const ClientSettingsPatch = Schema.Struct({
   voiceConversationListen: Schema.optionalKey(VoiceConversationListen),
   voiceConversationVoice: Schema.optionalKey(Schema.String),
   voiceConversationRate: Schema.optionalKey(VoiceConversationRate),
+  voiceConversationShortcuts: Schema.optionalKey(VoiceConversationShortcuts),
   voiceFrontModels: Schema.optionalKey(Schema.Record(Schema.String, FrontModelRuntimeSelection)),
   speechLanguage: Schema.optionalKey(SpeechLanguage),
   speechTranslateToEnglish: Schema.optionalKey(Schema.Boolean),

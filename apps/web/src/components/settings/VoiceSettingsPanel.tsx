@@ -36,7 +36,10 @@ import {
   VOICE_CONVERSATION_AUTOMATIC,
   VOICE_CONVERSATION_CAPTIONS_ONLY,
   type VoiceConversationListen,
+  type VoiceShortcutAction,
   type VoiceShortcutMode,
+  isModifierPairShortcut,
+  type SnapShotKeyChord,
 } from "@t3tools/contracts";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { resolveSpeechPostProcessingModelSelection } from "@t3tools/shared/serverSettings";
@@ -109,7 +112,12 @@ import {
   PhononSlowVerdict,
   servesPhononRelease,
 } from "../../speech/phononVoice";
-import { agentVoice, useVoiceConversationActive } from "../../speech/useVoiceConversation";
+import {
+  agentVoice,
+  desktopVoiceShortcuts,
+  useVoiceConversationActive,
+} from "../../speech/useVoiceConversation";
+import { useSnapShotShortcutRecorder } from "./useSnapShotShortcutRecorder";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { unlockNotificationAudio } from "../../threadNotifications";
 import {
@@ -1882,6 +1890,115 @@ function FrontModelRow(props: {
   );
 }
 
+const sameChord = (left: SnapShotKeyChord | null, right: SnapShotKeyChord | null) =>
+  JSON.stringify(left) === JSON.stringify(right);
+
+function VoiceShortcutRecorder(props: {
+  readonly action: VoiceShortcutAction;
+  readonly label: string;
+}) {
+  const gt = useGT();
+  const shortcuts = useClientSettings((settings) => settings.voiceConversationShortcuts);
+  const [error, setError] = useState<string | null>(null);
+  const chord = shortcuts[props.action];
+  const chordKey = JSON.stringify(chord);
+  const [taken, setTaken] = useState<string | null>(null); // the saved chord another app held
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the OS whether the saved chord is still free each time Settings shows it
+  useEffect(() => {
+    if (chord === null) return;
+    let live = true;
+    void desktopVoiceShortcuts()
+      ?.checkVoiceShortcut(chord)
+      .then(
+        (free) => {
+          if (live && !free) setTaken(JSON.stringify(chord));
+        },
+        () => undefined,
+      );
+    return () => {
+      live = false;
+    };
+  }, [chord]);
+  const save = (next: SnapShotKeyChord | null) => {
+    setError(null);
+    void updateClientSettings({
+      voiceConversationShortcuts: { ...shortcuts, [props.action]: next },
+    });
+  };
+  const recorder = useSnapShotShortcutRecorder({
+    shortcut: chord,
+    label: gt("{action} shortcut", { action: props.label }),
+    allowModifierPairs: false,
+    onStart: () => setError(null),
+    onError: setError,
+    onRecord: (next) => {
+      if (isModifierPairShortcut(next)) return; // narrows the type; the recorder refuses pairs
+      const other = Object.entries(shortcuts).find(
+        ([action, used]) => action !== props.action && sameChord(used, next),
+      );
+      if (other) return setError(gt("Another voice shortcut already uses this."));
+      save(next);
+    },
+  });
+  const message = recorder.recording
+    ? gt("Press your shortcut. Esc cancels.")
+    : (error ??
+      (chord !== null && taken === chordKey ? gt("Taken by another app or shortcut.") : null));
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-sm">{props.label}</span>
+        <div className="flex items-center gap-1">
+          {recorder.input}
+          {chord === null ? null : (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              aria-label={gt("Clear {action} shortcut", { action: props.label })}
+              onClick={() => save(null)}
+            >
+              {gt("Clear", { $context: "removes a keyboard shortcut" })}
+            </Button>
+          )}
+        </div>
+      </div>
+      {message === null ? null : (
+        <p role="status" className="text-xs text-muted-foreground">
+          {message}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** Desktop only: chords that reach a conversation while T3 Code is behind another app. */
+function VoiceShortcutSettings() {
+  const gt = useGT();
+  const setting = useSearchableSetting();
+  return (
+    <SettingsRow
+      {...setting("voice-conversation-shortcuts")}
+      title={gt("Global shortcuts")}
+      description={gt(
+        "Work from any app, only while a conversation is open. Press Talk to start talking and again to send. Stop agent brings T3 Code forward with its Stop button focused; it never stops the agent itself.",
+      )}
+    >
+      <div className="flex flex-col gap-2 pb-3">
+        <VoiceShortcutRecorder
+          action="talk"
+          label={gt("Talk", { $context: "global shortcut that starts and sends speech" })}
+        />
+        <VoiceShortcutRecorder action="stopAudio" label={gt("Stop audio")} />
+        <VoiceShortcutRecorder
+          action="stopAgent"
+          label={gt("Stop agent", { $context: "global shortcut that focuses the Stop button" })}
+        />
+      </div>
+    </SettingsRow>
+  );
+}
+
 /** Listening mode and the voice and rate replies are read with. */
 function ConversationSettings(props: {
   readonly phononSource: EnvironmentId | null;
@@ -2203,6 +2320,7 @@ function ConversationSettings(props: {
           </Select>
         }
       />
+      {desktopVoiceShortcuts() === undefined ? null : <VoiceShortcutSettings />}
       <SettingsRow
         {...setting("voice-conversation-summary")}
         title={gt("Response time and what leaves this machine")}

@@ -166,6 +166,8 @@ const CUES = {
   screen: [660, 660],
   error: [440, 330],
   stopped: [523, 392],
+  "talk-start": [523, 784], // rising: speak now
+  "talk-end": [784, 523],
 } satisfies Record<SpeechCue, string | number[]>;
 const CUE_NOTE_SECONDS = 0.09;
 const CUE_GAIN = 0.15;

@@ -42,6 +42,7 @@ import {
   VOICE_CONVERSATION_CAPTIONS_ONLY,
   VOICE_ENGINE_CASCADE,
   type VoiceConversationListen,
+  type VoiceShortcutAction,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -56,6 +57,7 @@ import {
   useClientSettings,
 } from "../hooks/useSettings";
 import { getActiveLocale, m } from "../i18n/messages";
+import { formatSnapShotShortcutLabel } from "../lib/snapShotShortcut";
 import { newMessageId, randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { readEnvironment, useEnvironment } from "../state/environments";
@@ -155,6 +157,12 @@ const subscribeLevel = (listener: (rms: number) => void) => {
   return () => {
     levelListeners.delete(listener);
   };
+};
+
+/** The desktop shell's global shortcut bridge; undefined in a browser. */
+export const desktopVoiceShortcuts = () => {
+  const bridge = typeof window === "undefined" ? undefined : window.desktopBridge;
+  return bridge?.setVoiceShortcuts === undefined ? undefined : bridge;
 };
 
 type Capture = ReturnType<typeof createBrowserConversationCapture>;
@@ -268,6 +276,8 @@ interface SessionInput {
   readonly suspended: ReadonlySet<ConversationSuspension>;
   readonly frontModel: FrontModelRuntimeSelection | null; // null is direct relay
   readonly onState: (state: ConversationState) => void;
+  /** Focuses `"stop"` or a request's key on the thread's own view; never activates it. */
+  readonly focus: (target: string) => void;
   /** Why replies are not read the way the voice setting says, or null. */
   readonly onNotice: (notice: string | null) => void;
   readonly onEnd: () => void;
@@ -438,13 +448,17 @@ function openSession(input: SessionInput) {
     getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY;
   let wasCaptionsOnly = captionsOnly();
 
-  // One notice slot: why Phonon is not speaking, then why the device voice cannot either.
-  const notices: { phonon: string | null; captions: string | null } = {
+  // One notice slot: why Phonon is not speaking, why the device voice cannot either, and which
+  // global shortcuts the system refused.
+  const notices: { phonon: string | null; captions: string | null; shortcuts: string | null } = {
     phonon: null,
     captions: null,
+    shortcuts: null,
   };
   const showNotice = () =>
-    input.onNotice([notices.phonon, notices.captions].filter(Boolean).join(" ") || null);
+    input.onNotice(
+      [notices.phonon, notices.captions, notices.shortcuts].filter(Boolean).join(" ") || null,
+    );
   const loadDeviceNotice = () => {
     if (captionsOnly()) return; // the user's choice, shown by the strip's Voice off
     void loadCaptionsOnlyNotice(agentVoice(), abort.signal).then(
@@ -517,9 +531,69 @@ function openSession(input: SessionInput) {
   const releaseSounds = beginDeviceConversation(ref);
   onThread();
 
+  // Desktop only: global shortcuts live while this conversation runs outside Settings.
+  const desktop = desktopVoiceShortcuts();
+  let registered = "null"; // what main holds
+  const syncShortcuts = () => {
+    if (desktop === undefined) return;
+    const chosen = getClientSettings().voiceConversationShortcuts;
+    const wanted =
+      ended ||
+      controller === null ||
+      suspended.has("background") ||
+      Object.values(chosen).every((chord) => chord === null)
+        ? null
+        : chosen;
+    const key = JSON.stringify(wanted);
+    if (key === registered) return;
+    registered = key;
+    void desktop.setVoiceShortcuts(wanted).then(
+      (refused) => {
+        if (ended || registered !== key) return;
+        const taken = refused.flatMap((action) => {
+          const chord = wanted?.[action];
+          return chord ? [formatSnapShotShortcutLabel(chord)] : [];
+        });
+        notices.shortcuts =
+          taken.length === 0
+            ? null
+            : m(msg("Could not register: {shortcuts}.", { shortcuts: taken.join(", ") }));
+        showNotice();
+      },
+      () => undefined,
+    );
+  };
+  // A link card waits on the user only, so the request gate omits it; Talk reveals it instead.
+  const pendingLink = () => {
+    const card = linkCard();
+    return card !== null && reducer.requestSummary(`secret:${card}`) === undefined ? card : null;
+  };
+  const onPress = (action: VoiceShortcutAction) => {
+    // Under Settings the conversation is suspended: a press queued before the clear does nothing.
+    if (ended || controller === null || suspended.has("background")) return;
+    const link = pendingLink();
+    const outcome = controller.press(action, {
+      hidden: !document.hasFocus(),
+      linkPending: link !== null,
+    });
+    if (outcome !== "stop-agent" && outcome !== "request") return;
+    const target =
+      outcome === "stop-agent"
+        ? "stop"
+        : (reducer.firstPendingRequest() ?? (link === null ? null : `link:${link}`));
+    void desktop?.revealWindow().then(() => {
+      if (!ended && target !== null) input.focus(target);
+    });
+  };
+  unsubscribers.push(
+    desktop?.onVoiceShortcut(onPress) ?? (() => undefined),
+    subscribeClientSettings(syncShortcuts),
+  );
+
   function end(reason: "user" | "left" | "consent") {
     if (ended) return;
     ended = true;
+    syncShortcuts();
     abort.abort();
     for (const unsubscribe of unsubscribers) unsubscribe();
     releaseSounds();
@@ -599,6 +673,7 @@ function openSession(input: SessionInput) {
     initial = [];
     started.updateThread(view());
     onThread();
+    syncShortcuts();
   });
 
   return {
@@ -612,6 +687,7 @@ function openSession(input: SessionInput) {
       if (on) suspended.add(reason);
       else suspended.delete(reason);
       controller?.suspend(reason, on);
+      syncShortcuts();
     },
     pause(reason: ConversationHeldPause) {
       controller?.pause(reason);
@@ -721,6 +797,9 @@ export interface VoiceConversation {
   readonly audio: ConversationController["speech"];
   /** Push-to-talk and interrupt-and-talk: a hold stops our audio and opens an utterance. */
   readonly hold: ConversationController["hold"];
+  /** The strip's Send for a Talk shortcut's hold, as its second press. */
+  readonly press: (action: VoiceShortcutAction) => void;
+  readonly cancelTalk: () => void;
   /** Raw microphone RMS per capture frame, for a meter drawn outside React. */
   readonly subscribeLevel: (listener: (rms: number) => void) => () => void;
   readonly dismiss: (id: string) => void;
@@ -745,6 +824,8 @@ export function useVoiceConversation(input: {
   readonly readEditing: () => boolean;
   /** User messages the server has acknowledged on this thread. */
   readonly acknowledged: ReadonlySet<string>;
+  /** Focuses `"stop"` or a request's key in this thread's view, after the window is revealed. */
+  readonly focusTarget?: (target: string) => void;
 }): VoiceConversation {
   const gt = useGT();
   const { threadRef } = input;
@@ -895,6 +976,9 @@ export function useVoiceConversation(input: {
       onState: (next) => {
         if (current()) setState(next);
       },
+      focus: (target) => {
+        if (current()) latest.current.input.focusTarget?.(target);
+      },
       onNotice: (notice) => {
         if (current()) setVoiceNotice(notice);
       },
@@ -963,6 +1047,8 @@ export function useVoiceConversation(input: {
       release: () => sessionRef.current?.controller?.hold.release(),
       cancel: () => sessionRef.current?.controller?.hold.cancel(),
     },
+    press: (action) => sessionRef.current?.controller?.press(action, { hidden: false }),
+    cancelTalk: () => sessionRef.current?.controller?.cancelTalk(),
     subscribeLevel,
     dismiss: (id) => ledger.dismiss(id),
     take: (id) => ledger.take(id),

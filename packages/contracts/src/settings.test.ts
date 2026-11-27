@@ -563,6 +563,28 @@ describe("voice settings", () => {
     }
   });
 
+  it("decodes no voice shortcut by default and refuses one without a modifier", () => {
+    expect(decodeClientSettings({}).voiceConversationShortcuts).toEqual({
+      talk: null,
+      stopAudio: null,
+      stopAgent: null,
+    });
+    const chord = {
+      key: "space",
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: true,
+      altKey: true,
+      modKey: false,
+    };
+    const shortcuts = { talk: chord, stopAudio: null, stopAgent: null };
+    expect(decodeClientSettingsPatch({ voiceConversationShortcuts: shortcuts })).toEqual({
+      voiceConversationShortcuts: shortcuts,
+    });
+    const bare = { ...shortcuts, talk: { ...chord, shiftKey: false, altKey: false } };
+    expect(() => decodeClientSettingsPatch({ voiceConversationShortcuts: bare })).toThrow();
+  });
+
   it("keeps the correction cue personal and project vocabulary on the environment", () => {
     expect(decodeClientSettings({}).speechCorrectionWord).toBe("");
     expect(() => decodeClientSettingsPatch({ speechCorrectionWord: "x".repeat(51) })).toThrow();

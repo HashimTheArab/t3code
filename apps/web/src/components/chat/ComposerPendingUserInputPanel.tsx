@@ -198,6 +198,8 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   return (
     <Collapsible
       dir={promptDirection}
+      data-voice-target={`request:${prompt.requestId}`}
+      tabIndex={-1}
       open={!isCollapsed}
       onOpenChange={(open) => {
         setCollapsedQuestionId(open ? null : activeQuestion.id);

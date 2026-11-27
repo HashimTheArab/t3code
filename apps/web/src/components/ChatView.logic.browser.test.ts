@@ -50,16 +50,28 @@ it("leaves a text selection in the timeline alone on window return", async () =>
   ).toBe(false);
 });
 
-it("keeps focus in a region with its own keys on window return", async () => {
+it("keeps focus in a region with its own keys, or on a voice shortcut's target, on window return", async () => {
   const region = document.createElement("div");
   region.tabIndex = -1;
   region.setAttribute("aria-keyshortcuts", "J K");
   region.textContent = "Guide prose";
-  document.body.append(region);
-  using _region = { [Symbol.dispose]: () => region.remove() };
+  const stop = document.createElement("button");
+  stop.dataset.voiceTarget = "stop";
+  document.body.append(region, stop);
+  using _region = {
+    [Symbol.dispose]: () => {
+      region.remove();
+      stop.remove();
+    },
+  };
 
   await userEvent.click(region);
   expect(document.activeElement).toBe(region);
+  expect(shouldRefocusComposerOnWindowFocus(document.activeElement, document.getSelection())).toBe(
+    false,
+  );
+  // The Stop agent shortcut focuses Stop as it brings the window forward.
+  stop.focus();
   expect(shouldRefocusComposerOnWindowFocus(document.activeElement, document.getSelection())).toBe(
     false,
   );
