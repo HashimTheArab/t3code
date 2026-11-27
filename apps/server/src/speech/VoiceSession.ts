@@ -1,5 +1,6 @@
 import {
   type AuthSessionId,
+  type FrontModelEligibility,
   SPEECH_SAMPLE_RATE,
   SPOKEN_HEARD_MAX_CHARS,
   type SpeechStreamTurn,
@@ -49,6 +50,8 @@ export class VoiceSessionService extends Context.Service<
       sessionId: string,
       message: VoiceSessionClientMessage,
     ) => Effect.Effect<void, VoiceSessionError>;
+    /** Every front-model runtime the engines could open now, or why not; no credentials. */
+    readonly frontModels: Effect.Effect<ReadonlyArray<FrontModelEligibility>>;
     /** Whether a speech stream may hand transcripts to the session; a check, not a claim. */
     readonly bind: (principal: AuthSessionId, sessionId: string) => Effect.Effect<boolean>;
     /**
@@ -252,7 +255,12 @@ const make = Effect.gen(function* () {
       Effect.sync(() => sessions.delete(session.id)),
     ).pipe(Scope.provide(session.scope));
     const opened = yield* engine
-      .open({ threadId: start.threadId, history: start.history, runtime: start.runtime })
+      .open({
+        threadId: start.threadId,
+        history: start.history,
+        historyDestination: start.historyDestination,
+        runtime: start.runtime,
+      })
       .pipe(
         Scope.provide(session.scope),
         Effect.tapError((cause) => Effect.logWarning("voice engine failed to open", { cause })),
@@ -269,6 +277,7 @@ const make = Effect.gen(function* () {
       type: "ready",
       sessionId: session.id,
       capabilities: engine.capabilities,
+      ...(opened.destination === undefined ? {} : { destination: opened.destination }),
     });
     yield* opened.events.pipe(
       Stream.runForEach((event) => onEngineEvent(session, event)),
@@ -475,7 +484,12 @@ const make = Effect.gen(function* () {
     }
   });
 
-  return VoiceSessionService.of({ open, send, bind, admit, onset });
+  const frontModels = Effect.forEach(
+    [...engines.values()],
+    (engine) => engine.frontModels ?? Effect.succeed([]),
+  ).pipe(Effect.map((lists) => lists.flat()));
+
+  return VoiceSessionService.of({ open, send, bind, admit, onset, frontModels });
 });
 
 export const layer = Layer.effect(VoiceSessionService, make);

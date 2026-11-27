@@ -49,6 +49,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import {
+  claudeSettingsReroute,
   claudeSignedOutMessage,
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
@@ -325,6 +326,13 @@ export type ClaudeCapabilitiesProbe = {
   readonly usageCheckedAt?: string;
   /** Each settings source's `maxEffortLevel` caps; Claude Code clamps every higher effort. */
   readonly effortCapSources?: ReadonlyArray<ClaudeEffortCapSource>;
+  /**
+   * The base URL this probe's CLI ran on (null: none), as its own settings reply showed it;
+   * absent when that reply failed or was unreadable, so nothing vouches for any endpoint.
+   */
+  readonly baseUrl?: string | null;
+  /** Managed settings set a key, helper, cloud, socket or proxy no front-model launch holds. */
+  readonly managedReroute?: boolean;
 };
 
 // `getSettings` exists at runtime but is missing from the SDK's `Query` type, and older CLIs
@@ -388,6 +396,40 @@ function parseClaudeEffortCapSources(
       })
     : [parseClaudeEffortCapSource(settings?.effective)].filter((source) => source !== undefined);
   return sources.length > 0 ? sources : undefined;
+}
+
+// The settings `env` overrides the spawn environment, so the spawn's URL counts only once a
+// readable reply shows no override.
+export function parseClaudeProbeRoute(
+  settings: { readonly effective?: unknown; readonly sources?: unknown } | undefined,
+  spawnEnvironment: NodeJS.ProcessEnv,
+): Pick<ClaudeCapabilitiesProbe, "baseUrl" | "managedReroute"> {
+  const effective = settings?.effective;
+  if (effective === null || typeof effective !== "object") return {};
+  const env = (effective as { readonly env?: unknown }).env;
+  if (env !== undefined && (env === null || typeof env !== "object")) return {};
+  const override = (env as { readonly ANTHROPIC_BASE_URL?: unknown } | undefined)
+    ?.ANTHROPIC_BASE_URL;
+  if (override !== undefined && typeof override !== "string") return {};
+  const managed = Array.isArray(settings?.sources)
+    ? settings.sources.filter(
+        (source) =>
+          source !== null &&
+          typeof source === "object" &&
+          ((source as { readonly source?: unknown }).source === "managed" ||
+            (source as { readonly source?: unknown }).source === "policySettings"),
+      )
+    : [];
+  return {
+    baseUrl: (override ?? spawnEnvironment.ANTHROPIC_BASE_URL)?.trim() || null,
+    managedReroute: managed.some((source) =>
+      claudeSettingsReroute(
+        (source as { readonly settings?: unknown }).settings,
+        spawnEnvironment,
+        false,
+      ),
+    ),
+  };
 }
 
 function parseClaudeInitializationCommands(
@@ -534,7 +576,7 @@ const probeClaudeCapabilities = (
           }),
         });
         const init = await q.initializationResult();
-        return { q, init, graceMs };
+        return { q, init, graceMs, claudeEnvironment };
       },
       catch: (cause) => new ClaudeCapabilitiesProbeSdkError({ operation: "initialize", cause }),
     });
@@ -542,7 +584,7 @@ const probeClaudeCapabilities = (
     Effect.timeout(
       resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, environment),
     ),
-    Effect.flatMap(({ q, init, graceMs }) =>
+    Effect.flatMap(({ q, init, graceMs, claudeEnvironment }) =>
       Effect.gen(function* () {
         // Usage has its own deadline so a slow optional request cannot discard initialization.
         // Only the rate limits are read, so skip the local transcript scan that fills
@@ -579,9 +621,10 @@ const probeClaudeCapabilities = (
                 rate_limits: usageResult.success.rate_limits,
               }
             : undefined;
-        const effortCapSources = parseClaudeEffortCapSources(
-          settingsResult && Result.isSuccess(settingsResult) ? settingsResult.success : undefined,
-        );
+        const settingsReply =
+          settingsResult && Result.isSuccess(settingsResult) ? settingsResult.success : undefined;
+        const effortCapSources = parseClaudeEffortCapSources(settingsReply);
+        const route = parseClaudeProbeRoute(settingsReply, claudeEnvironment);
         const account = init.account as
           | {
               readonly email?: string;
@@ -601,6 +644,7 @@ const probeClaudeCapabilities = (
           ...(init.models?.length ? { models: init.models } : {}),
           ...(usage ? { usage, usageCheckedAt } : {}),
           ...(effortCapSources ? { effortCapSources } : {}),
+          ...route,
         } satisfies ClaudeCapabilitiesProbe;
       }).pipe(
         Effect.tap(() =>

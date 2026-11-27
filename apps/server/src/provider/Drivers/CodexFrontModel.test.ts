@@ -573,24 +573,24 @@ describe("Codex front model eligibility", () => {
   );
 
   it.effect(
-    "only an unmanaged ChatGPT sign-in on 0.171.0 or later that lists Luna is offered",
+    "only an unmanaged ChatGPT sign-in on 0.171.0 or later that lists Luna is offered; others say why",
     () =>
       Effect.gen(function* () {
         const cases: ReadonlyArray<readonly [Partial<ServerProvider>, string]> = [
           [{}, "ok"],
-          [{ version: "0.170.9" }, "not-configured"],
+          [{ version: "0.170.9" }, "update-required"],
           [{ installed: false }, "not-configured"],
-          [{ auth: { status: "authenticated", type: "apiKey" } }, "not-configured"],
+          [{ auth: { status: "authenticated", type: "apiKey" } }, "codex-api-key"],
           [
             {
               auth: { status: "authenticated", type: "chatgpt", endpoint: "https://proxy.example" },
             },
-            "not-configured",
+            "codex-custom-provider",
           ],
-          [{ models: [] }, "not-configured"],
+          [{ models: [] }, "model-missing"],
           [
             { models: [{ slug: "gpt-6-luna", name: "Luna", isCustom: true, capabilities: null }] },
-            "not-configured",
+            "model-missing",
           ],
         ];
         for (const [snapshot, outcome] of cases) {

@@ -1,4 +1,4 @@
-import { FrontModelFailure, type ThreadId } from "@t3tools/contracts";
+import { FrontModelFailure, type FrontModelUnavailable, type ThreadId } from "@t3tools/contracts";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -76,13 +76,12 @@ export const pickFrontModelProcessEnv = (
 export interface ProviderFrontModel {
   readonly model: string; // the slug usage windows are matched against
   /** Where this instance would send the user's words now, or why it cannot. */
-  authorize(): Effect.Effect<
-    FrontModelRoute | { readonly unavailable: "not-configured" | "policy-blocked" }
-  >;
+  authorize(): Effect.Effect<FrontModelRoute | { readonly unavailable: FrontModelUnavailable }>;
 }
 
 /** One resolved route; its launch credentials stay inside `open`. */
 export interface FrontModelRoute {
+  readonly route: "subscription" | "endpoint";
   readonly destination: string; // the origin the user's words go to
   readonly launch: string; // the launch environment, credentials included; never shown or logged
   /** Closing the scope ends the session and waits for its process to exit. */

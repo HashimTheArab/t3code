@@ -660,7 +660,7 @@ describe("front model streaming", () => {
         expect(yield* outcome({ kind: "anthropic", apiKey: "k" }, { policy: MANAGED })).toBe(
           "policy-blocked",
         );
-        expect(yield* outcome({ kind: "anthropic", apiKey: "" })).toBe("not-configured");
+        expect(yield* outcome({ kind: "anthropic", apiKey: "" })).toBe("key-missing");
         expect(yield* outcome({ kind: "anthropic", apiKey: "k", enabled: false })).toBe(
           "not-configured",
         );
@@ -678,7 +678,7 @@ describe("front model streaming", () => {
               },
             },
           ),
-        ).toBe("not-configured");
+        ).toBe("key-missing");
 
         // A keyless local endpoint keeps working, without an Authorization header.
         const local = yield* endpoint({ kind: "openaiCompatible", apiKey: "" });

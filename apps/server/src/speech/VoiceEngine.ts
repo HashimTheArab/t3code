@@ -1,4 +1,5 @@
 import {
+  type FrontModelEligibility,
   FrontModelFailure,
   type FrontModelHistory,
   type FrontModelRuntimeSelection,
@@ -54,6 +55,7 @@ export interface VoiceEngineSession {
   readonly prewarm: Effect.Effect<void>;
   /** Ending or failing closes the voice session. */
   readonly events: Stream.Stream<VoiceEngineEvent, VoiceEngineError>;
+  readonly destination?: string; // the one origin this session sends the user's words to
 }
 
 /** Turns the user's words into a spoken reply and, when asked for, one send for the client. */
@@ -64,8 +66,11 @@ export interface VoiceEngine {
   readonly open: (input: {
     readonly threadId: ThreadId;
     readonly history: FrontModelHistory;
+    readonly historyDestination?: string | undefined;
     readonly runtime?: FrontModelRuntimeSelection | undefined;
   }) => Effect.Effect<VoiceEngineSession, VoiceEngineError, Scope.Scope>;
+  /** For an engine with front models: each runtime it could run on now, or why not. */
+  readonly frontModels?: Effect.Effect<ReadonlyArray<FrontModelEligibility>>;
 }
 
 export class VoiceEngines extends Context.Service<VoiceEngines, ReadonlyMap<string, VoiceEngine>>()(

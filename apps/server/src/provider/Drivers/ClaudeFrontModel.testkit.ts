@@ -24,6 +24,7 @@ import * as Ref from "effect/Ref";
 import * as ClaudeAdapterV2 from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../ClaudeModelCatalog.ts";
+import type { ClaudeCapabilitiesProbe } from "../ClaudeProvider.ts";
 import type { ClaudeScopedLimitNames } from "../claudeUsageLimits.ts";
 import { makeClaudeFrontModel } from "./ClaudeFrontModel.ts";
 
@@ -137,13 +138,17 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
             Queue.offerUnsafe(unanswered, child);
             continue;
           }
+          const response =
+            frame.request.subtype === "get_hooks_listing"
+              ? cli.hooksListing
+              : frame.request.subtype === "get_settings"
+                ? cli.settings
+                : frame.request.subtype === "initialize"
+                  ? cli.initialize
+                  : {};
           child.write({
             type: "control_response",
-            response: {
-              subtype: "success",
-              request_id: frame.request_id,
-              response: frame.request.subtype === "get_hooks_listing" ? cli.hooksListing : {},
-            },
+            response: { subtype: "success", request_id: frame.request_id, response },
           });
         } else if (frame.type === "user") {
           const content = frame.message.content;
@@ -164,6 +169,10 @@ export const makeFakeClaudeCli = Effect.fn("test.makeFakeClaudeCli")(function* (
     clears,
     /** The answer to `get_hooks_listing`; null leaves it unanswered. */
     hooksListing: NO_MANAGED_HOOKS as object | null,
+    /** The answer to `get_settings`: no managed settings by default. */
+    settings: { effective: {}, sources: [] } as object,
+    /** The answer to `initialize`. */
+    initialize: {} as object,
     /** The next CLI left holding an unanswered `get_hooks_listing`. */
     nextUnanswered: Queue.take(unanswered),
     /** Runs as the runner takes each user frame for the CLI, before it is queued. */
@@ -319,6 +328,8 @@ export const makeTestClaudeInstance = Effect.fn("test.makeTestClaudeInstance")(f
   readonly processEnv?: NodeJS.ProcessEnv;
   readonly snapshot?: Ref.Ref<ServerProvider>;
   readonly probedModels?: ReadonlyArray<(typeof HAIKU_REPORTED)[number]> | undefined;
+  /** The rest of the probe; the Haiku models above are added unless `probedModels` says otherwise. */
+  readonly probe?: Partial<ClaudeCapabilitiesProbe> | undefined;
   readonly enabled?: boolean;
 }) {
   const snapshot = input.snapshot ?? (yield* Ref.make(readyClaudeSnapshot()));
@@ -343,9 +354,17 @@ export const makeTestClaudeInstance = Effect.fn("test.makeTestClaudeInstance")(f
     stateDir: input.stateDir,
     snapshot: managed,
     modelCatalog: Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG),
-    probedModels: Effect.succeed(
-      "probedModels" in input ? (input.probedModels as never) : (HAIKU_REPORTED as never),
-    ),
+    probe: Effect.succeed({
+      email: undefined,
+      subscriptionType: undefined,
+      tokenSource: undefined,
+      apiKeySource: undefined,
+      apiProvider: undefined,
+      slashCommands: [],
+      models: "probedModels" in input ? (input.probedModels as never) : (HAIKU_REPORTED as never),
+      baseUrl: null,
+      ...input.probe,
+    }),
     scopedLimitNames: yield* Ref.make<ClaudeScopedLimitNames>({ overageIncluded: undefined }),
   });
   const driverKind = ProviderDriverKind.make("claudeAgent");

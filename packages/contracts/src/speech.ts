@@ -545,7 +545,7 @@ export const FrontModelRuntimeSelection = Schema.Union([
 ]);
 export type FrontModelRuntimeSelection = typeof FrontModelRuntimeSelection.Type;
 
-/** Where a provider instance's own front model sends the user's words, by driver kind. */
+/** Where a provider instance's own front model sends the user's words on its subscription route. */
 export const FRONT_MODEL_SUBSCRIPTION_ORIGINS = {
   claudeAgent: "https://api.anthropic.com",
   codex: "https://chatgpt.com",
@@ -553,15 +553,49 @@ export const FRONT_MODEL_SUBSCRIPTION_ORIGINS = {
 
 /** Why a front model cannot run: refused at start, or lost mid-session. */
 export const FrontModelUnavailable = Schema.Literals([
-  "not-configured",
+  "not-configured", // off, gone, or no front model on this driver
   "policy-blocked",
   // The user's words and thread state would go to a host they have not approved.
   "consent-required",
   // The provider account is out of quota, or signed out; the client falls back to direct relay.
   "usage-limit",
   "auth-failed",
+  "checking", // the instance's sign-in is still being checked
+  "update-required", // the CLI is older than the front model needs
+  "model-missing", // the instance or generator offers no fast chat model
+  "project-disabled", // the instance is off for the thread's project
+  "claude-api-key",
+  "cloud-account", // Bedrock, Vertex and other cloud accounts
+  // The custom endpoint's URL is not the one the instance's last check ran on.
+  "endpoint-unconfirmed",
+  "endpoint-token-missing",
+  "codex-api-key",
+  "codex-custom-provider",
+  "key-missing", // a text generator without a readable API key
+  // The runtime now sends to another host than the conversation (or its history) went to.
+  "destination-changed",
 ]);
 export type FrontModelUnavailable = typeof FrontModelUnavailable.Type;
+
+/** How an eligible runtime reaches its destination, which decides what Settings discloses. */
+export const FrontModelRouteKind = Schema.Literals(["subscription", "endpoint", "key"]);
+export type FrontModelRouteKind = typeof FrontModelRouteKind.Type;
+
+/** Whether one runtime can run a front model now, before consent. Carries no credential. */
+export const FrontModelEligibility = Schema.Struct({
+  kind: Schema.Literals(["textGenerator", "providerInstance"]),
+  instanceId: ProviderInstanceId,
+  status: Schema.Union([
+    Schema.Struct({
+      eligible: Schema.Literal(true),
+      selection: FrontModelRuntimeSelection,
+      route: FrontModelRouteKind,
+      destination: TrimmedNonEmptyString, // the origin consent is recorded for
+    }),
+    Schema.Struct({ eligible: Schema.Literal(false), unavailable: FrontModelUnavailable }),
+  ]),
+});
+export type FrontModelEligibility = typeof FrontModelEligibility.Type;
 
 /** Why a front model's reply failed. */
 export const FrontModelFailure = Schema.Literals([
@@ -578,6 +612,8 @@ export const VoiceSessionStart = Schema.Struct({
   engine: VoiceId,
   history: FrontModelHistory,
   runtime: Schema.optionalKey(FrontModelRuntimeSelection),
+  // Where `history` was produced; a non-empty history goes only back there.
+  historyDestination: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type VoiceSessionStart = typeof VoiceSessionStart.Type;
 
@@ -623,6 +659,7 @@ export const VoiceSessionEvent = Schema.Union([
     type: Schema.Literal("ready"),
     sessionId: VoiceId,
     capabilities: VoiceEngineCapabilities,
+    destination: Schema.optionalKey(TrimmedNonEmptyString), // the one origin this session sends to
   }),
   // A bound stream's transcript, as the engine got it; it precedes that turn's events.
   Schema.Struct({

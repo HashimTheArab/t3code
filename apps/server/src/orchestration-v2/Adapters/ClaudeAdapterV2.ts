@@ -198,6 +198,7 @@ import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import {
   claudeLocalSettingsDirectory,
+  claudeSettingsReroute,
   claudeSignedOutMessage,
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
@@ -899,6 +900,32 @@ export class ClaudeManagedHooksError extends Schema.TaggedError<ClaudeManagedHoo
   {},
 ) {}
 
+/** The CLI's own account or effective settings route its model traffic other than its launch env. */
+export class ClaudeManagedRouteError extends Schema.TaggedError<ClaudeManagedRouteError>()(
+  "ClaudeManagedRouteError",
+  {},
+) {}
+
+// Sources a launch without a key cannot have produced.
+const INJECTED_KEY_SOURCES: ReadonlySet<unknown> = new Set(["ANTHROPIC_API_KEY", "apiKeyHelper"]);
+
+/** Whether the running CLI sends where `env` says: its account and settings add no other route. */
+const claudeRouteIsLaunch = (
+  account: unknown,
+  settings: unknown,
+  env: Readonly<Record<string, string | undefined>>,
+) => {
+  const { apiProvider, apiKeySource } = Predicate.isObject(account)
+    ? (account as { readonly apiProvider?: unknown; readonly apiKeySource?: unknown })
+    : {};
+  return (
+    (apiProvider === undefined || apiProvider === "firstParty") &&
+    !INJECTED_KEY_SOURCES.has(apiKeySource) &&
+    Predicate.isObject(settings) &&
+    !claudeSettingsReroute(settings.effective, env)
+  );
+};
+
 // Managed hooks are counted, not listed; a listed one runs unless it says it is held off.
 const ClaudeHooksListing = Schema.Struct({
   hooks: Schema.Array(Schema.Struct({ disabled: Schema.optional(Schema.Boolean) })),
@@ -1076,7 +1103,8 @@ async function sendClaudeControlRequest(
       | "rename_session"
       | "mcp_authenticate"
       | "mcp_oauth_callback_url"
-      | "get_hooks_listing";
+      | "get_hooks_listing"
+      | "get_settings";
     readonly [key: string]: unknown;
   },
 ): Promise<unknown> {
@@ -1949,6 +1977,27 @@ export const layerQueryRunner: Layer.Layer<
                   );
                   if (!isolated) {
                     return yield* queryRunnerError(new ClaudeManagedHooksError(), "hooksListing");
+                  }
+                  // `settingSources: []` still applies managed settings, whose `env` wins.
+                  const routed = yield* Effect.tryPromise({
+                    try: async () =>
+                      claudeRouteIsLaunch(
+                        (await queryRuntime.initializationResult()).account,
+                        await sendClaudeControlRequest(queryRuntime, { subtype: "get_settings" }),
+                        input.options.env ?? {},
+                      ),
+                    catch: (cause) => queryRunnerError(cause, "routeCheck"),
+                  }).pipe(
+                    Effect.timeoutOrElse({
+                      duration: CLAUDE_HOOKS_LISTING_TIMEOUT,
+                      orElse: () =>
+                        Effect.fail(
+                          queryRunnerError(new Error("get_settings timed out"), "routeCheck"),
+                        ),
+                    }),
+                  );
+                  if (!routed) {
+                    return yield* queryRunnerError(new ClaudeManagedRouteError(), "routeCheck");
                   }
                 }
                 yield* logProtocolEvent({

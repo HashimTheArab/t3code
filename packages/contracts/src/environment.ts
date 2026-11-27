@@ -218,6 +218,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   spokenMessages: Schema.optionalKey(Schema.Boolean),
   /** Answers `voice.session.open`, so a conversation can run on a front model. */
   voiceSessions: Schema.optionalKey(Schema.Boolean),
+  /** Answers `voice.frontModels`, and keeps each voice conversation and its history on one host. */
+  voiceFrontModels: Schema.optionalKey(Schema.Boolean),
   /**
    * The server config's flags of the same names. A server that names them here lets a client
    * load the shell snapshot before the socket opens, and answers its `resumeFrom`.

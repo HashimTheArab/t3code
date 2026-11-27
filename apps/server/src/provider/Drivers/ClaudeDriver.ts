@@ -360,9 +360,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       stateDir,
       snapshot,
       modelCatalog,
-      probedModels: Ref.get(lastGoodCapabilities).pipe(
-        Effect.map((capabilities) => capabilities?.models),
-      ),
+      probe: Ref.get(lastGoodCapabilities),
       scopedLimitNames,
     });
 

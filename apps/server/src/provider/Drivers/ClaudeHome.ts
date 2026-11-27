@@ -100,6 +100,39 @@ export const hasClaudeManagedMcpConfig = Effect.fn("hasClaudeManagedMcpConfig")(
   return yield* fileSystem.exists(managedMcpConfigPath).pipe(Effect.orElseSucceed(() => false));
 });
 
+// Settings `env` names that pick where model traffic goes, or what signs it. These three are
+// fine only when they equal the launch value; every other credential or transport name reroutes.
+const LAUNCH_ROUTE_VARIABLES: ReadonlySet<string> = new Set([
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+]);
+const REROUTING_VARIABLE =
+  /^(?:ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_SKIP_|AWS_|CLOUD_ML_|VERTEX_|HTTPS?_PROXY$|NO_PROXY$|NODE_EXTRA_CA_CERTS$|SSL_CERT_|CLAUDE_CODE_CERT_STORE$|CLAUDE_CODE_CLIENT_)/i;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Whether Claude settings (as `get_settings` reports them) send model traffic anywhere but what
+ * `launch` holds: another key, helper, cloud, socket, proxy or endpoint. Unreadable settings do.
+ * `routes: false` skips the base URL and tokens, for a caller that checks them itself.
+ */
+export function claudeSettingsReroute(
+  settings: unknown,
+  launch: Readonly<Record<string, string | undefined>>,
+  routes = true,
+): boolean {
+  if (!isRecord(settings)) return true;
+  if (settings.apiKeyHelper !== undefined) return true;
+  if (settings.env === undefined) return false;
+  if (!isRecord(settings.env)) return true;
+  return Object.entries(settings.env).some(([name, value]) => {
+    if (LAUNCH_ROUTE_VARIABLES.has(name)) return routes && value !== launch[name];
+    return REROUTING_VARIABLE.test(name) && value !== launch[name];
+  });
+}
+
 // A worktree's .git file points at <main>/.git/worktrees/<name>, whose commondir leads back to
 // <main>/.git. A bare repository has no main checkout, so its worktree keeps its own file.
 // Untraced because claudeLocalSettingsDirectory already owns the span.

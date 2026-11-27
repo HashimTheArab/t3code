@@ -1,4 +1,5 @@
 import {
+  type FrontModelUnavailable,
   type ListTextGeneratorModelsInput,
   type ListTextGeneratorModelsResult,
   type ProviderInstanceId,
@@ -59,11 +60,21 @@ export class TextGenerators extends Context.Service<
       settings: Settings,
       id: ProviderInstanceId,
       model: string,
+    ) => Effect.Effect<FrontModelEndpoint | { readonly unavailable: FrontModelUnavailable }>;
+    /** The model a voice front model would run on for `id` under `settings`, or why none. */
+    readonly frontModelChoice: (
+      settings: Settings,
+      id: ProviderInstanceId,
     ) => Effect.Effect<
-      FrontModelEndpoint | { readonly unavailable: "not-configured" | "policy-blocked" }
+      { readonly model: string } | { readonly unavailable: FrontModelUnavailable }
     >;
   }
 >()("t3/textGeneration/TextGenerators") {}
+
+// Fast models answer within a second. Model lists name no capabilities, so names that cannot chat
+// are skipped.
+const QUICK_MODEL = /haiku|mini|flash|nano/i;
+const NOT_CHAT = /transcribe|whisper|tts|embed|moderation|image|dall-e|realtime/i;
 
 interface CachedModels {
   readonly config: TextGeneratorConfig;
@@ -146,6 +157,24 @@ export const make = Effect.gen(function* () {
     return TextGenerationOperations.withoutInvestigation(label, runnerFor(config));
   });
 
+  // Keyed on the whole config so a changed URL or key never serves another API's list.
+  const modelsFor = Effect.fn("TextGenerators.modelsFor")(function* (
+    id: ProviderInstanceId,
+    config: TextGeneratorConfig,
+    refresh = false,
+  ) {
+    const cached = (yield* Ref.get(modelCache)).get(id);
+    if (!refresh && cached !== undefined && Equal.equals(cached.config, config)) {
+      return cached.models;
+    }
+    const connection = yield* connect(config);
+    const models = yield* TEXT_GENERATOR_DRIVERS[config.kind]
+      .listModels(connection)
+      .pipe(Effect.provideService(HttpClient.HttpClient, http));
+    yield* Ref.update(modelCache, (current) => new Map(current).set(id, { config, models }));
+    return models;
+  });
+
   const listModels = Effect.fn("TextGenerators.listModels")(
     function* (input: ListTextGeneratorModelsInput) {
       if (allowListed) {
@@ -170,50 +199,36 @@ export const make = Effect.gen(function* () {
         });
       }
       // Checking unsaved settings, or testing, must reach the API rather than trust the cache.
-      const fresh = input.config !== undefined || input.test === true;
-      const cached = (yield* Ref.get(modelCache)).get(input.id);
-      // Keyed on the whole config so a changed URL or key never serves another API's list.
-      if (
-        !fresh &&
-        input.refresh !== true &&
-        cached !== undefined &&
-        Equal.equals(cached.config, config)
-      ) {
-        return { models: cached.models };
+      if (input.test !== true) {
+        const refresh = input.config !== undefined || input.refresh === true;
+        return { models: yield* modelsFor(input.id, config, refresh) };
       }
       const connection = yield* connect(config);
       const driver = TEXT_GENERATOR_DRIVERS[config.kind];
       const models = yield* driver
         .listModels(connection)
         .pipe(Effect.provideService(HttpClient.HttpClient, http));
-      if (input.test === true) {
-        // An explicit test sends one tiny request: some APIs list models without checking the key.
-        const model =
-          input.model ??
-          (models.find((candidate) => /haiku|mini|flash|nano/i.test(candidate.id)) ?? models[0])
-            ?.id;
-        if (model === undefined) {
-          return yield* new TextGeneratorRequestError({
-            detail: `${connection.label} lists no models to test with.`,
-          });
-        }
-        yield* driver
-          .generate(connection, model, "Reply with OK.")
-          .pipe(Effect.provideService(HttpClient.HttpClient, http));
-        return { models, testedModel: model };
+      // An explicit test sends one tiny request: some APIs list models without checking the key.
+      const model =
+        input.model ??
+        (models.find((candidate) => QUICK_MODEL.test(candidate.id)) ?? models[0])?.id;
+      if (model === undefined) {
+        return yield* new TextGeneratorRequestError({
+          detail: `${connection.label} lists no models to test with.`,
+        });
       }
-      yield* Ref.update(modelCache, (current) =>
-        new Map(current).set(input.id, { config, models }),
-      );
-      return { models };
+      yield* driver
+        .generate(connection, model, "Reply with OK.")
+        .pipe(Effect.provideService(HttpClient.HttpClient, http));
+      return { models, testedModel: model };
     },
     Effect.mapError((error) => new TextGeneratorError({ detail: error.detail })),
   );
 
-  const frontModel = Effect.fn("TextGenerators.frontModel")(function* (
+  // A generator a voice front model may use under `settings`, with its key, or why not.
+  const frontModelConfig = Effect.fn("TextGenerators.frontModelConfig")(function* (
     settings: Settings,
     id: ProviderInstanceId,
-    model: string,
   ) {
     // Before the lookup: effective settings already dropped every generator under an allow-list.
     if (allowListed) return { unavailable: "policy-blocked" } as const;
@@ -227,8 +242,19 @@ export const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => undefined),
     );
     if (apiKey === undefined || (apiKey === "" && config.kind === "anthropic")) {
-      return { unavailable: "not-configured" } as const;
+      return { unavailable: "key-missing" } as const;
     }
+    return { config, destination, apiKey };
+  });
+
+  const frontModel = Effect.fn("TextGenerators.frontModel")(function* (
+    settings: Settings,
+    id: ProviderInstanceId,
+    model: string,
+  ) {
+    const resolved = yield* frontModelConfig(settings, id);
+    if ("unavailable" in resolved) return resolved;
+    const { config, destination, apiKey } = resolved;
     const connection = {
       baseUrl: config.baseUrl,
       apiKey,
@@ -248,7 +274,21 @@ export const make = Effect.gen(function* () {
     } satisfies FrontModelEndpoint;
   });
 
-  return TextGenerators.of({ runner, listModels, frontModel });
+  // The same snapshot's config picks the model `frontModel` then checks, so a concurrent edit can
+  // never pair one endpoint's model with another's origin.
+  const frontModelChoice = Effect.fn("TextGenerators.frontModelChoice")(function* (
+    settings: Settings,
+    id: ProviderInstanceId,
+  ) {
+    const resolved = yield* frontModelConfig(settings, id);
+    if ("unavailable" in resolved) return resolved;
+    const models = yield* modelsFor(id, resolved.config).pipe(Effect.orElseSucceed(() => []));
+    const chat = models.map(({ id: model }) => model).filter((model) => !NOT_CHAT.test(model));
+    const model = chat.find((candidate) => QUICK_MODEL.test(candidate)) ?? chat[0];
+    return model === undefined ? ({ unavailable: "model-missing" } as const) : { model };
+  });
+
+  return TextGenerators.of({ runner, listModels, frontModel, frontModelChoice });
 });
 
 export const layer = Layer.effect(TextGenerators, make).pipe(
