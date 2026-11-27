@@ -12,10 +12,17 @@ export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
 
 export const CloudSpeechProvider = Schema.Literals(["openai", "xai", "openrouter"]);
 export type CloudSpeechProvider = typeof CloudSpeechProvider.Type;
+/** Vendors whose key is saved like a transcription key; ElevenLabs only speaks. */
+export const CloudVoiceKeyProvider = Schema.Literals([
+  ...CloudSpeechProvider.literals,
+  "elevenlabs",
+]);
+export type CloudVoiceKeyProvider = typeof CloudVoiceKeyProvider.Type;
 export const CLOUD_SPEECH_LABELS = {
   openai: "OpenAI",
   xai: "Grok Voice Transcribe",
   openrouter: "OpenRouter",
+  elevenlabs: "ElevenLabs",
 } as const;
 export const CLOUD_SPEECH_PROVIDER_NAMES = {
   openai: "OpenAI",
@@ -27,6 +34,7 @@ export const CloudSpeechKeys = Schema.Struct({
   openai: Schema.Boolean,
   xai: Schema.Boolean,
   openrouter: Schema.optionalKey(Schema.Boolean),
+  elevenlabs: Schema.optionalKey(Schema.Boolean),
 });
 export type CloudSpeechKeys = typeof CloudSpeechKeys.Type;
 
@@ -739,3 +747,74 @@ export class VoiceSessionError extends Schema.TaggedError<VoiceSessionError>()(
     return `Voice session request refused: ${this.code}.`;
   }
 }
+
+export const ELEVENLABS_STREAM_PATH = "/ws/voice/session";
+/** In code points, as `splitReadAloudText` cuts. */
+const ELEVENLABS_SEGMENT_MAX_CHARS = 3_500;
+export const DEFAULT_ELEVENLABS_MONTHLY_CHARACTER_CAP = 100_000;
+export const ELEVENLABS_MAX_MONTHLY_CHARACTER_CAP = 100_000_000;
+
+export const ElevenLabsVoiceId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9]{1,64}$/));
+export const ElevenLabsVoice = Schema.Struct({
+  id: ElevenLabsVoiceId,
+  name: Schema.String,
+  language: Schema.optionalKey(Schema.String),
+});
+export type ElevenLabsVoice = typeof ElevenLabsVoice.Type;
+/** Characters sent to ElevenLabs in this UTC month. */
+export const ElevenLabsUsage = Schema.Struct({
+  month: Schema.String.check(Schema.isPattern(/^\d{4}-(0[1-9]|1[0-2])$/)),
+  characters: NonNegativeInt,
+});
+export type ElevenLabsUsage = typeof ElevenLabsUsage.Type;
+
+export const ElevenLabsErrorReason = Schema.Literals([
+  "missing-key",
+  "unreadable-key",
+  "rejected-key",
+  "key-changed",
+  // The ElevenLabs account's own quota.
+  "quota",
+  // This environment's monthly cap.
+  "cap-reached",
+  // The usage count cannot be read or written, or the clock is behind its month.
+  "usage-unavailable",
+  // ElevenLabs or the client stopped making progress mid-segment.
+  "stalled",
+  "network",
+]);
+export type ElevenLabsErrorReason = typeof ElevenLabsErrorReason.Type;
+
+export class ElevenLabsError extends Schema.TaggedError<ElevenLabsError>()(
+  "ElevenLabsError",
+  { reason: ElevenLabsErrorReason },
+  { httpApiStatus: 422 },
+) {
+  override get message() {
+    return `ElevenLabs request refused: ${this.reason}.`;
+  }
+}
+
+/** One socket carries one reply: `start`, then one `segment` at a time, each after the last one's end. */
+export const ElevenLabsStreamCommand = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("start"), voiceId: ElevenLabsVoiceId }),
+  Schema.Struct({
+    type: Schema.Literal("segment"),
+    text: TrimmedNonEmptyString.check(
+      Schema.makeFilter((text) => Array.from(text).length <= ELEVENLABS_SEGMENT_MAX_CHARS, {
+        expected: `at most ${ELEVENLABS_SEGMENT_MAX_CHARS} code points`,
+      }),
+    ),
+  }),
+]);
+export type ElevenLabsStreamCommand = typeof ElevenLabsStreamCommand.Type;
+
+/** Binary frames between `ready` and the last `segment-end` are mp3 bytes, 44.1 kHz mono. */
+export const ElevenLabsStreamEvent = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("ready") }),
+  // Ends the audio of the one segment in flight.
+  Schema.Struct({ type: Schema.Literal("segment-end") }),
+  // Terminal; the socket then closes. A clean close without one is the idle timeout.
+  Schema.Struct({ type: Schema.Literal("error"), reason: ElevenLabsErrorReason }),
+]);
+export type ElevenLabsStreamEvent = typeof ElevenLabsStreamEvent.Type;

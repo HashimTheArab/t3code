@@ -12,6 +12,7 @@ import {
   AuthSettingsWriteScope,
   type AuthEnvironmentScope,
   CloudSpeechError,
+  ElevenLabsError,
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
   SPEECH_MAX_OPTIONS_BYTES,
   TextGenerationError,
@@ -37,6 +38,7 @@ import * as SpeechModelStore from "./SpeechModelStore.ts";
 import { fixtureBytes, makeFakeHub } from "./SpeechModelStore.testkit.ts";
 import { SPEECH_VOICES } from "./model.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
+import * as ElevenLabs from "./ElevenLabs.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -71,6 +73,7 @@ const principal = (...scopes: AuthEnvironmentScope[]) => principalWith(new Set(s
 
 const dependencies = Layer.mergeAll(
   Layer.mock(CloudSpeech.CloudSpeech)({}),
+  Layer.mock(ElevenLabs.ElevenLabs)({}),
   Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
   Layer.mock(ServerSettings.ServerSettingsService)({
     getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
@@ -189,6 +192,17 @@ effectIt.effect(
           return Effect.fail(new CloudSpeechError({ provider, reason: "rejected-key" }));
         },
       });
+      const elevenLabsCalls = vi.fn();
+      const elevenLabs = Layer.mock(ElevenLabs.ElevenLabs)({
+        voices: Effect.sync(() => {
+          elevenLabsCalls("voices");
+          return [{ id: "voiceA1", name: "Ada", language: "en" }];
+        }),
+        usage: Effect.suspend(() => {
+          elevenLabsCalls("usage");
+          return Effect.fail(new ElevenLabsError({ reason: "usage-unavailable" }));
+        }),
+      });
       const linkedModel: EnvironmentSpeechModel = {
         id: "fixture/model",
         name: "Fixture",
@@ -216,6 +230,7 @@ effectIt.effect(
             }),
           ),
           Layer.provide(cloud),
+          Layer.provide(elevenLabs),
           Layer.provide(dependencies),
           Layer.provide(HttpServer.layerServices),
           Layer.provide(NodeServices.layer),
@@ -258,6 +273,21 @@ effectIt.effect(
       expect(save).toHaveBeenLastCalledWith("xai", reference);
       expect((yield* setReference(reference.reference)).status).toBe(400);
       expect(save).toHaveBeenCalledTimes(2);
+      // An ElevenLabs key is saved on the same route, but nothing can transcribe with it.
+      const eleven = yield* call("elevenlabs/key", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: reference }),
+      });
+      expect(eleven.status).toBe(204);
+      expect(save).toHaveBeenLastCalledWith("elevenlabs", reference);
+      const elevenTranscribe = yield* call("elevenlabs/transcribe", {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: encodeSpeechPcmRequest(new Uint8Array(4), DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS),
+      });
+      expect(elevenTranscribe.status).toBe(400);
+      expect(transcribe).not.toHaveBeenCalledWith("elevenlabs", undefined);
       const failed = yield* call("openai/transcribe", {
         method: "POST",
         headers: { "content-type": "application/octet-stream" },
@@ -318,6 +348,21 @@ effectIt.effect(
         models: [publicModel],
         cancelled: true,
       });
+      const voices = yield* call("elevenlabs/voices");
+      expect(yield* Effect.promise(() => voices.json())).toEqual({
+        voices: [{ id: "voiceA1", name: "Ada", language: "en" }],
+      });
+      const usage = yield* call("elevenlabs/usage");
+      expect(usage.status).toBe(422);
+      expect(yield* Effect.promise(() => usage.json())).toEqual({
+        _tag: "ElevenLabsError",
+        reason: "usage-unavailable",
+      });
+      // What the paid account holds and has spent is guarded like speaking with it.
+      scopes.delete(AuthOrchestrationOperateScope);
+      expect((yield* call("elevenlabs/voices")).status).toBe(403);
+      expect((yield* call("elevenlabs/usage")).status).toBe(403);
+      expect(elevenLabsCalls.mock.calls).toEqual([["voices"], ["usage"]]);
     }),
 );
 

@@ -32,6 +32,7 @@ import {
 import { streamStaticFile } from "../http.ts";
 import * as SpeechPostProcessing from "./postProcessing.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
+import * as ElevenLabs from "./ElevenLabs.ts";
 import * as SpeechService from "./SpeechService.ts";
 
 const MAX_TRANSCRIBE_BODY_BYTES = SpeechService.MAX_SPEECH_BYTES + SPEECH_MAX_OPTIONS_BYTES + 4;
@@ -85,6 +86,7 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const speech = yield* SpeechService.SpeechService;
     const cloud = yield* CloudSpeech.CloudSpeech;
+    const elevenLabs = yield* ElevenLabs.ElevenLabs;
     const postProcessing = yield* SpeechPostProcessing.SpeechPostProcessing;
     const guard = Effect.fnUntraced(function* (
       endpoint: string,
@@ -125,6 +127,20 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
         Effect.fn("environment.voice.cloudModels")(function* (args) {
           yield* guard(args.endpoint.name);
           return { models: yield* cloud.models };
+        }),
+      )
+      .handle(
+        "elevenLabsVoices",
+        Effect.fn("environment.voice.elevenLabsVoices")(function* (args) {
+          yield* guard(args.endpoint.name);
+          return { voices: yield* elevenLabs.voices };
+        }),
+      )
+      .handle(
+        "elevenLabsUsage",
+        Effect.fn("environment.voice.elevenLabsUsage")(function* (args) {
+          yield* guard(args.endpoint.name);
+          return yield* elevenLabs.usage;
         }),
       )
       .handle(

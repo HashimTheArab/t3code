@@ -3,6 +3,9 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   appendFrontModelExchange,
+  CloudSpeechKeys,
+  ElevenLabsError,
+  ElevenLabsStreamCommand,
   EnvironmentSpeechModel,
   EnvironmentSpeechStatus,
   FRONT_MODEL_HISTORY_MAX_EXCHANGES,
@@ -283,4 +286,32 @@ it("a bound speech stream's start, ready, endpoints and finish decode; oversized
     expect(() => decodeCommand({ ...start, session: invalid })).toThrow();
   }
   expect(() => decodeEvent({ type: "finished", text: "", turn: "speculative" })).toThrow();
+});
+
+const decodeElevenLabsCommand = Schema.decodeUnknownSync(
+  Schema.fromJsonString(ElevenLabsStreamCommand),
+);
+const decodeCloudKeys = Schema.decodeSync(CloudSpeechKeys);
+const encodeElevenLabsError = Schema.encodeSync(ElevenLabsError);
+
+it("an ElevenLabs segment is bounded in code points, and older servers' key status still decodes", () => {
+  const decodeCommand = decodeElevenLabsCommand;
+  // 3,500 emoji are 7,000 UTF-16 units but within the code-point bound.
+  expect(
+    decodeCommand(JSON.stringify({ type: "segment", text: "🎉".repeat(3_500) })),
+  ).toMatchObject({
+    type: "segment",
+  });
+  expect(() =>
+    decodeCommand(JSON.stringify({ type: "segment", text: "a".repeat(3_501) })),
+  ).toThrow();
+  expect(() => decodeCommand(JSON.stringify({ type: "start", voiceId: "../voices" }))).toThrow();
+  expect(decodeCloudKeys({ openai: true, xai: false })).toEqual({
+    openai: true,
+    xai: false,
+  });
+  // The reason is the whole wire error: no cause, so no key or vendor text can ride along.
+  expect(
+    JSON.parse(JSON.stringify(encodeElevenLabsError(new ElevenLabsError({ reason: "quota" })))),
+  ).toEqual({ _tag: "ElevenLabsError", reason: "quota" });
 });

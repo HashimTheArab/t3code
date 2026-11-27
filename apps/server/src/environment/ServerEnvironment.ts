@@ -289,6 +289,7 @@ export const make = Effect.gen(function* () {
       cloudVoiceTranscription: true,
       spokenMessages: true,
       voiceSessions: true,
+      elevenLabsVoice: true,
       ...(serverSelfUpdate === null ? {} : { serverSelfUpdate }),
       ...(serverInstallation === null ? {} : { serverInstallation }),
       ...(serverSelfUpdate === "boot-service" || desktopAppUpdate

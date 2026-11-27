@@ -60,6 +60,10 @@ import {
   CloudSpeechModelId,
   CloudSpeechModels,
   CloudSpeechProvider,
+  CloudVoiceKeyProvider,
+  ElevenLabsError,
+  ElevenLabsUsage,
+  ElevenLabsVoice,
   EnvironmentSpeechAccelerationRequest,
   EnvironmentSpeechModelLinkRequest,
   EnvironmentSpeechModelRequest,
@@ -866,7 +870,7 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
   .add(
     HttpApiEndpoint.post("setCloudKey", "/api/voice/cloud/:provider/key", {
       headers: OptionalBearerHeaders,
-      params: Schema.Struct({ provider: CloudSpeechProvider }),
+      params: Schema.Struct({ provider: CloudVoiceKeyProvider }),
       payload: Schema.Struct({
         key: Schema.NullOr(
           Schema.Union([Schema.RedactedFromValue(CloudSpeechApiKey), SecretReference]),
@@ -882,6 +886,20 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
       headers: OptionalBearerHeaders,
       success: CloudSpeechModels,
       error: [...EnvironmentScopedOperationErrors, CloudSpeechError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("elevenLabsVoices", "/api/voice/cloud/elevenlabs/voices", {
+      headers: OptionalBearerHeaders,
+      success: Schema.Struct({ voices: Schema.Array(ElevenLabsVoice) }),
+      error: [...EnvironmentScopedOperationErrors, ElevenLabsError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("elevenLabsUsage", "/api/voice/cloud/elevenlabs/usage", {
+      headers: OptionalBearerHeaders,
+      success: ElevenLabsUsage,
+      error: [...EnvironmentScopedOperationErrors, ElevenLabsError],
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

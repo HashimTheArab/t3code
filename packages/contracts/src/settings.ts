@@ -57,6 +57,8 @@ import {
 import { PullRequestMergeMethod } from "./pullRequest.ts";
 import {
   CloudSpeechModelId,
+  DEFAULT_ELEVENLABS_MONTHLY_CHARACTER_CAP,
+  ELEVENLABS_MAX_MONTHLY_CHARACTER_CAP,
   SpeechAcceleration,
   SpeechCorrectionCue,
   SpeechCustomWords,
@@ -1423,7 +1425,12 @@ export const CloudSpeechCredentials = Schema.Struct({
   openai: CloudSpeechCredential,
   xai: CloudSpeechCredential,
   openrouter: CloudSpeechCredential,
+  elevenlabs: CloudSpeechCredential,
 });
+/** 0 sends nothing to ElevenLabs. */
+const ElevenLabsMonthlyCharacterCap = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: ELEVENLABS_MAX_MONTHLY_CHARACTER_CAP }),
+);
 
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
@@ -1464,7 +1471,12 @@ export const ServerSettings = Schema.Struct({
   /** Lets clients reach this machine's loopback ports over `/api/preview/tunnel`. */
   enablePreviewTunnel: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   cloudSpeechCredentials: CloudSpeechCredentials.pipe(
-    Schema.withDecodingDefault(Effect.succeed({ openai: "", xai: "", openrouter: "" })),
+    Schema.withDecodingDefault(
+      Effect.succeed({ openai: "", xai: "", openrouter: "", elevenlabs: "" }),
+    ),
+  ),
+  elevenLabsMonthlyCharacterCap: ElevenLabsMonthlyCharacterCap.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_ELEVENLABS_MONTHLY_CHARACTER_CAP)),
   ),
   speechModelId: Schema.String.pipe(
     Schema.withDecodingDefault(Effect.succeed("handy-computer/parakeet-unified-en-0.6b-gguf")),
@@ -1942,8 +1954,10 @@ export const ServerSettingsPatch = Schema.Struct({
       openai: Schema.optionalKey(SettingsSecretValue),
       xai: Schema.optionalKey(SettingsSecretValue),
       openrouter: Schema.optionalKey(SettingsSecretValue),
+      elevenlabs: Schema.optionalKey(SettingsSecretValue),
     }),
   ),
+  elevenLabsMonthlyCharacterCap: Schema.optionalKey(ElevenLabsMonthlyCharacterCap),
   speechModelId: Schema.optionalKey(Schema.String),
   speechAcceleration: Schema.optionalKey(SpeechAcceleration),
   speechModelUnloadTimeout: Schema.optionalKey(SpeechModelUnloadTimeout),
