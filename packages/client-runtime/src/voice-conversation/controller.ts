@@ -328,8 +328,9 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   const suspended = new Set<ConversationSuspension>();
   let transcript: ConversationState["transcript"] = null;
   let lastState = "";
-  // A Talk press waiting for capture; `reopen`: it reopened capture from standby.
-  let arming: { readonly from: Phase; readonly reopen: boolean } | null = null;
+  // A Talk press waiting for capture; `reopen`: it reopened capture from standby; `cue`: its start
+  // tone waits for the first frame, so speech after it is captured.
+  let arming: { readonly from: Phase; readonly reopen: boolean; cue: boolean } | null = null;
   const speech = createSpeechQueue({
     ...deps.speech,
     uiLocale: deps.uiLocale,
@@ -691,6 +692,10 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       disarm(true);
       return false;
     }
+    if (arming.cue) {
+      arming.cue = false;
+      speech.boundary("talk-start");
+    }
     if (speech.playing || echoGated()) return false;
     arming = null;
     begin("held", { kind: "held", at: deps.now(), maxMs: HELD_CAP_MS }, true);
@@ -738,8 +743,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
       return "refused";
     }
     barge(speech.stop)();
-    arming = { from: phase, reopen };
-    if (hidden) speech.boundary("talk-start");
+    arming = { from: phase, reopen, cue: hidden };
     if (reopen) void reopenMic();
     sync();
     return "done";
@@ -751,6 +755,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   function openMic(): Promise<void> {
     const token = acquireVoiceSession();
     if (token === null) {
+      disarm(false);
       phase = { kind: "paused", reason: "microphone-busy" };
       emit();
       return Promise.resolve();

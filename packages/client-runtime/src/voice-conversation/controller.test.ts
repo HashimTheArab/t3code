@@ -3723,6 +3723,34 @@ describe("global shortcut presses", () => {
     expect(h.submits).toEqual([]);
   });
 
+  it("from standby a hidden press plays the start tone only once capture delivers its first frame", async () => {
+    let opens = 0;
+    const reopened = deferred<void>();
+    const h = await harness({ prompt: true, open: () => opens++ === 1 && reopened.resolve() });
+    await h.grant();
+    h.pass(5 * MINUTE);
+    talk(h);
+    await reopened.promise;
+    expect(h.heard()).toEqual([]); // speech after a tone now would be lost
+    await h.grant();
+    expect(h.heard()).toEqual(["cue:talk-start"]);
+    expect(h.utterances).toHaveLength(0);
+    await h.played();
+    h.pass(300);
+    expect(h.utterances).toHaveLength(1);
+  });
+
+  it("Talk from standby while dictation holds the microphone shows it busy, not opening", async () => {
+    const h = await harness();
+    h.pass(5 * MINUTE);
+    const typing = dictation();
+    await typing.start();
+    talk(h, false);
+    await h.controller.resume(); // settles after the press's own reopen
+    expect(h.status()).toEqual({ kind: "paused", reason: "microphone-busy" });
+    await typing.stop();
+  });
+
   it("a second press while standby's teardown runs reopens nothing", async () => {
     let released = Promise.resolve();
     const teardown = deferred<void>();
