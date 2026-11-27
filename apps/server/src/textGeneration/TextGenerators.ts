@@ -253,7 +253,7 @@ export const make = Effect.gen(function* () {
     model: string,
   ) {
     const resolved = yield* frontModelConfig(settings, id);
-    if ("unavailable" in resolved) return resolved;
+    if ("unavailable" in resolved) return { unavailable: resolved.unavailable };
     const { config, destination, apiKey } = resolved;
     const connection = {
       baseUrl: config.baseUrl,
@@ -281,7 +281,7 @@ export const make = Effect.gen(function* () {
     id: ProviderInstanceId,
   ) {
     const resolved = yield* frontModelConfig(settings, id);
-    if ("unavailable" in resolved) return resolved;
+    if ("unavailable" in resolved) return { unavailable: resolved.unavailable };
     const models = yield* modelsFor(id, resolved.config).pipe(Effect.orElseSucceed(() => []));
     const chat = models.map(({ id: model }) => model).filter((model) => !NOT_CHAT.test(model));
     const model = chat.find((candidate) => QUICK_MODEL.test(candidate)) ?? chat[0];
