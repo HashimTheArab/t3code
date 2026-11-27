@@ -185,6 +185,7 @@ const THREADS = {
   elevenLabs: threadWithHistory("elevenlabs", 1),
   elevenLabsFallback: threadWithHistory("elevenlabs-fallback", 1),
   elevenLabsRevoke: threadWithHistory("elevenlabs-revoke", 1),
+  elevenLabsEnd: threadWithHistory("elevenlabs-end", 1),
 } satisfies Record<string, FakeThread>;
 
 /** A run that starts, answers and completes, as its events. */
@@ -1036,7 +1037,7 @@ const allScheduled = async (devices: VoiceDevices, from: number) =>
     ).toBeGreaterThan(0.35),
   );
 
-it("ElevenLabs reads an answer's lead in the page; Stop audio over buffered audio, a barge-in and End close its socket", async () => {
+it("ElevenLabs reads an answer's lead in the page; Stop audio over buffered audio, a barge-in and Stop using ElevenLabs close its socket", async () => {
   const thread = THREADS.elevenLabs;
   await using app = await openApp(thread, ELEVENLABS, ELEVENLABS_ON);
   await startListening(app.devices);
@@ -1080,9 +1081,31 @@ it("ElevenLabs reads an answer's lead in the page; Stop audio over buffered audi
   app.devices.play(1_000, "silence"); // it plays to the end
   await vi.waitFor(() => expect(voice()?.state?.speech.speaking).toBe(false));
   expect(third.closed).toBe(false);
+  // Stop using ElevenLabs closes the idle socket at once; choosing it again waits for the next
+  // conversation.
+  await updateClientSettings({ voiceElevenLabs: {} });
+  expect(third.closed).toBe(true);
+  await updateClientSettings(ELEVENLABS_ON);
+  await answer(thread, "four", 5, "Fourth answer.");
+  await vi.waitFor(() => expect(heardText(app.devices)).toEqual(["Fourth answer."]));
+  expect(app.devices.relays).toHaveLength(3);
+});
+
+it("End, as a replacing conversation does, closes the socket ElevenLabs keeps between segments", async () => {
+  const thread = THREADS.elevenLabsEnd;
+  await using app = await openApp(thread, ELEVENLABS, ELEVENLABS_ON);
+  await startListening(app.devices);
+  await answer(thread, "idle", 2, "Idle after this.");
+  const socket = await relay(app.devices, 0);
+  socket.open();
+  socket.binary(MP3);
+  socket.receive({ type: "segment-end" });
+  await allScheduled(app.devices, 0);
+  app.devices.play(1_000, "silence");
+  await vi.waitFor(() => expect(voice()?.state?.speech.speaking).toBe(false));
+  expect(socket.closed).toBe(false);
   voice()!.end();
-  await vi.waitFor(() => expect(third.closed).toBe(true));
-  expect(heardText(app.devices)).toEqual([]);
+  await vi.waitFor(() => expect(socket.closed).toBe(true));
 });
 
 it("ElevenLabs refusals fall back with the reason: the cap to the device voice, and quota past a Phonon that failed", async () => {

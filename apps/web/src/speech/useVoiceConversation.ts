@@ -451,12 +451,14 @@ function openSession(input: SessionInput) {
 
   // ElevenLabs speaks replies on top of the device chain while this device's choice stands.
   const elevenLabsChoice = getClientSettings().voiceElevenLabs[ref.environmentId] ?? null;
-  const elevenLabsAllowed = () =>
-    getClientSettings().voiceElevenLabs[ref.environmentId] !== undefined;
   const relays =
     readEnvironment(ref.environmentId)?.serverConfig?.environment.capabilities.elevenLabsVoice ===
     true;
   let elevenLabsSpeaks = elevenLabsChoice !== null && relays;
+  const elevenLabsChosen = () =>
+    getClientSettings().voiceElevenLabs[ref.environmentId] !== undefined;
+  // A choice removed during the conversation stays off until the next one.
+  const elevenLabsAllowed = () => elevenLabsSpeaks && elevenLabsChosen();
 
   // One notice slot: why ElevenLabs or Phonon is not speaking, why the device voice cannot
   // either, and which global shortcuts the system refused. The fallbacks' own notices wait
@@ -551,7 +553,7 @@ function openSession(input: SessionInput) {
     // Choosing or leaving Captions only in Settings applies to the open conversation.
     subscribeClientSettings(() => {
       // Stop using ElevenLabs revokes it at once: its socket closes and a pending segment falls back.
-      if (elevenLabsSpeaks && !elevenLabsAllowed()) {
+      if (elevenLabsSpeaks && !elevenLabsChosen()) {
         output.close?.();
         stopElevenLabs(null);
       }
