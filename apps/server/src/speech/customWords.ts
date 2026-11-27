@@ -11,7 +11,7 @@ const TOKEN = new RegExp(`${LETTER}(?:[^\\s${UNSPACED_SCRIPTS}]*${LETTER})?`, "g
 // SCOWL's common words (see commonWords.NOTICE) plus everyday technical English it lacks.
 const COMMON_WORDS = new Set([
   ...commonWordList.words.split(" "),
-  ..."api app apps async backend browser cache config debug dashboard frontend login logout plugin provider runtime schema timeout toggle workflow".split(
+  ..."api app apps async backend browser config frontend login logout plugin runtime schema timeout workflow".split(
     " ",
   ),
 ]);
