@@ -375,13 +375,14 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
   const listening = () => session !== null && !muted && gateReasons().length === 0;
   const echoGated = () => !headphones && (speech.playing || echoTail !== null);
   const handsFree = () => listening() && phase.kind === "open" && !echoGated() && arming === null;
-  // A first frame proves the capture can take a hold's start and release.
-  const holdable = () =>
+  // A Talk press waits for the first frame itself.
+  const armable = () =>
     listening() &&
-    framed &&
     current === null &&
     arming === null &&
     (phase.kind === "open" || (phase.kind === "paused" && phase.reason === "stopped"));
+  // A first frame proves the capture can take a hold's start and release.
+  const holdable = () => armable() && framed;
   // Nothing runs, plays, waits or is queued.
   const idle = () =>
     session !== null &&
@@ -731,7 +732,7 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     }
     if (requestOpen || linkPending) return "request";
     const reopen = session === null && phase.kind === "standby";
-    if (!(reopen ? !muted && gateReasons().length === 0 : holdable())) {
+    if (!(reopen ? !muted && gateReasons().length === 0 : armable())) {
       show("talk-refused");
       // Over an open utterance a tone would be recorded; the strip's notice says it instead.
       if (hidden && current === null) speech.boundary("error");

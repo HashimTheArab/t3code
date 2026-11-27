@@ -3737,6 +3737,15 @@ describe("global shortcut presses", () => {
     expect(h.status()).toEqual({ kind: "listening" });
   });
 
+  it("a Talk press before capture's first frame opens the hold at that frame", async () => {
+    const h = await harness({ prompt: true });
+    expect(talk(h, false)).toBe("done");
+    expect(h.status()).toEqual({ kind: "opening" });
+    await h.grant();
+    expect(h.utterances).toHaveLength(1);
+    expect(h.state().utterance?.toggled).toBe(true);
+  });
+
   it("a request during a Talk hold seals it unsent, and the next press asks for the request", async () => {
     const h = await harness();
     talk(h, false);
