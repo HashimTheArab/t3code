@@ -274,8 +274,9 @@ export function createSpeechQueue(
   // Returns whether a sound started.
   function pump(): boolean {
     if (ended || held === true || playing !== null || queue.length === 0) return false;
-    if (held === "reply" && !isAgentText(queue[0]!)) return false;
-    const item = queue.shift()!;
+    const at = held === "reply" ? queue.findIndex(isAgentText) : 0;
+    if (at < 0) return false;
+    const item = queue.splice(at, 1)[0]!;
     const abort = new AbortController();
     let unwatch = () => {};
     const rendered = renders(item);
@@ -340,15 +341,15 @@ export function createSpeechQueue(
         voiceOff,
       };
     },
-    /** Returns a barge-in that drops only what is playing or queued now. */
+    /** Returns a barge-in that drops only what is playing or queued now, keeping queued alerts. */
     interruption() {
-      const items = new Set(queue);
+      const items = new Set(queue.filter((item) => !isAlert(item)));
       if (playing !== null) items.add(playing.item);
       return () => drop((item) => items.has(item));
     },
     /**
      * Nothing new starts while held, and under `reply` only agent text does, so a ducked reply goes
-     * on while phrases and cues wait; a sound already playing finishes.
+     * on past phrases and cues, which wait; a sound already playing finishes.
      */
     hold(next: boolean | "reply") {
       if (held === next) return;
