@@ -2,6 +2,12 @@ import type { ElevenLabsStreamEvent } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { createElevenLabsSource, type ElevenLabsSpeechReason } from "./elevenLabs.ts";
+import {
+  createFallbackSpeechOutput,
+  createRenderedSpeechOutput,
+  createSpeechQueue,
+  type PcmPlayer,
+} from "./speech.ts";
 
 // The relay socket as the page sees it; nothing happens until the test says so.
 class FakeSocket extends EventTarget {
@@ -32,40 +38,52 @@ class FakeSocket extends EventTarget {
   }
 }
 
-// The relay, the codec and the clock: a frame of n bytes decodes to n samples at once.
-function setup({ allowed = (): boolean => true } = {}) {
+// The relay, the codec and the clock: a frame of n bytes decodes to n samples at once. As with
+// WebCodecs, closing the decoder rejects a pending flush; `holdFlush` keeps flushes pending.
+function setup({ allowed = (): boolean => true, holdFlush = false } = {}) {
   const sockets: FakeSocket[] = [];
   let created = Promise.withResolvers<FakeSocket>();
-  const mints: Array<PromiseWithResolvers<string>> = [];
+  const mints: Array<PromiseWithResolvers<string> & { readonly signal: AbortSignal }> = [];
   const decoders: Array<{ closed: boolean }> = [];
-  const timers: Array<{ ms: number; run: () => void; cleared: boolean }> = [];
+  const flushes: Array<PromiseWithResolvers<void>> = [];
+  const timers: Array<{ ms: number; at: number; run: () => void; cleared: boolean }> = [];
   let now = 0;
+  const timer = (ms: number, run: () => void) => {
+    const entry = { ms, at: now + ms, run, cleared: false };
+    timers.push(entry);
+    return () => {
+      entry.cleared = true;
+    };
+  };
   const source = createElevenLabsSource({
     voiceId: "voice1",
-    mint: () => {
+    mint: (signal) => {
       const minted = Promise.withResolvers<string>();
-      mints.push(minted);
+      mints.push({ ...minted, signal });
       return minted.promise;
     },
     decoder(output) {
       const decoder = { closed: false };
       decoders.push(decoder);
+      const pending: Array<PromiseWithResolvers<void>> = [];
       return {
         decode: (bytes) => output.pcm(new Int16Array(bytes.length)),
-        flush: () => Promise.resolve(),
+        flush: () => {
+          const flush = Promise.withResolvers<void>();
+          if (holdFlush) {
+            pending.push(flush);
+            flushes.push(flush);
+          } else flush.resolve();
+          return flush.promise;
+        },
         close: () => {
           decoder.closed = true;
+          for (const flush of pending) flush.reject(new DOMException("closed", "AbortError"));
         },
       };
     },
     allowed,
-    timer(ms, run) {
-      const timer = { ms, run, cleared: false };
-      timers.push(timer);
-      return () => {
-        timer.cleared = true;
-      };
-    },
+    timer,
     now: () => now,
     createSocket(url) {
       const socket = new FakeSocket(url);
@@ -114,6 +132,8 @@ function setup({ allowed = (): boolean => true } = {}) {
     mints,
     mint,
     decoders,
+    flushes,
+    timer,
     play,
     reason,
     connect,
@@ -123,6 +143,14 @@ function setup({ allowed = (): boolean => true } = {}) {
     fire: () => {
       expect(live()).toHaveLength(1);
       live()[0]!.run();
+    },
+    // Moves the clock to the earliest live timer and runs it.
+    fireNext: () => {
+      const next = live().toSorted((a, b) => a.at - b.at)[0]!;
+      now = next.at;
+      next.cleared = true;
+      next.run();
+      return next;
     },
     live,
   };
@@ -252,31 +280,102 @@ describe("createElevenLabsSource", () => {
     expect(socket.closed).toBe(true);
   });
 
-  it("revoked while the ticket is minting, it opens and sends nothing; revoked before a send, it sends nothing", async () => {
+  it("revoked while the ticket is minting, it opens nothing; revoked before the socket opens, it sends nothing", async () => {
     let allowed = true;
     const t = setup({ allowed: () => allowed });
     const minting = t.play("Pending.");
     expect(t.mints).toHaveLength(1);
-    allowed = false;
     t.source.close();
     expect(await t.reason(minting.done)).toBe("off");
     t.mints[0]!.resolve("wss://env/ws/voice/session");
     await t.mints[0]!.promise;
     expect(t.sockets).toEqual([]);
 
-    allowed = true;
-    const first = t.play("First.");
+    const refused = t.play("Not sent.");
+    const socket = await t.mint();
+    allowed = false; // a Test voice has no close() on revocation
+    socket.open();
+    expect(await t.reason(refused.done)).toBe("off");
+    expect(socket.sent).toEqual([]);
+    expect(socket.closed).toBe(true);
+  });
+
+  it("a ticket cancelled by an interruption leaves the reply that replaced it alone", async () => {
+    const t = setup();
+    const interrupted = new AbortController();
+    const first = t.play("Cut off.", interrupted.signal);
+    interrupted.abort(new Error("barge-in"));
+    const second = t.play("Next reply."); // in the same tick, as the player starts it
+    await expect(first.done).rejects.toThrow("barge-in");
+    expect(t.mints.map(({ signal }) => signal.aborted)).toEqual([true, false]);
     const socket = await t.connect();
     socket.audio(10);
     socket.event({ type: "segment-end" });
-    await first.done;
-    allowed = false;
-    const refused = t.play("Not sent.");
-    expect(await t.reason(refused.done)).toBe("off");
-    expect(socket.sent.map((command) => (command as { type: string }).type)).toEqual([
-      "start",
-      "segment",
-    ]);
-    expect(socket.closed).toBe(true);
+    expect(await second.done).toEqual([10]);
+  });
+
+  it("a relay that closes after segment-end still lets the decoder drain the segment", async () => {
+    const t = setup({ holdFlush: true });
+    const segment = t.play("Last words.");
+    const socket = await t.connect();
+    socket.audio(10);
+    socket.event({ type: "segment-end" });
+    socket.close(); // the server's idle close, before the decoder finished
+    expect(t.decoders[0]!.closed).toBe(false);
+    t.flushes[0]!.resolve();
+    expect(await segment.done).toEqual([10]);
+
+    const next = t.play("A new socket.");
+    expect(t.decoders[0]!.closed).toBe(true);
+    const reopened = await t.connect();
+    reopened.audio(10);
+    reopened.event({ type: "segment-end" });
+    t.flushes[1]!.resolve();
+    expect(await next.done).toEqual([10]);
+    expect(t.sockets).toHaveLength(2);
+  });
+
+  it("a stall after audio started falls back as stalled before the queue's playback watchdog cuts it", async () => {
+    const t = setup();
+    // The page player at the audio-device boundary: it pulls the source and starts on the first chunk.
+    let heard = 0;
+    const player: PcmPlayer = {
+      play: (open, { signal, onStart }) =>
+        (async () => {
+          const source = new AbortController();
+          signal.addEventListener("abort", () => source.abort(signal.reason), { once: true });
+          for await (const chunk of open(source.signal)) {
+            if (heard === 0) onStart?.(0);
+            heard += chunk.length;
+          }
+        })(),
+      duck() {},
+      playedMs: () => heard,
+      heard: () => undefined,
+    };
+    const fallbacks: unknown[] = [];
+    const queue = createSpeechQueue({
+      output: createFallbackSpeechOutput({
+        rendered: createRenderedSpeechOutput({ source: t.source, player, cue: async () => {} }),
+        device: { kind: "device", speak: async () => {}, cue: async () => {} },
+        renders: (voice) => voice.reply === true,
+        onFallback: (error) => fallbacks.push(error),
+      }),
+      voice: () => ({ id: null, language: "en", rate: 1 }),
+      requestSummary: () => undefined,
+      uiLocale: () => "en",
+      timer: t.timer,
+      onChange() {},
+    });
+    const started = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<boolean>();
+    queue.clause({ text: "All tests pass.", audio: () => started.resolve(), done: done.resolve });
+    const socket = await t.connect();
+    socket.audio(10);
+    await started.promise;
+    // The relay then goes silent with no error and no close.
+    expect(t.fireNext().ms).toBe(4_000);
+    expect(await done.promise).toBe(false);
+    expect(fallbacks).toMatchObject([{ reason: "stalled" }]);
   });
 });

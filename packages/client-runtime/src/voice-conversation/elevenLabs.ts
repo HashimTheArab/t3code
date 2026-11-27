@@ -33,6 +33,9 @@ export interface Mp3Decoder {
 // Past the server's own 15 s deadlines, so a live link reports the server's reason first, and
 // below the queue's pre-audio watchdog, so a segment that never sounded falls back with a reason.
 const PROGRESS_MS = 20_000;
+// Once audio arrives, below the queue's 5 s playback watchdog floor, so a stall falls back with a
+// reason before that watchdog cuts it as a cancellation.
+const FLOWING_MS = 4_000;
 // Inside the server's 15 s idle close, so a reused socket is never closed under a new segment.
 const REUSE_MS = 10_000;
 
@@ -49,32 +52,23 @@ interface Pending {
   readonly text: string;
   readonly cut: AbortController; // aborted, with the error, by any failure
   readonly chunks: Int16Array[];
+  sounding: boolean; // audio arrived
   received: boolean; // segment-end arrived; the decoder is flushing
   ended: boolean;
   wake: (() => void) | null;
 }
 
-const concat = (chunks: Int16Array[]) => {
-  if (chunks.length === 1) return chunks[0]!;
-  const out = new Int16Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
-  let at = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, at);
-    at += chunk.length;
-  }
-  return out;
-};
-
 /**
  * Speaks through the environment's ElevenLabs relay, one socket per run of segments. Any playback
  * that does not end on its own, `close()` and every failure close the socket; `close()` during a
- * segment fails it as `off`. `allowed` is read before each command is sent.
+ * segment fails it as `off`.
  */
 export function createElevenLabsSource(deps: {
   readonly voiceId: string;
   /** The relay's ticketed socket URL. */
   mint(signal: AbortSignal): Promise<string>;
   decoder(output: { pcm(samples: Int16Array): void; error(): void }): Mp3Decoder;
+  /** Read as a new socket opens, before any command; a reused socket sends in the caller's tick. */
   allowed(): boolean;
   timer(ms: number, run: () => void): () => void;
   now(): number;
@@ -109,10 +103,11 @@ export function createElevenLabsSource(deps: {
   const progress = () => {
     if (pending === null || pending.received) return;
     unwatch();
-    unwatch = deps.timer(PROGRESS_MS, () => fail(link?.open ? "stalled" : "network"));
+    unwatch = deps.timer(pending.sounding ? FLOWING_MS : PROGRESS_MS, () =>
+      fail(link?.open ? "stalled" : "network"),
+    );
   };
   const send = (to: Link, segment: Pending) => {
-    if (!deps.allowed()) return fail("off");
     to.socket.send(JSON.stringify({ type: "segment", text: segment.text }));
     to.lastSent = deps.now();
   };
@@ -150,6 +145,7 @@ export function createElevenLabsSource(deps: {
     socket.addEventListener("message", ({ data }: MessageEvent) => {
       if (link !== current) return;
       if (data instanceof ArrayBuffer) {
+        if (pending !== null) pending.sounding = true;
         progress();
         return decoder.decode(new Uint8Array(data));
       }
@@ -171,11 +167,13 @@ export function createElevenLabsSource(deps: {
         },
       );
     });
-    // A close between segments only drops the socket; the next segment opens another.
+    // A close between segments, or while a segment-end flushes, only ends the socket: the decoder
+    // drains what arrived, and the next segment opens another.
     const lost = () => {
       if (link !== current) return;
-      if (pending === null || pending.received) drop();
-      else fail(deps.allowed() ? "network" : "off");
+      if (pending !== null && !pending.received) return fail("network");
+      current.open = false;
+      if (pending === null) drop();
     };
     socket.addEventListener("close", lost);
     socket.addEventListener("error", lost);
@@ -189,6 +187,7 @@ export function createElevenLabsSource(deps: {
         text,
         cut: new AbortController(),
         chunks: [],
+        sounding: false,
         received: false,
         ended: false,
         wake: null,
@@ -203,7 +202,6 @@ export function createElevenLabsSource(deps: {
       let samples = 0;
       try {
         progress();
-        if (!deps.allowed()) fail("off");
         // Reused only after a playback that ended on its own, as any other closes the socket.
         const reuse = link?.open === true && deps.now() - link.lastSent < REUSE_MS;
         if (segment.cut.signal.aborted) throw failed();
@@ -216,16 +214,16 @@ export function createElevenLabsSource(deps: {
             segment.cut.signal.addEventListener("abort", () => reject(failed()), { once: true });
             minted.then(resolve, () => reject(new ElevenLabsSpeechError({ reason: "network" })));
           }).catch((error: unknown) => {
-            stop(error);
+            // An interruption already stopped this segment; `pending` may be the reply after it.
+            if (pending === segment) stop(error);
             throw failed();
           });
-          if (!deps.allowed()) fail("off");
-          else connect(url, segment);
+          connect(url, segment);
         }
         for (;;) {
           if (segment.cut.signal.aborted) throw failed();
           if (segment.chunks.length > 0) {
-            const chunk = concat(segment.chunks.splice(0));
+            const chunk = segment.chunks.shift()!;
             samples += chunk.length;
             yield chunk;
             continue;
