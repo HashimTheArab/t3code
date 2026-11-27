@@ -214,6 +214,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Server can transcribe 16 kHz mono PCM audio on the environment machine. */
   voiceTranscription: Schema.optionalKey(Schema.Boolean),
   cloudVoiceTranscription: Schema.optionalKey(Schema.Boolean),
+  /** Sends a cloud vendor only `speechKeyterms`; older servers send every dictionary term. */
+  speechKeyterms: Schema.optionalKey(Schema.Boolean),
   /** Honors `context.spoken`; an older server drops the flag and may restart or stop a run for it. */
   spokenMessages: Schema.optionalKey(Schema.Boolean),
   /** Answers `voice.session.open`, so a conversation can run on a front model. */

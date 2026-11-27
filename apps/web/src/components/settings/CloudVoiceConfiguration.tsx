@@ -46,6 +46,7 @@ import {
 import type { EnvironmentPresentation } from "../../state/environments";
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import {
   Combobox,
   ComboboxEmpty,
@@ -291,6 +292,13 @@ export function CloudVoiceConfiguration({
     active && grant?.destination.kind === "cloud" && grant.destination.provider === "openrouter"
       ? grant.destination.model
       : undefined;
+  // A new grant, like any change of destination: it stops a recording bound to the old one.
+  const currentShare =
+    active &&
+    grant?.destination.kind === "cloud" &&
+    grant.destination.provider !== "openrouter" &&
+    grant.destination.projectWords === true;
+  const [share, setShare] = useState(currentShare);
   const [remove, setRemove] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -305,14 +313,20 @@ export function CloudVoiceConfiguration({
   const modelChosen = isModelId(model) && (listedModels?.some((m) => m.id === model) ?? false);
   const keyReady = draft.trim() ? credential !== undefined : Boolean(saved);
   const modelChanged = model !== (currentModel ?? "");
+  const shareChanged = share !== currentShare;
   const destination = (): CloudDestination =>
     routed && isModelId(model)
       ? { kind: "cloud", provider: "openrouter", environmentId: id, model }
-      : { kind: "cloud", provider: provider as "openai" | "xai", environmentId: id };
+      : {
+          kind: "cloud",
+          provider: provider as "openai" | "xai",
+          environmentId: id,
+          ...(share ? { projectWords: true as const } : {}),
+        };
   const enable = () => chooseAudioDestination(destination());
   const canSubmit = routed
     ? modelChosen && keyReady && (!active || modelChanged || keyChanged)
-    : credential !== undefined;
+    : credential !== undefined || (active && shareChanged);
 
   const saveKey = async (value: SettingsSecretValue | null, thenEnable: boolean) => {
     if (!connected || !canManage || busy) return;
@@ -331,7 +345,7 @@ export function CloudVoiceConfiguration({
   };
   const submit = () => {
     if (!canSubmit || busy) return;
-    const grantChanges = !active || modelChanged;
+    const grantChanges = !active || modelChanged || shareChanged;
     if (credential !== undefined && (!routed || keyChanged))
       return void saveKey(credential, grantChanges);
     // Model-only changes never write to the environment.
@@ -481,6 +495,21 @@ export function CloudVoiceConfiguration({
                 <T>This choice applies only to this device. Choose Off to stop sharing.</T>
               </p>
             )}
+            {!routed && connected && saved !== undefined && (saved || editingKey) ? (
+              <label className="mt-3 flex items-start gap-2 text-sm">
+                <Checkbox
+                  checked={share}
+                  disabled={busy}
+                  onCheckedChange={(checked) => setShare(checked === true)}
+                />
+                <span>
+                  {gt(
+                    "Also send this project's dictionary words and its name to {company}, to help it recognize them",
+                    { company },
+                  )}
+                </span>
+              </label>
+            ) : null}
           </DialogPanel>
         )}
         {error && (
@@ -523,8 +552,23 @@ export function CloudVoiceConfiguration({
                 </Button>
               ) : null
             ) : editingKey ? (
-              <Button type="submit" form={formId} size="sm" disabled={busy || !credential}>
-                {active ? gt("Save key") : gt("Save and enable")}
+              <Button type="submit" form={formId} size="sm" disabled={busy || !canSubmit}>
+                {!active
+                  ? gt("Save and enable")
+                  : credential === undefined
+                    ? gt("Save", { $context: "verb" })
+                    : gt("Save key")}
+              </Button>
+            ) : saved && active && shareChanged ? (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  enable();
+                  close();
+                }}
+              >
+                {gt("Save", { $context: "verb" })}
               </Button>
             ) : saved && !active ? (
               <Button

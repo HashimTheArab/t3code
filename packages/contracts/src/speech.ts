@@ -334,6 +334,8 @@ export const SpeechTranscriptionOptions = Schema.Struct({
   speechCustomWords: SpeechCustomWords,
   /** Recognition-only terms, such as the project name; never rewrite the transcript. */
   speechHints: Schema.optionalKey(Schema.Array(SpeechCustomWord).check(Schema.isMaxLength(8))),
+  /** The only terms a cloud vendor receives; absent sends none, so older clients share nothing. */
+  speechKeyterms: Schema.optionalKey(Schema.Array(SpeechCustomWord).check(Schema.isMaxLength(100))),
   speechRemoveFillerWords: Schema.Boolean,
   /** Preserve this cue for separately consented transcript cleanup. */
   speechCorrectionWord: Schema.optionalKey(SpeechCorrectionCue),

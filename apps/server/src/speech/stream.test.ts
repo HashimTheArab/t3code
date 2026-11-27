@@ -26,6 +26,7 @@ import {
   type CloudSpeechModelId,
   type CloudSpeechProvider,
   SpeechStreamEvent,
+  type SpeechTranscriptionOptions,
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
   SPEECH_STREAM_MAX_CHUNK_BYTES,
 } from "@t3tools/contracts";
@@ -238,13 +239,19 @@ const router: CloudChoice = { provider: "openrouter", model: "acme/transcribe-1"
 
 type Binding = { sessionId: string; utteranceId: string; captureSample?: number };
 
-function client(url: string, endpointing = false, cloud?: CloudChoice, binding?: Binding) {
+function client(
+  url: string,
+  endpointing = false,
+  cloud?: CloudChoice,
+  binding?: Binding,
+  options: SpeechTranscriptionOptions = DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+) {
   const socket = new WebSocket(url);
   socket.addEventListener("open", () =>
     socket.send(
       JSON.stringify({
         type: "start",
-        options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+        options,
         ...(endpointing ? { endpointing: true } : {}),
         ...(cloud ? { cloud } : {}),
         ...(binding
@@ -542,7 +549,7 @@ const speechLayer = Layer.effect(
   Layer.provide(ServerSettings.layerTest({ speechAcceleration: "cpu" })),
 );
 
-// The real CloudSpeech with only an OpenRouter key saved; requests reach `vendorFetch`.
+// The real CloudSpeech with OpenRouter and xAI keys saved; requests reach `vendorFetch`.
 const cloudLayer = Layer.effect(
   CloudSpeech.CloudSpeech,
   Effect.gen(function* () {
@@ -556,7 +563,11 @@ const cloudLayer = Layer.effect(
 ).pipe(
   Layer.provide(CloudSpeech.layer),
   Layer.provide(FetchHttpClient.layer),
-  Layer.provide(ServerSettings.layerTest({ cloudSpeechCredentials: { openrouter: "router-key" } })),
+  Layer.provide(
+    ServerSettings.layerTest({
+      cloudSpeechCredentials: { openrouter: "router-key", xai: "xai-key" },
+    }),
+  ),
   Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
 );
 
@@ -636,6 +647,7 @@ const withRoute = Effect.fn("test.speech.withRoute")(
         endpointing?: boolean,
         cloud?: CloudChoice,
         binding?: Binding,
+        options?: SpeechTranscriptionOptions,
       ) => ReturnType<typeof client>;
       /** Held work the harness lets go on teardown, so a failing test cannot hang it. */
       readonly gate: () => PromiseWithResolvers<void>;
@@ -699,8 +711,8 @@ const withRoute = Effect.fn("test.speech.withRoute")(
         Effect.orDie,
       ),
       revoke: (sessionId) => sessions.revoke(sessionId).pipe(Effect.asVoid, Effect.orDie),
-      connect: (url, endpointing, cloud, binding) => {
-        const connection = client(url, endpointing, cloud, binding);
+      connect: (url, endpointing, cloud, binding, options) => {
+        const connection = client(url, endpointing, cloud, binding, options);
         sockets.push(connection.socket);
         return connection;
       },
@@ -1169,6 +1181,40 @@ it.live("uploads only the endpointed utterance to the chosen vendor, once, on fi
       });
       expect(loadNative).not.toHaveBeenCalled();
       expect(native.transcribe).not.toHaveBeenCalled();
+    }),
+  ),
+);
+
+const legacyVocabulary = {
+  ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+  speechCustomWords: [{ term: "useState", aliases: [] }],
+  speechHints: ["acme-app"],
+};
+it.live.each([
+  // A pre-keyterm client sends its project words and name with no vendor list: none go out.
+  { arm: "legacy", options: legacyVocabulary, sent: [] },
+  { arm: "default", options: { ...legacyVocabulary, speechKeyterms: [] }, sent: [] },
+  {
+    arm: "opted in",
+    options: { ...legacyVocabulary, speechKeyterms: ["acme-app", "useState"] },
+    sent: ["acme-app", "useState"],
+  },
+])("a hands-free xAI upload, $arm, carries only the listed keyterms", ({ options, sent }) =>
+  withRoute((route) =>
+    Effect.gen(function* () {
+      asrInstalled = false;
+      const session = yield* route.pair;
+      const a = route.connect(yield* session.url, true, { provider: "xai" }, undefined, options);
+      expect(yield* wait(a.next())).toEqual({ type: "ready", endpointing: true });
+      a.socket.send(speech);
+      a.socket.send(endpointChunk);
+      yield* events(a, 4);
+      a.socket.send(finish);
+      expect(yield* wait(a.next())).toEqual({ type: "finished", text: "cloud utterance" });
+      const [upload, ...more] = vendorFetch.mock.calls;
+      expect(more).toEqual([]);
+      expect(String(upload![0])).toBe("https://api.x.ai/v1/stt");
+      expect((upload![1]!.body as FormData).getAll("keyterm")).toEqual(sent);
     }),
   ),
 );

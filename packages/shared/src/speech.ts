@@ -158,39 +158,77 @@ export function chooseSetupSpeechModel<
 
 const vocabularyKey = (value: string) => value.trim().normalize("NFC").toLocaleLowerCase();
 
+/** Hints first, so they survive the 100-term cap that cloud providers such as xAI enforce. */
+export const speechRecognitionWords = (
+  hints: readonly string[] | undefined,
+  terms: readonly string[],
+): string[] => [...(hints ?? []), ...terms].slice(0, 100);
+
 /**
- * Project spellings win over personal ones. Hint terms, such as the project name or the
- * correction cue, only steer recognition, so they travel apart from the dictionary.
+ * How a recording treats the project's dictionary and name: `share` also sends them to a cloud
+ * vendor, `private` keeps them on the host, `withhold` leaves them out of the request (a server
+ * that would send every term to its vendor).
+ */
+export type ProjectVocabularySharing = "share" | "private" | "withhold";
+
+/**
+ * Project spellings win over personal ones. The cue and the project name only steer
+ * recognition, so they travel apart from the dictionary. `dictionary` keeps the project's words
+ * for host-side cleanup whatever reaches transcription.
  */
 export function resolveSpeechVocabulary(input: {
   readonly personal: SpeechCustomWords;
   readonly project: SpeechCustomWords;
-  readonly hints?: ReadonlyArray<string>;
-}): { readonly speechCustomWords: SpeechCustomWords; readonly speechHints: string[] } {
-  const seen = new Set<string>();
-  const speechCustomWords = [...input.project, ...input.personal]
-    .flatMap(({ term, aliases }) => {
-      if (seen.has(vocabularyKey(term))) return [];
-      seen.add(vocabularyKey(term));
-      const uniqueAliases = aliases.filter((alias) => {
-        if (seen.has(vocabularyKey(alias))) return false;
-        seen.add(vocabularyKey(alias));
-        return true;
-      });
-      return [{ term, aliases: uniqueAliases }];
-    })
-    .slice(0, 100);
+  readonly cue?: string | undefined;
+  readonly projectName?: string | null | undefined;
+  readonly sharing: ProjectVocabularySharing;
+}) {
+  const merge = (project: SpeechCustomWords) => {
+    const seen = new Set<string>();
+    return [
+      ...project.map((entry) => ({ entry, personal: false })),
+      ...input.personal.map((entry) => ({ entry, personal: true })),
+    ]
+      .flatMap(({ entry: { term, aliases }, personal }) => {
+        if (seen.has(vocabularyKey(term))) return [];
+        seen.add(vocabularyKey(term));
+        const uniqueAliases = aliases.filter((alias) => {
+          if (seen.has(vocabularyKey(alias))) return false;
+          seen.add(vocabularyKey(alias));
+          return true;
+        });
+        return [{ entry: { term, aliases: uniqueAliases }, personal }];
+      })
+      .slice(0, 100);
+  };
+  const dictionary = merge(input.project).map(({ entry }) => entry);
+  const sent = input.sharing === "withhold" ? merge([]) : merge(input.project);
   const known = new Set(
-    speechCustomWords.flatMap(({ term, aliases }) => [term, ...aliases].map(vocabularyKey)),
+    sent.flatMap(({ entry: { term, aliases } }) => [term, ...aliases].map(vocabularyKey)),
   );
   // A hint that is already a dictionary entry keeps that entry and its aliases in place.
-  const speechHints = (input.hints ?? []).flatMap((hint) => {
-    const term = hint.replace(/\s+/g, " ").trim();
+  const hint = (raw: string | null | undefined) => {
+    const term = (raw ?? "").replace(/\s+/g, " ").trim();
     if (term.length === 0 || term.length > 50 || known.has(vocabularyKey(term))) return [];
     known.add(vocabularyKey(term));
     return [term];
-  });
-  return { speechCustomWords, speechHints };
+  };
+  const cue = hint(input.cue);
+  const name = input.sharing === "withhold" ? [] : hint(input.projectName);
+  const shared = input.sharing === "share";
+  const speechHints = [...cue, ...name];
+  return {
+    dictionary,
+    /** The recording's `SpeechTranscriptionOptions` vocabulary fields. */
+    transcription: {
+      speechCustomWords: sent.map(({ entry }) => entry),
+      ...(speechHints.length > 0 ? { speechHints } : {}),
+      speechKeyterms: speechRecognitionWords(
+        shared ? speechHints : cue,
+        sent.flatMap(({ entry, personal }) => (shared || personal ? [entry.term] : [])),
+      ),
+    },
+  };
 }
 
 /** Binary requests contain a four-byte JSON length, UTF-8 options, then unencoded PCM. */

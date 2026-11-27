@@ -4,6 +4,7 @@ import {
   type OrchestrationV2Command,
   ProviderInstanceId,
   RuntimeRequestId,
+  type SpeechTranscriptionOptions,
   ThreadId,
   VoiceSessionError,
   type VoiceSessionEvent,
@@ -182,6 +183,7 @@ const THREADS = {
   relay: threadWithHistory("relay", 1),
   rewrite: threadWithHistory("rewrite", 1),
   consent: threadWithHistory("consent", 1),
+  vocabulary: threadWithHistory("vocabulary", 1),
   elevenLabs: threadWithHistory("elevenlabs", 1),
   elevenLabsFallback: threadWithHistory("elevenlabs-fallback", 1),
   elevenLabsRevoke: threadWithHistory("elevenlabs-revoke", 1),
@@ -249,6 +251,11 @@ async function openApp(
 async function startListening(devices: VoiceDevices) {
   await vi.waitFor(() => expect(voice()?.availability).toBeNull());
   voice()!.start();
+  await listening(devices);
+}
+
+/** Waits until a started conversation listens, with headphones so no cue pauses capture. */
+async function listening(devices: VoiceDevices) {
   await vi.waitFor(() => expect(devices.listening).toBe(true));
   await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
   voice()!.headphones(true); // no half-duplex pause after cues
@@ -918,6 +925,112 @@ it("a cloud destination shows its notice once per choice, before any capture, in
   await talk.click();
   await expect.element(page.getByText("nearby voices included", { exact: false })).toBeVisible();
   expect(app.devices.microphone).toHaveBeenCalledTimes(2);
+});
+
+/** The environment reports a saved OpenAI key, so a cloud conversation can capture. */
+function savedOpenAiKey(): Disposable {
+  const served = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
+    return url.pathname === "/api/voice/cloud/keys"
+      ? Response.json({ openai: true, xai: false, openrouter: false })
+      : served(input, init);
+  };
+  return {
+    [Symbol.dispose]: () => {
+      globalThis.fetch = served;
+    },
+  };
+}
+
+const projectWords = {
+  projectSettingsOverrides: {
+    [PROJECT_ID]: { speechProjectCustomWords: [{ term: "useState", aliases: ["use state"] }] },
+  },
+};
+const BOTH = [
+  { term: "useState", aliases: ["use state"] },
+  { term: "Bob", aliases: [] },
+];
+const NOTICE_WORDS = "This project's dictionary words and its name go with it.";
+
+it.each([
+  // This machine's own server: the words steer local recognition, and no vendor sees any.
+  { arm: "a local server", cloud: null, keyterms: ["Bob"] },
+  {
+    arm: "a sharing cloud grant",
+    cloud: { projectWords: true as const },
+    keyterms: ["render", "useState", "Bob"],
+  },
+  { arm: "a cloud grant that does not share", cloud: {}, keyterms: ["Bob"] },
+])(
+  "conversation transcription on $arm carries the project's words and name",
+  async ({ cloud, keyterms }) => {
+    await using app = await openApp(
+      THREADS.vocabulary,
+      {
+        capabilities: { cloudVoiceTranscription: true, speechKeyterms: true },
+        settings: projectWords,
+      },
+      { speechCustomWords: [{ term: "Bob", aliases: [] }] },
+    );
+    using _keys = savedOpenAiKey();
+    if (cloud === null) await startListening(app.devices);
+    else {
+      chooseAudioDestination({
+        kind: "cloud",
+        environmentId: ENVIRONMENT_ID,
+        provider: "openai",
+        ...cloud,
+      });
+      await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+      await page.getByRole("button", { name: "Voice conversation" }).click();
+      // The cloud notice names the project's words only for a grant that sends them.
+      await expect
+        .element(page.getByText("nearby voices included", { exact: false }))
+        .toBeVisible();
+      if ("projectWords" in cloud) await expect.element(page.getByText(NOTICE_WORDS)).toBeVisible();
+      else await expect.element(page.getByText(NOTICE_WORDS)).not.toBeInTheDocument();
+      await page.getByRole("button", { name: "Start" }).click();
+      await listening(app.devices);
+    }
+    const socket = await speak(app.devices);
+    const start = socket.commands.find((command) => command.type === "start") as unknown as {
+      readonly options: SpeechTranscriptionOptions;
+    };
+    expect(start.options).toMatchObject({
+      speechCustomWords: BOTH,
+      speechHints: ["render"],
+      speechKeyterms: keyterms,
+    });
+  },
+);
+
+it("a server that sends every term to its vendor gets none of the project's unless shared", async () => {
+  await using app = await openApp(
+    THREADS.vocabulary,
+    {
+      capabilities: { cloudVoiceTranscription: true },
+      settings: {
+        projectSettingsOverrides: {
+          [PROJECT_ID]: { speechProjectCustomWords: [{ term: "useState", aliases: [] }] },
+        },
+      },
+    },
+    { speechCustomWords: [{ term: "Bob", aliases: [] }] },
+  );
+  using _keys = savedOpenAiKey();
+  chooseAudioDestination({ kind: "cloud", environmentId: ENVIRONMENT_ID, provider: "openai" });
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  await page.getByRole("button", { name: "Voice conversation" }).click();
+  await page.getByRole("button", { name: "Start" }).click();
+  await listening(app.devices);
+  const socket = await speak(app.devices);
+  const start = socket.commands.find((command) => command.type === "start") as unknown as {
+    readonly options: SpeechTranscriptionOptions;
+  };
+  expect(start.options.speechCustomWords).toEqual([{ term: "Bob", aliases: [] }]);
+  expect(start.options).not.toHaveProperty("speechHints");
 });
 
 it("the command palette starts, mutes and ends the open thread's conversation", async () => {

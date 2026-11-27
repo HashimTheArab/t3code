@@ -299,7 +299,7 @@ function CloudNotice(props: {
   readonly notice: NonNullable<VoiceConversation["cloudNotice"]>;
 }) {
   const gt = useGT();
-  const { provider, listen } = props.notice;
+  const { provider, listen, projectWords } = props.notice;
   return (
     <ComposerBanner.Attachment>
       <ComposerBanner.Root data-voice-cloud-notice="true" density="comfortable">
@@ -318,6 +318,9 @@ function CloudNotice(props: {
                     provider,
                   })}
             </span>
+            {projectWords ? (
+              <span> {gt("This project's dictionary words and its name go with it.")}</span>
+            ) : null}
           </ComposerBanner.Content>
           <ComposerBanner.Actions>
             <Button size="xs" variant="ghost" onClick={props.voice.dismissCloudNotice}>

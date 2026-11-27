@@ -36,7 +36,9 @@ import {
   CommandId,
   type EnvironmentId,
   type FrontModelRuntimeSelection,
+  type ProjectId,
   type ScopedThreadRef,
+  type SpeechCustomWords,
   type SpeechTranscriptionOptions,
   VOICE_CONVERSATION_AUTOMATIC,
   VOICE_CONVERSATION_CAPTIONS_ONLY,
@@ -44,6 +46,8 @@ import {
   type VoiceConversationListen,
   type VoiceShortcutAction,
 } from "@t3tools/contracts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { type ProjectVocabularySharing, resolveSpeechVocabulary } from "@t3tools/shared/speech";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg, useGT } from "gt-react";
@@ -55,6 +59,7 @@ import {
   getClientSettings,
   subscribeClientSettings,
   useClientSettings,
+  useEnvironmentSettings,
 } from "../hooks/useSettings";
 import { getActiveLocale, m } from "../i18n/messages";
 import { formatSnapShotShortcutLabel } from "../lib/snapShotShortcut";
@@ -213,12 +218,24 @@ function timedUtterances(
   };
 }
 
-function transcriptionOptions(): SpeechTranscriptionOptions {
+/** The thread's project vocabulary, read when each capture opens. */
+interface ConversationVocabulary {
+  readonly project: SpeechCustomWords;
+  readonly projectName: string | null;
+  readonly sharing: ProjectVocabularySharing;
+}
+
+function transcriptionOptions(vocabulary: ConversationVocabulary): SpeechTranscriptionOptions {
   const settings = getClientSettings();
   return {
     speechLanguage: settings.speechLanguage,
     speechTranslateToEnglish: settings.speechTranslateToEnglish,
-    speechCustomWords: settings.speechCustomWords,
+    ...resolveSpeechVocabulary({
+      personal: settings.speechCustomWords,
+      project: vocabulary.project,
+      projectName: vocabulary.projectName,
+      sharing: vocabulary.sharing,
+    }).transcription,
     speechRemoveFillerWords: settings.speechRemoveFillerWords,
     speechSilenceFiltering: true,
   };
@@ -271,6 +288,7 @@ interface SessionInput {
   readonly bound: RpcSession;
   readonly grantId: string;
   readonly transcriber: () => ConversationTranscriber | null;
+  readonly vocabulary: () => ConversationVocabulary;
   /** ChatView's reason this thread cannot take a message right now, read at each send. */
   readonly sendBlocked: () => string | null;
   readonly editing: () => boolean;
@@ -398,7 +416,7 @@ function openSession(input: SessionInput) {
           )
         : createConversationDestination({
             transcriber,
-            getTranscriptionOptions: transcriptionOptions,
+            getTranscriptionOptions: () => transcriptionOptions(input.vocabulary()),
           })(mode, signal);
     },
   });
@@ -830,6 +848,7 @@ export interface VoiceConversation {
   readonly cloudNotice: {
     readonly provider: string;
     readonly listen: VoiceConversationListen;
+    readonly projectWords: boolean; // the grant also sends the project's words and name
   } | null;
   readonly acceptCloudNotice: () => void;
   readonly dismissCloudNotice: () => void;
@@ -863,6 +882,9 @@ export interface VoiceConversation {
  */
 export function useVoiceConversation(input: {
   readonly threadRef: ScopedThreadRef;
+  /** The thread's project: its dictionary words and its name help recognize what is said. */
+  readonly projectId?: ProjectId | null | undefined;
+  readonly projectName?: string | null | undefined;
   readonly serverThread: boolean;
   /** Why this view can never talk to the thread (read-only, archived, no operate, switching). */
   readonly unavailable: string | null;
@@ -921,11 +943,22 @@ export function useVoiceConversation(input: {
             prepared: destination.prepared,
             streams: destination.streams === true,
           };
+  const projectId = input.projectId ?? null;
+  const projectWords = useEnvironmentSettings(
+    environmentId,
+    (settings) => resolveProjectSettings(settings, projectId).settings.speechProjectCustomWords,
+  );
+  const vocabulary: ConversationVocabulary = {
+    project: projectWords,
+    projectName: input.projectName ?? null,
+    sharing: destination.projectSharing,
+  };
   const latest = useRef<{
     input: typeof input;
     transcriber: ConversationTranscriber | null;
+    vocabulary: ConversationVocabulary;
     conversation?: VoiceConversation;
-  }>({ input, transcriber });
+  }>({ input, transcriber, vocabulary });
 
   const resumeBlocked =
     currentSession === null
@@ -1018,6 +1051,7 @@ export function useVoiceConversation(input: {
       bound: currentSession,
       grantId,
       transcriber: () => latest.current.transcriber,
+      vocabulary: () => latest.current.vocabulary,
       sendBlocked: () => latest.current.input.sendBlocked ?? latest.current.input.unavailable,
       editing: latest.current.input.readEditing,
       suspended: new Set<ConversationSuspension>(input.editing ? ["editing"] : []),
@@ -1057,7 +1091,11 @@ export function useVoiceConversation(input: {
       cloudNoticeProvider !== null &&
       cloudNoticeFor === destination.grantId &&
       availability === null
-        ? { provider: cloudNoticeProvider, listen: listenSetting }
+        ? {
+            provider: cloudNoticeProvider,
+            listen: listenSetting,
+            projectWords: destination.projectSharing === "share",
+          }
         : null,
     start() {
       if (availability !== null) {
@@ -1106,7 +1144,7 @@ export function useVoiceConversation(input: {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed props and the conversation for sends, utterances and the dev console API
   useLayoutEffect(() => {
-    latest.current = { input, transcriber, conversation };
+    latest.current = { input, transcriber, vocabulary, conversation };
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retires an uncertain send in the shared ledger once the server shows it, so a later bounded snapshot cannot revive it
   useLayoutEffect(() => {

@@ -17,7 +17,7 @@ import type {
   SpeechBenchmarkTier,
 } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { chooseSetupSpeechModel } from "@t3tools/shared/speech";
+import { chooseSetupSpeechModel, type ProjectVocabularySharing } from "@t3tools/shared/speech";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import { msg, useGT } from "gt-react";
@@ -140,6 +140,15 @@ export function useVoiceTranscriptionDestination() {
   const capabilities = environment?.serverConfig?.environment.capabilities;
   const supported =
     capabilities?.[provider ? "cloudVoiceTranscription" : "voiceTranscription"] === true;
+  // A server before `speechKeyterms` sends every dictionary term and hint to its vendor.
+  const projectSharing: ProjectVocabularySharing =
+    cloud === undefined || cloud.provider === "openrouter"
+      ? "private"
+      : cloud.projectWords === true
+        ? "share"
+        : capabilities?.speechKeyterms === true
+          ? "private"
+          : "withhold";
   return {
     ...(hydrated && choice === null ? { offerFirstRunSetup: true } : {}),
     environmentId,
@@ -150,6 +159,7 @@ export function useVoiceTranscriptionDestination() {
     // closed stream could still hold the slot when the batch upload arrives.
     ...(capabilities?.spokenMessages === true ? { streams: true } : {}),
     grantId: grant?.id ?? null,
+    projectSharing,
     label: device
       ? APPLE_SPEECH_LABEL
       : provider && environment
@@ -218,11 +228,26 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   // One microphone: another draft's recording leaves this editor without voice input until it ends.
   const busyElsewhere = !owns && voiceInputBlocksSubmission(snapshot.state);
 
+  const projectSharing = destination.projectSharing;
   const startRequestRef = useRef(0);
-  const latestRef = useRef({ input, clientSettings, cleanupPrepared, projectWords, session });
+  const latestRef = useRef({
+    input,
+    clientSettings,
+    cleanupPrepared,
+    projectWords,
+    projectSharing,
+    session,
+  });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes committed props before an async completion can read them through the session
   useLayoutEffect(() => {
-    latestRef.current = { input, clientSettings, cleanupPrepared, projectWords, session };
+    latestRef.current = {
+      input,
+      clientSettings,
+      cleanupPrepared,
+      projectWords,
+      projectSharing,
+      session,
+    };
   });
   const mountedRef = useRef(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- abandons this editor's pending work, and a recording that cannot outlive it, on unmount or a destination change
@@ -315,6 +340,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
         environmentId: current.input.environmentId,
         projectName: current.input.projectName ?? null,
         projectWords: current.projectWords,
+        projectSharing: current.projectSharing,
         clientSettings: current.clientSettings,
         cleanup: current.input.cleanup !== false,
         cleanupPrepared: current.cleanupPrepared,
