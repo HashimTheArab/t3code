@@ -54,13 +54,11 @@ import {
   getClientSettings,
   subscribeClientSettings,
   useClientSettings,
-  useEnvironmentSettings,
-  useUpdateEnvironmentSettings,
 } from "../hooks/useSettings";
 import { getActiveLocale, m } from "../i18n/messages";
 import { newMessageId, randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { readEnvironment, useEnvironment, useEnvironmentProviders } from "../state/environments";
+import { readEnvironment, useEnvironment } from "../state/environments";
 import { readEnvironmentScope } from "../state/session";
 import {
   childThreadApprovalsAtom,
@@ -84,13 +82,7 @@ import {
   phononSpeaks,
   phononSpeechOutput,
 } from "./phononVoice";
-import {
-  DIRECT_RELAY_TURNS,
-  frontModelDestination,
-  frontModelKey,
-  recordTrace,
-  recordVoiceTurn,
-} from "./frontModel";
+import { DIRECT_RELAY_TURNS, frontModelKey, recordTrace, recordVoiceTurn } from "./frontModel";
 import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
 import { useVoiceTranscriptionDestination } from "./useEnvironmentSpeechInput";
 import { spokenTurnInput, submitOutcome } from "./useVoiceConversation.logic";
@@ -170,11 +162,11 @@ type Capture = ReturnType<typeof createBrowserConversationCapture>;
 // An utterance's marks wait until its transcript; a no-speech end drops them for a count.
 function timedUtterances(
   utterances: Capture["utterances"],
-  on: { readonly open: () => void; readonly endpoint: (at: number) => void },
+  onOpen: () => void,
 ): Capture["utterances"] {
   return {
     open(start, listener) {
-      on.open();
+      onOpen();
       let pending: VoiceMark[] | null = [
         markNow(start.kind === "onset" ? "gate-onset" : "speech-start", start.kind),
       ];
@@ -186,9 +178,7 @@ function timedUtterances(
         },
         voiced: (ms) => listener.voiced(ms),
         endpoint(endpoint) {
-          const mark = markNow("endpoint", endpoint.source);
-          add(mark);
-          on.endpoint(mark.at);
+          add(markNow("endpoint", endpoint.source));
           listener.endpoint(endpoint);
         },
         noSpeech() {
@@ -276,11 +266,7 @@ interface SessionInput {
   readonly sendBlocked: () => string | null;
   readonly editing: () => boolean;
   readonly suspended: ReadonlySet<ConversationSuspension>;
-  /** Null is direct relay; `ready` holds the first start while consent is saved. */
-  readonly frontModel: {
-    readonly selection: FrontModelRuntimeSelection;
-    readonly ready?: Promise<void>;
-  } | null;
+  readonly frontModel: FrontModelRuntimeSelection | null; // null is direct relay
   readonly onState: (state: ConversationState) => void;
   /** Why replies are not read the way the voice setting says, or null. */
   readonly onNotice: (notice: string | null) => void;
@@ -303,7 +289,6 @@ function openSession(input: SessionInput) {
   let bound = input.bound;
   let connectionLost = false;
   let relayed = input.frontModel === null; // hand-offs go straight to the ledger
-  let endpointAt: number | null = null; // the last utterance's end, for direct relay's timing
   let controller: ConversationController | null = null;
   let ended = false;
   let initial: VoiceThreadEvent[] = [];
@@ -421,11 +406,14 @@ function openSession(input: SessionInput) {
       return unsent({ kind: "failed" });
     }
     const submitted = markNow("submit");
+    // An utterance's marks are recorded by its transcript, so its endpoint is already here.
+    const last = timing.marks.findLast(
+      (mark) => mark.kind === "endpoint" || mark.kind === "submit",
+    );
     recordMarks([submitted]);
-    if (relayed && endpointAt !== null) {
-      recordVoiceTurn(DIRECT_RELAY_TURNS, { response: submitted.at - endpointAt });
+    if (relayed && last?.kind === "endpoint") {
+      recordVoiceTurn(DIRECT_RELAY_TURNS, { response: submitted.at - last.at });
     }
-    endpointAt = null;
     const result = await runAtomCommand(
       registry,
       threadEnvironment.startSpokenTurn,
@@ -530,7 +518,7 @@ function openSession(input: SessionInput) {
   }
 
   const { frontModel } = input;
-  const turnsKey = frontModel === null ? null : frontModelKey(frontModel.selection);
+  const turnsKey = frontModel === null ? null : frontModelKey(frontModel);
   const engine =
     frontModel === null
       ? null
@@ -539,7 +527,7 @@ function openSession(input: SessionInput) {
           start: {
             threadId: ref.threadId,
             engine: VOICE_ENGINE_CASCADE,
-            runtime: frontModel.selection,
+            runtime: frontModel,
           },
           run: (effect, signal) =>
             runInEnvironmentGuarded(
@@ -549,7 +537,6 @@ function openSession(input: SessionInput) {
               effect,
               signal,
             ),
-          ...(frontModel.ready === undefined ? {} : { ready: frontModel.ready }),
           log: (message, detail) => console.warn(`[voice] ${message}`, detail),
           onSend: (message) => {
             if (turnsKey !== null) recordTrace(turnsKey, message);
@@ -568,12 +555,7 @@ function openSession(input: SessionInput) {
                 capture.capture.open({ ...listener, onset: () => {} }, options),
             }
           : capture.capture,
-      utterances: timedUtterances(capture.utterances, {
-        open: () => local?.prime(),
-        endpoint: (at) => {
-          endpointAt = at;
-        },
-      }),
+      utterances: timedUtterances(capture.utterances, () => local?.prime()),
       ledger,
       submit,
       speech: {
@@ -715,16 +697,6 @@ export interface VoiceConversation {
   } | null;
   readonly acceptCloudNotice: () => void;
   readonly dismissCloudNotice: () => void;
-  /** Shown before the first turn to a front model whose destination has no consent yet. */
-  readonly frontModelNotice: {
-    readonly destination: string;
-    readonly billing: "plan" | "key";
-  } | null;
-  /** Saves the consent and starts with the front model. */
-  readonly acceptFrontModelNotice: () => void;
-  /** Starts this conversation in direct relay. */
-  readonly declineFrontModelNotice: () => void;
-  readonly dismissFrontModelNotice: () => void;
   /** Retry front model or Switch to direct relay, and the rewrite preview's Send and Discard. */
   readonly frontModel: ConversationController["frontModel"];
   /** Call inside the gesture: speech must be primed while the page has activation. */
@@ -787,22 +759,6 @@ export function useVoiceConversation(input: {
   const frontModelChoice = useClientSettings(
     (settings) => settings.voiceFrontModels[environmentId] ?? null,
   );
-  const environmentSettings = useEnvironmentSettings(environmentId);
-  const providers = useEnvironmentProviders().get(environmentId);
-  const updateEnvironmentSettings = useUpdateEnvironmentSettings(environmentId);
-  const frontModelTarget =
-    frontModelChoice === null
-      ? null
-      : frontModelDestination(
-          frontModelChoice,
-          providers ?? [],
-          environmentSettings.textGenerators,
-        );
-  // A destination this client cannot name is left to the server, which refuses it with a reason.
-  const frontModelConsentNeeded =
-    frontModelTarget !== null &&
-    environmentSettings.voiceFrontModelConsent[frontModelTarget] !== true;
-  const [frontModelNoticeFor, setFrontModelNoticeFor] = useState<string | null>(null);
   const sessionRef = useRef<VoiceSession | null>(null);
   const transcriber: ConversationTranscriber | null = destination.device
     ? destination.onDevice
@@ -903,7 +859,7 @@ export function useVoiceConversation(input: {
   }, [active]);
 
   // Inside the gesture that started it: speech must be primed while the page has activation.
-  function open(frontModel: { readonly ready?: Promise<void> } | false = {}) {
+  function open() {
     const grantId = destination.grantId;
     if (availability !== null || currentSession === null || grantId === null) return;
     // Read here, not in render: a conversation binds to the session the thread is live on.
@@ -923,10 +879,8 @@ export function useVoiceConversation(input: {
       sendBlocked: () => latest.current.input.sendBlocked ?? latest.current.input.unavailable,
       editing: latest.current.input.readEditing,
       suspended: new Set<ConversationSuspension>(input.editing ? ["editing"] : []),
-      frontModel:
-        frontModel === false || frontModelChoice === null
-          ? null
-          : { selection: frontModelChoice, ...frontModel },
+      // The server refuses a destination without consent; the strip offers direct relay then.
+      frontModel: frontModelChoice,
       onState: (next) => {
         if (current()) setState(next);
       },
@@ -945,12 +899,6 @@ export function useVoiceConversation(input: {
     setListen(listenSetting);
   }
 
-  // After any cloud notice: the front model's own notice, before its first turn.
-  function proceed() {
-    if (frontModelConsentNeeded) setFrontModelNoticeFor(destination.grantId);
-    else open();
-  }
-
   const conversation: VoiceConversation = {
     availability,
     state,
@@ -966,49 +914,20 @@ export function useVoiceConversation(input: {
       availability === null
         ? { provider: cloudNoticeProvider, listen: listenSetting }
         : null,
-    frontModelNotice:
-      frontModelTarget !== null &&
-      frontModelConsentNeeded &&
-      frontModelNoticeFor === destination.grantId &&
-      availability === null
-        ? {
-            destination: frontModelTarget,
-            billing: frontModelChoice?.kind === "textGenerator" ? "key" : "plan",
-          }
-        : null,
     start() {
       if (availability !== null) {
         toastManager.add({ type: "info", title: availability });
         return;
       }
       if (cloudNoticeProvider !== null) setCloudNoticeFor(destination.grantId);
-      else proceed();
+      else open();
     },
     acceptCloudNotice() {
       if (destination.grantId !== null) markCloudNoticeShown(destination.grantId, listenSetting);
       setCloudNoticeFor(null);
-      proceed();
+      open();
     },
     dismissCloudNotice: () => setCloudNoticeFor(null),
-    acceptFrontModelNotice() {
-      setFrontModelNoticeFor(null);
-      if (frontModelTarget === null) return open();
-      const target = frontModelTarget;
-      // The session's start waits for the save, so the server never sees it without consent.
-      const ready = new Promise<void>((resolve, reject) =>
-        updateEnvironmentSettings(
-          { voiceFrontModelConsent: { [target]: true } },
-          { onSaved: resolve, onFailed: () => reject(new Error("consent not saved")) },
-        ),
-      );
-      ready.catch(() => undefined);
-      open({ ready });
-    },
-    declineFrontModelNotice() {
-      setFrontModelNoticeFor(null);
-      open(false);
-    },
-    dismissFrontModelNotice: () => setFrontModelNoticeFor(null),
     frontModel: {
       use: (on) => sessionRef.current?.controller?.frontModel.use(on),
       send: (id) => sessionRef.current?.controller?.frontModel.send(id),

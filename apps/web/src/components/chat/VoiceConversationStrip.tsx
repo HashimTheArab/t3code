@@ -29,7 +29,6 @@ import {
 
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import type { MessageResolver } from "~/i18n/messages";
-import { destinationHost } from "~/speech/frontModel";
 import type { VoiceConversation } from "~/speech/useVoiceConversation";
 import { Button } from "../ui/button";
 import { Toggle } from "../ui/toggle";
@@ -142,7 +141,7 @@ function frontModelReason(reason: FrontModelUnavailable | null, resolve: Message
         msg("Voice replies could not sign in, so your words go straight to the agent."),
       );
     case "consent-required":
-      return resolve(msg("Voice replies need your permission again in Settings → Voice."));
+      return resolve(msg("Voice replies need your permission. Allow them in Settings → Voice."));
     case "policy-blocked":
       return resolve(msg("Your organization's policy blocks the voice reply model."));
     case "not-configured":
@@ -285,9 +284,6 @@ export function VoiceConversationStrip(props: {
     return <ActiveStrip {...props} state={state} />;
   }
   if (cloudNotice !== null) return <CloudNotice voice={props.voice} notice={cloudNotice} />;
-  if (props.voice.frontModelNotice !== null) {
-    return <FrontModelNotice voice={props.voice} notice={props.voice.frontModelNotice} />;
-  }
   // An uncertain or unsent send outlives its conversation, so its way out does too.
   if (!props.voice.sends.some(needsAction)) return null;
   return (
@@ -341,50 +337,6 @@ function CloudNotice(props: {
             </Button>
             <Button size="xs" onClick={props.voice.acceptCloudNotice}>
               {gt("Start", { $context: "starts a voice conversation" })}
-            </Button>
-          </ComposerBanner.Actions>
-        </ComposerBanner.Row>
-      </ComposerBanner.Root>
-    </ComposerBanner.Attachment>
-  );
-}
-
-/** Says where voice replies send the user's words before the first turn there. */
-function FrontModelNotice(props: {
-  readonly voice: VoiceConversation;
-  readonly notice: NonNullable<VoiceConversation["frontModelNotice"]>;
-}) {
-  const gt = useGT();
-  const host = destinationHost(props.notice.destination);
-  return (
-    <ComposerBanner.Attachment>
-      <ComposerBanner.Root data-voice-front-model-notice="true" density="comfortable">
-        <ComposerBanner.Row layout="wrap-actions">
-          <ComposerBanner.Icon>
-            <CloudIcon />
-          </ComposerBanner.Icon>
-          <ComposerBanner.Content>
-            <span>
-              {props.notice.billing === "plan"
-                ? gt(
-                    "Voice replies send what you say and a short summary of this thread to {host}, using your plan's limits. Direct relay sends your words only to the agent.",
-                    { host },
-                  )
-                : gt(
-                    "Voice replies send what you say and a short summary of this thread to {host}, billed to its API key. Direct relay sends your words only to the agent.",
-                    { host },
-                  )}
-            </span>
-          </ComposerBanner.Content>
-          <ComposerBanner.Actions>
-            <Button size="xs" variant="ghost" onClick={props.voice.dismissFrontModelNotice}>
-              {gt("Cancel")}
-            </Button>
-            <Button size="xs" variant="outline" onClick={props.voice.declineFrontModelNotice}>
-              {gt("Use direct relay")}
-            </Button>
-            <Button size="xs" onClick={props.voice.acceptFrontModelNotice}>
-              {gt("Allow and start")}
             </Button>
           </ComposerBanner.Actions>
         </ComposerBanner.Row>

@@ -95,20 +95,6 @@ export function frontModelRuntimes(input: {
   return [...subscriptions, ...generators];
 }
 
-/** Where the chosen runtime sends the user's words, when this client can tell. */
-export function frontModelDestination(
-  selection: FrontModelRuntimeSelection,
-  providers: ReadonlyArray<ServerProvider>,
-  textGenerators: Readonly<Record<string, TextGeneratorConfig>>,
-): string | null {
-  if (selection.kind === "textGenerator") {
-    const config = textGenerators[selection.instanceId];
-    return config === undefined ? null : (URL.parse(config.baseUrl)?.origin ?? null);
-  }
-  const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
-  return provider === undefined ? null : (subscriptionOrigin(provider.driver) ?? null);
-}
-
 export const destinationHost = (origin: string) => URL.parse(origin)?.host ?? origin;
 
 // Per-turn timings on this device, newest last: `model` from the hand-off to the first clause,

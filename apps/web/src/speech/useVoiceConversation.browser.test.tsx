@@ -1,10 +1,10 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
-  DEFAULT_SERVER_SETTINGS,
   type OrchestrationV2Command,
   ProviderInstanceId,
   ThreadId,
+  VoiceSessionError,
   type VoiceSessionEvent,
   VoiceSessionSend,
   type VoiceSessionStart,
@@ -184,6 +184,7 @@ async function openApp(
   chooseAudioDestination({ kind: "environment", environmentId: ENVIRONMENT_ID });
   resources.defer(() => localStorage.removeItem("t3code:voice-audio-grant:v1"));
   resources.defer(() => localStorage.removeItem("t3code:voice-cloud-notice:v1"));
+  resources.defer(() => localStorage.removeItem("t3code:voice-turns:v1"));
   const devices = resources.use(installVoiceDevices());
   const router = getRouter(
     createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${open.id}`] }),
@@ -265,6 +266,10 @@ it("one utterance sends once through the thread's send, leaves the draft, and re
     deliveryIntent: "auto",
   });
   expect(spokenSends()[0]).not.toHaveProperty("modelSelection");
+  // Only the endpointed utterance is a measured direct-relay turn.
+  expect(JSON.parse(localStorage.getItem("t3code:voice-turns:v1")!)).toEqual({
+    direct: [{ response: expect.any(Number) }],
+  });
   await vi.waitFor(() => expect(voice()!.state?.transcript?.text).toBe("run the tests"));
   await expect.element(editor).toHaveTextContent("typed draft");
 
@@ -964,25 +969,27 @@ it("an English conversation whose Phonon copy fails to load says why and replies
 });
 
 // The voice session RPC as the server answers it; a test emits each session's events.
-function fakeVoiceSessions() {
+function fakeVoiceSessions(refuse?: VoiceSessionError["code"]) {
   const sessions: Array<{
     readonly start: VoiceSessionStart;
     readonly queue: Queue.Queue<VoiceSessionEvent, Cause.Done>;
   }> = [];
   const sent: Array<typeof VoiceSessionSend.Type> = [];
   const opened = answerRpc(WS_METHODS.voiceSessionOpen, (start: VoiceSessionStart) =>
-    Stream.unwrap(
-      Effect.gen(function* () {
-        const queue = yield* Queue.unbounded<VoiceSessionEvent, Cause.Done>();
-        sessions.push({ start, queue });
-        yield* Queue.offer(queue, {
-          type: "ready",
-          sessionId: `session-${sessions.length}`,
-          capabilities: { input: "transcript", output: "text", bargeIn: "client" },
-        });
-        return Stream.fromQueue(queue);
-      }),
-    ),
+    refuse !== undefined
+      ? Stream.fail(new VoiceSessionError({ code: refuse }))
+      : Stream.unwrap(
+          Effect.gen(function* () {
+            const queue = yield* Queue.unbounded<VoiceSessionEvent, Cause.Done>();
+            sessions.push({ start, queue });
+            yield* Queue.offer(queue, {
+              type: "ready",
+              sessionId: `session-${sessions.length}`,
+              capabilities: { input: "transcript", output: "text", bargeIn: "client" },
+            });
+            return Stream.fromQueue(queue);
+          }),
+        ),
   );
   const sends = answerRpc(WS_METHODS.voiceSessionSend, (input: typeof VoiceSessionSend.Type) =>
     Effect.gen(function* () {
@@ -1077,9 +1084,7 @@ it("a rewrite shows Send and Discard, and sends only on Send, with what was hear
     text: "Rename foo to bar",
   });
   sessions.emit(0, { type: "reply.end", replyId: "u1", utteranceId: "u1" });
-  await expect.element(page.getByText("Here is what I'd send.")).toBeVisible();
-  await expect.element(page.getByText("Send: Rename foo to bar")).toBeVisible();
-  await expect.element(page.getByText("Heard: do the second one")).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   expect(spokenSends()).toEqual([]);
 
   await page.getByRole("button", { name: "Send", exact: true }).click();
@@ -1091,35 +1096,24 @@ it("a rewrite shows Send and Discard, and sends only on Send, with what was hear
   await expect.element(page.getByText("heard: do the second one")).toBeVisible();
 });
 
-it("a front model asks before its first turn to a new destination; Use direct relay opens none", async () => {
-  using sessions = fakeVoiceSessions();
-  const patches: unknown[] = [];
-  using _save = answerRpc(WS_METHODS.serverUpdateSettings, (input: { patch: unknown }) =>
-    Effect.sync(() => {
-      patches.push(input.patch);
-      return DEFAULT_SERVER_SETTINGS;
+it("a front model the server refuses for consent says so, and Switch to direct relay sends to the agent", async () => {
+  using sessions = fakeVoiceSessions("consent-required");
+  await using app = await openApp(THREADS.consent, {}, frontModelOn);
+  await startListening(app.devices);
+  await vi.waitFor(() =>
+    expect(voice()?.state?.frontModel).toMatchObject({
+      mode: "failed",
+      reason: "consent-required",
     }),
   );
-  await using app = await openApp(THREADS.consent, {}, frontModelOn);
-  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
-  voice()!.start();
   await expect
-    .element(
-      page.getByText(
-        /Voice replies send what you say and a short summary of this thread to chatgpt\.com/,
-      ),
-    )
+    .element(page.getByText("Voice replies need your permission. Allow them in Settings → Voice."))
     .toBeVisible();
-  expect(app.devices.listening).toBe(false);
 
-  await page.getByRole("button", { name: "Use direct relay" }).click();
-  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
-  expect(voice()?.state?.frontModel).toBeNull();
-  voice()!.end();
-  await vi.waitFor(() => expect(voice()?.state).toBeNull());
-
-  voice()!.start();
-  await page.getByRole("button", { name: "Allow and start" }).click();
-  await vi.waitFor(() => expect(sessions.sessions).toHaveLength(1));
-  expect(patches).toEqual([{ voiceFrontModelConsent: { "https://chatgpt.com": true } }]);
+  await page.getByRole("button", { name: "Switch to direct relay" }).click();
+  await vi.waitFor(() => expect(voice()?.state?.frontModel?.mode).toBe("direct"));
+  transcribe(await speak(app.devices), "push main");
+  await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
+  expect(spokenSends()[0]).toMatchObject({ text: "push main" });
+  expect(sessions.types()).toEqual([]);
 });

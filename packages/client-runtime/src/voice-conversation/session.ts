@@ -25,13 +25,12 @@ export type EnvironmentRunner = <A, E>(
 
 /**
  * The voice session RPC as a conversation's engine, on `session` only, so a reconnect never
- * carries a session over. `ready`, when given, gates every start, as a consent still being saved.
+ * carries a session over.
  */
 export function createSessionEngine(input: {
   readonly session: RpcSession;
   readonly start: Omit<VoiceSessionStart, "history">;
   readonly run: EnvironmentRunner;
-  readonly ready?: Promise<void>;
   readonly log: (message: string, detail: Readonly<Record<string, unknown>>) => void;
   readonly onSend?: (message: VoiceSessionClientMessage) => void;
 }): ConversationEngine {
@@ -54,7 +53,8 @@ export function createSessionEngine(input: {
         ),
         Effect.exit,
       );
-      const done = (input.ready ?? Promise.resolve())
+      // Deferred so the caller holds this handle before the first event arrives.
+      const done = Promise.resolve()
         .then(() => (abort.signal.aborted ? Exit.void : run(events, abort.signal)))
         .then(
           (exit) => {

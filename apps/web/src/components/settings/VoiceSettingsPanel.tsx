@@ -1416,8 +1416,7 @@ const percent = (part: number, whole: number) => Math.min(100, Math.floor((part 
 // Outlives the panel, so a download started in Settings still copies after it closes.
 const phononInstall = {
   source: null as EnvironmentId | null,
-  switches: 0, // a download copies only if this did not move meanwhile
-  run: null as { cancelled: boolean } | null, // the environment download a Cancel marks
+  run: null as { cancelled: boolean } | null, // the environment download a Cancel or new source marks
 };
 
 /** Phonon's device copy, from the source environment: download, progress, cancel and remove. */
@@ -1446,7 +1445,7 @@ function PhononRow(props: {
   useEffect(() => {
     if (phononInstall.source === props.environmentId) return;
     phononInstall.source = props.environmentId;
-    phononInstall.switches += 1;
+    if (phononInstall.run) phononInstall.run.cancelled = true;
   }, [props.environmentId]);
   const listed = catalog.voices.find((voice) => voice.id === PHONON_VOICE.id);
   const release = listed && servesPhononRelease(listed) ? listed : undefined;
@@ -1472,19 +1471,13 @@ function PhononRow(props: {
     const bound = prepared;
     if (!onEnvironment) {
       const run = { cancelled: false };
-      const switches = phononInstall.switches;
       phononInstall.run = run;
       const result = await catalog.run(
         gt("Could not download Phonon"),
         () => runEnvironmentSpeech(downloadEnvironmentSpeechModel(bound, PHONON_VOICE.id)),
         PHONON_VOICE.id,
       );
-      if (
-        run.cancelled ||
-        switches !== phononInstall.switches ||
-        !result ||
-        !speechVoiceDownloadInstalled(result, PHONON_VOICE.id)
-      ) {
+      if (run.cancelled || !result || !speechVoiceDownloadInstalled(result, PHONON_VOICE.id)) {
         return;
       }
     }
@@ -1664,7 +1657,9 @@ interface SpeechPlace {
   readonly endpoints: string;
 }
 
-function useSpeechPlace(destination: ReturnType<typeof useVoiceTranscriptionDestination>) {
+function useSpeechPlace(
+  destination: ReturnType<typeof useVoiceTranscriptionDestination>,
+): SpeechPlace | null {
   const gt = useGT();
   const connection = Option.getOrNull(usePreparedConnection(destination.environmentId));
   const here = gt("this device");
@@ -1679,10 +1674,10 @@ function useSpeechPlace(destination: ReturnType<typeof useVoiceTranscriptionDest
       runs: provider,
       leaves: gt("Your voice, to {provider}.", { provider }),
       endpoints: server,
-    } satisfies SpeechPlace;
+    };
   }
   if (destination.environmentId === null) return null;
-  return { runs: server, leaves: serverLeaves, endpoints: server } satisfies SpeechPlace;
+  return { runs: server, leaves: serverLeaves, endpoints: server };
 }
 
 /**
@@ -1765,7 +1760,7 @@ function FrontModelRow(props: {
             <span data-voice-front-model-consent="true">
               {allowed
                 ? gt("You allowed {host}.", { host })
-                : gt("Asks before the first conversation sends anything to {host}.", { host })}
+                : gt("Nothing goes to {host} until you allow it here.", { host })}
             </span>
           </span>
         )

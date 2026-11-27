@@ -84,7 +84,7 @@ async function openVoiceSettings(settings: Record<string, unknown> = {}) {
 const leaves = () => page.getByRole("list", { name: "What leaves this machine" });
 
 it("shows the pipeline in four rows, where each runs, and what leaves as the front model changes", async () => {
-  await using _settings = await openVoiceSettings();
+  await using settings = await openVoiceSettings();
   for (const title of ["Hearing you finish", "Speech to text", "Front model", "Voice"]) {
     await expect.element(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
   }
@@ -108,8 +108,12 @@ it("shows the pipeline in four rows, where each runs, and what leaves as the fro
     .element(leaves().getByText("What you say and a short summary of this thread, to chatgpt.com."))
     .toBeVisible();
   await expect
-    .element(page.getByText("Asks before the first conversation sends anything to chatgpt.com."))
+    .element(page.getByText("Nothing goes to chatgpt.com until you allow it here."))
     .toBeVisible();
+  await page.getByRole("button", { name: "Allow" }).click();
+  await vi.waitFor(() =>
+    expect(settings.patches).toEqual([{ voiceFrontModelConsent: { "https://chatgpt.com": true } }]),
+  );
 
   // The engine offers Built-in and names GPT-Live as coming later.
   await page.getByRole("combobox", { name: "Voice engine" }).click();

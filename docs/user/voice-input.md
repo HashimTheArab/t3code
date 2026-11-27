@@ -179,9 +179,9 @@ Phonon included; no text goes to a speech service.
   - A text generator with an **API key** sends them to that service and is billed per token;
     a small model costs about $0.02–0.05 an hour of talking (an estimate).
 
-The first conversation to a destination asks before anything is sent there; **Use direct
-relay** starts without it. **Revoke** in the same row withdraws that permission, and an open
-conversation stops using the front model at its next turn. If the front model stops working,
+Nothing is sent to a front model's destination until you **Allow** it in the same row; until
+then a conversation says so and offers **Switch to direct relay**. **Revoke** withdraws that
+permission, and an open conversation stops using the front model at its next turn. If the front model stops working,
 hits a usage limit or loses its sign-in, the strip says why and offers **Switch to direct
 relay** and **Retry front model**; nothing is sent on its own. **Use direct relay** and
 **Front model on** in the command palette switch the open conversation either way. Each
