@@ -3205,7 +3205,11 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );
 
-const voiceTags = [WS_METHODS.voiceSessionOpen, WS_METHODS.voiceSessionSend] as const;
+const voiceTags = [
+  WS_METHODS.voiceSessionOpen,
+  WS_METHODS.voiceSessionSend,
+  WS_METHODS.voiceFrontModels,
+] as const;
 const voiceRpcs = WsRpcGroup.omit(
   ...[...WsRpcGroup.requests.keys()].filter(
     (
@@ -3264,10 +3268,12 @@ it.effect("a voice session needs operate scope, and leaving its stream closes th
       reader[WS_METHODS.voiceSessionSend]({ sessionId: "s", message: { type: "end" } }).pipe(
         Effect.flip,
       ),
+      // Where a front model would send is guarded like opening one.
+      reader[WS_METHODS.voiceFrontModels]({}).pipe(Effect.flip),
     ]);
     assert.deepEqual(
       refused.map((error) => error._tag),
-      ["EnvironmentAuthorizationError", "EnvironmentAuthorizationError"],
+      Array.from({ length: 3 }, () => "EnvironmentAuthorizationError"),
     );
     assert.strictEqual(yield* Queue.size(fake.calls), 0);
 
