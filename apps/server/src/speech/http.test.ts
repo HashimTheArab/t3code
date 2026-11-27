@@ -258,6 +258,21 @@ effectIt.effect(
       expect(save).toHaveBeenLastCalledWith("xai", reference);
       expect((yield* setReference(reference.reference)).status).toBe(400);
       expect(save).toHaveBeenCalledTimes(2);
+      // An ElevenLabs key is saved on the same route, but nothing can transcribe with it.
+      const eleven = yield* call("elevenlabs/key", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ key: reference }),
+      });
+      expect(eleven.status).toBe(204);
+      expect(save).toHaveBeenLastCalledWith("elevenlabs", reference);
+      const elevenTranscribe = yield* call("elevenlabs/transcribe", {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: encodeSpeechPcmRequest(new Uint8Array(4), DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS),
+      });
+      expect(elevenTranscribe.status).toBe(400);
+      expect(transcribe).not.toHaveBeenCalledWith("elevenlabs", undefined);
       const failed = yield* call("openai/transcribe", {
         method: "POST",
         headers: { "content-type": "application/octet-stream" },

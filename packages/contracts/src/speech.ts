@@ -12,6 +12,12 @@ export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
 
 export const CloudSpeechProvider = Schema.Literals(["openai", "xai", "openrouter"]);
 export type CloudSpeechProvider = typeof CloudSpeechProvider.Type;
+/** Vendors whose key is saved like a transcription key; ElevenLabs only speaks. */
+export const CloudVoiceKeyProvider = Schema.Literals([
+  ...CloudSpeechProvider.literals,
+  "elevenlabs",
+]);
+export type CloudVoiceKeyProvider = typeof CloudVoiceKeyProvider.Type;
 export const CLOUD_SPEECH_LABELS = {
   openai: "OpenAI",
   xai: "Grok Voice Transcribe",
@@ -27,6 +33,7 @@ export const CloudSpeechKeys = Schema.Struct({
   openai: Schema.Boolean,
   xai: Schema.Boolean,
   openrouter: Schema.optionalKey(Schema.Boolean),
+  elevenlabs: Schema.optionalKey(Schema.Boolean),
 });
 export type CloudSpeechKeys = typeof CloudSpeechKeys.Type;
 
@@ -739,3 +746,6 @@ export class VoiceSessionError extends Schema.TaggedError<VoiceSessionError>()(
     return `Voice session request refused: ${this.code}.`;
   }
 }
+
+export const DEFAULT_ELEVENLABS_MONTHLY_CHARACTER_CAP = 100_000;
+export const ELEVENLABS_MAX_MONTHLY_CHARACTER_CAP = 100_000_000;
