@@ -1318,9 +1318,9 @@ function fakeShortcutBridge(taken: ReadonlyArray<string> = []) {
 
 const focusedTarget = () => document.activeElement?.getAttribute("data-voice-target") ?? null;
 
-it("desktop shortcuts register only for an open conversation, stand down under Settings, report a taken chord there, and clear at End", async () => {
+it("desktop shortcuts register only for an open conversation, stand down under Settings, report taken chords there each time, and clear at End", async () => {
   await using app = await openApp(THREADS.shortcuts, {}, SHORTCUTS);
-  using shell = fakeShortcutBridge(["x"]);
+  using shell = fakeShortcutBridge(["t", "x"]); // another app took Talk's saved chord
   expect(shell.requests).toEqual([]);
   await startListening(app.devices);
   await vi.waitFor(() => expect(shell.requests).toEqual([SHORTCUTS.voiceConversationShortcuts]));
@@ -1336,21 +1336,30 @@ it("desktop shortcuts register only for an open conversation, stand down under S
   await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
   expect(spokenSends()[0]).toMatchObject({ text: "from the editor" });
 
+  const taken = page.getByText("Taken by another app or shortcut.");
   await app.router.navigate({ to: "/settings/voice" });
   await vi.waitFor(() => expect(shell.requests.at(-1)).toBeNull());
   shell.press("talk"); // delivered before the clear landed
   expect(voice()?.state?.utterance).toBeNull();
+  await vi.waitFor(() => expect(taken.elements()).toHaveLength(1));
   // A pointer click lands on the settings overlay's inert backdrop in this harness.
   const record = page.getByRole("button", { name: "Stop agent shortcut" }).element() as HTMLElement;
   record.focus();
   record.click();
   await expect.element(page.getByText("Press your shortcut. Esc cancels.")).toBeVisible();
   await userEvent.keyboard("{Alt>}{Shift>}x{/Shift}{/Alt}");
-  await expect.element(page.getByText("Taken by another app or shortcut.")).toBeVisible();
+  await vi.waitFor(() => expect(taken.elements()).toHaveLength(2));
   const recorded = { ...SHORTCUTS.voiceConversationShortcuts, stopAgent: chord("x") };
 
   app.router.history.back();
   await vi.waitFor(() => expect(shell.requests.at(-1)).toEqual(recorded));
+  await app.router.navigate({ to: "/settings/voice" });
+  await vi.waitFor(() => expect(taken.elements()).toHaveLength(2));
+  const clear = page.getByRole("button", { name: "Clear Stop agent shortcut" }).element();
+  (clear as HTMLElement).click(); // the inert backdrop takes pointer clicks, as above
+  await vi.waitFor(() => expect(taken.elements()).toHaveLength(1));
+  app.router.history.back();
+  await vi.waitFor(() => expect(shell.requests.at(-1)).toEqual({ ...recorded, stopAgent: null }));
   voice()!.end();
   await vi.waitFor(() => expect(shell.requests.at(-1)).toBeNull());
   expect(spokenSends()).toHaveLength(1);

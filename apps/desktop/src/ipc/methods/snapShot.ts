@@ -266,7 +266,10 @@ export const installVoiceShortcuts = Effect.fn("desktop.ipc.installVoiceShortcut
       result: Schema.Boolean,
       handler: Effect.fn("desktop.ipc.checkVoiceShortcut")(function* (chord, event) {
         yield* ensureTrustedSnapShotSender(event);
-        return DesktopSnapShot.probeGlobalShortcut(toElectronAccelerator(chord)).available;
+        const accelerator = toElectronAccelerator(chord);
+        return (
+          shortcuts.holds(accelerator) || DesktopSnapShot.probeGlobalShortcut(accelerator).available
+        );
       }),
     }),
   );

@@ -48,5 +48,7 @@ export function makeVoiceShortcuts() {
       };
     },
     release,
+    /** A probe would report this app's own chord taken, and its unregister would drop it. */
+    holds: (accelerator: string) => current?.registered.includes(accelerator) ?? false,
   };
 }

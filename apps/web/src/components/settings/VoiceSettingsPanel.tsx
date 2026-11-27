@@ -95,7 +95,6 @@ import {
 } from "../../speech/voiceConsent";
 import {
   updateClientSettings,
-  getClientSettings,
   useClientSettings,
   useUpdateEnvironmentSettings,
 } from "../../hooks/useSettings";
@@ -1902,16 +1901,29 @@ function VoiceShortcutRecorder(props: {
   const shortcuts = useClientSettings((settings) => settings.voiceConversationShortcuts);
   const [error, setError] = useState<string | null>(null);
   const chord = shortcuts[props.action];
-  const save = (next: SnapShotKeyChord | null) =>
+  const chordKey = JSON.stringify(chord);
+  const [taken, setTaken] = useState<string | null>(null); // the saved chord another app held
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the OS whether the saved chord is still free each time Settings shows it
+  useEffect(() => {
+    if (chord === null) return;
+    let live = true;
+    void desktopVoiceShortcuts()
+      ?.checkVoiceShortcut(chord)
+      .then(
+        (free) => {
+          if (live && !free) setTaken(JSON.stringify(chord));
+        },
+        () => undefined,
+      );
+    return () => {
+      live = false;
+    };
+  }, [chord]);
+  const save = (next: SnapShotKeyChord | null) => {
+    setError(null);
     void updateClientSettings({
       voiceConversationShortcuts: { ...shortcuts, [props.action]: next },
     });
-  const check = async (next: SnapShotKeyChord) => {
-    const free = await desktopVoiceShortcuts()
-      ?.checkVoiceShortcut(next)
-      .catch(() => false);
-    const still = sameChord(getClientSettings().voiceConversationShortcuts[props.action], next);
-    if (free === false && still) setError(gt("Taken by another app or shortcut."));
   };
   const recorder = useSnapShotShortcutRecorder({
     shortcut: chord,
@@ -1926,10 +1938,12 @@ function VoiceShortcutRecorder(props: {
       );
       if (other) return setError(gt("Another voice shortcut already uses this."));
       save(next);
-      void check(next);
     },
   });
-  const message = recorder.recording ? gt("Press your shortcut. Esc cancels.") : error;
+  const message = recorder.recording
+    ? gt("Press your shortcut. Esc cancels.")
+    : (error ??
+      (chord !== null && taken === chordKey ? gt("Taken by another app or shortcut.") : null));
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2">
