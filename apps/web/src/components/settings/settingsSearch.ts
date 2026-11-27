@@ -670,6 +670,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("read aloud speech synthesis tts reply captions test voice")],
   },
   {
+    id: "voice-elevenlabs",
+    title: msg("ElevenLabs voice"),
+    to: "/settings/voice",
+    searchTerms: [msg("eleven labs tts cloud voice api key character cap usage billing reply")],
+  },
+  {
     id: "voice-phonon",
     title: msg("Phonon local voice"),
     to: "/settings/voice",

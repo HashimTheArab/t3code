@@ -394,21 +394,10 @@ export function phononSpeechOutput(
     onFirstAudio?: () => void;
   },
 ): SpeechOutput {
-  const player = createPcmPlayer();
   return createFallbackSpeechOutput({
     rendered: createRenderedSpeechOutput({
       source: local.source,
-      player: {
-        ...player,
-        play: (open, playOptions) =>
-          player.play(open, {
-            ...playOptions,
-            onStart: (latencyMs) => {
-              options.onFirstAudio?.();
-              playOptions.onStart?.(latencyMs);
-            },
-          }),
-      },
+      player: createPcmPlayer(undefined, options.onFirstAudio),
       cue: device.cue,
     }),
     device,

@@ -58,6 +58,12 @@ export {
   type SpeechVoice,
 } from "./speech.ts";
 export {
+  createElevenLabsSource,
+  ElevenLabsSpeechError,
+  type ElevenLabsSpeechReason,
+  type Mp3Decoder,
+} from "./elevenLabs.ts";
+export {
   createThreadEventReducer,
   type PendingRequestKinds,
   requestAnnouncement,

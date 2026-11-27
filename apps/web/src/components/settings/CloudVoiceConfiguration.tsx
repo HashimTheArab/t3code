@@ -22,6 +22,7 @@ import {
   isSecretReference,
   type CloudSpeechModel,
   type CloudSpeechProvider,
+  type CloudVoiceKeyProvider,
   type SecretProviderId,
   type SettingsSecretValue,
   type VoiceTranscriptionDestination,
@@ -69,7 +70,7 @@ import { SecretInput } from "./SecretInput";
 import { SecretSourceSelect } from "./SecretSourceInput";
 
 // Per dialog instance, not an Atom.family: key presence must be read fresh each time it opens.
-function useCloudRead<A, E>(
+export function useCloudRead<A, E>(
   prepared: PreparedConnection | null,
   read: (prepared: PreparedConnection) => Effect.Effect<A, E, HttpClient.HttpClient>,
 ) {
@@ -156,44 +157,15 @@ function ModelPicker({
   );
 }
 
-export function CloudVoiceConfiguration({
-  environment,
-  provider,
-  active,
-  close,
-}: {
-  environment: Pick<EnvironmentPresentation, "environmentId" | "label" | "serverConfig">;
-  provider: CloudSpeechProvider;
-  active: boolean;
-  close: () => void;
-}) {
+/** A key or secret reference being typed for `provider`, and its field; the saved key is never shown. */
+export function useCloudKeyDraft(
+  environment: Pick<EnvironmentPresentation, "environmentId" | "serverConfig">,
+  provider: CloudVoiceKeyProvider,
+) {
   const gt = useGT();
   const messages = useMessages();
-  const id = environment.environmentId;
-  const name = CLOUD_SPEECH_LABELS[provider];
+  const canUseReferences = useEnvironmentScope(environment.environmentId, AuthProvidersManageScope);
   const company = CLOUD_SPEECH_PROVIDER_NAMES[provider];
-  const routed = provider === "openrouter";
-  const formId = useId();
-  const prepared = Option.getOrNull(usePreparedConnection(id));
-  const canUse = useEnvironmentScope(id, AuthOrchestrationOperateScope);
-  const canManage = useEnvironmentScope(id, AuthSettingsWriteScope);
-  const canUseReferences = useEnvironmentScope(id, AuthProvidersManageScope);
-  const [presence, refresh] = useCloudRead(canUse ? prepared : null, getCloudSpeechKeys);
-  const [models, refreshModels] = useCloudRead(
-    routed && canUse ? prepared : null,
-    getCloudSpeechModels,
-  );
-  const choice = useAudioChoice();
-  const grant = choice === "off" ? null : choice;
-  const currentModel =
-    active && grant?.destination.kind === "cloud" && grant.destination.provider === "openrouter"
-      ? grant.destination.model
-      : undefined;
-  const [remove, setRemove] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [model, setModel] = useState(currentModel ?? "");
-  const saved = AsyncResult.isSuccess(presence) ? presence.value?.[provider] : undefined;
   const existing = environment.serverConfig?.settings?.cloudSpeechCredentials?.[provider];
   const sources =
     canUseReferences &&
@@ -221,6 +193,111 @@ export function CloudVoiceConfiguration({
       reference?.provider === credential.provider &&
       reference.reference === credential.reference
     );
+  const field = (options: {
+    readonly label: string;
+    readonly hint: string; // shown while the draft is valid or empty
+    readonly saved: boolean;
+    readonly busy: boolean;
+    readonly autoFocus: boolean;
+    readonly onChange: () => void;
+  }) => (
+    <>
+      <Label htmlFor="voice-cloud-key">{options.label}</Label>
+      <div className="flex min-w-0 items-start gap-2">
+        {sources.length > 0 && (
+          <SecretSourceSelect
+            value={sourceId}
+            sources={sources}
+            label={gt("{company} API key", { company })}
+            disabled={options.busy}
+            onValueChange={(next) => {
+              setSourceId(next);
+              setDraft("");
+              options.onChange();
+            }}
+          />
+        )}
+        <div className="min-w-0 flex-1">
+          {sourceId !== null ? (
+            <Input
+              key={sourceId}
+              id="voice-cloud-key"
+              name="reference"
+              aria-label={gt("{company} API key reference", { company })}
+              autoFocus={options.autoFocus}
+              placeholder={source?.referencePlaceholder}
+              value={draft}
+              disabled={options.busy}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(event) => setDraft(event.target.value)}
+            />
+          ) : (
+            <SecretInput
+              id="voice-cloud-key"
+              name="key"
+              aria-label={gt("{company} API key", { company })}
+              autoFocus={options.autoFocus}
+              placeholder={gt("Enter API key")}
+              value={draft}
+              configured={options.saved}
+              disabled={options.busy}
+              maxLength={4096}
+              onChange={(event) => setDraft(event.target.value)}
+            />
+          )}
+        </div>
+      </div>
+      <p className="text-sm text-muted-foreground">
+        {draft.trim() && !credential
+          ? (source?.invalidReferenceMessage ??
+            gt("Enter an API key, not a URL or secret reference."))
+          : options.hint}
+      </p>
+    </>
+  );
+  return { draft, credential, keyChanged, clear: () => setDraft(""), field };
+}
+
+export function CloudVoiceConfiguration({
+  environment,
+  provider,
+  active,
+  close,
+}: {
+  environment: Pick<EnvironmentPresentation, "environmentId" | "label" | "serverConfig">;
+  provider: CloudSpeechProvider;
+  active: boolean;
+  close: () => void;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const id = environment.environmentId;
+  const name = CLOUD_SPEECH_LABELS[provider];
+  const company = CLOUD_SPEECH_PROVIDER_NAMES[provider];
+  const routed = provider === "openrouter";
+  const formId = useId();
+  const prepared = Option.getOrNull(usePreparedConnection(id));
+  const canUse = useEnvironmentScope(id, AuthOrchestrationOperateScope);
+  const canManage = useEnvironmentScope(id, AuthSettingsWriteScope);
+  const [presence, refresh] = useCloudRead(canUse ? prepared : null, getCloudSpeechKeys);
+  const [models, refreshModels] = useCloudRead(
+    routed && canUse ? prepared : null,
+    getCloudSpeechModels,
+  );
+  const choice = useAudioChoice();
+  const grant = choice === "off" ? null : choice;
+  const currentModel =
+    active && grant?.destination.kind === "cloud" && grant.destination.provider === "openrouter"
+      ? grant.destination.model
+      : undefined;
+  const [remove, setRemove] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [model, setModel] = useState(currentModel ?? "");
+  const saved = AsyncResult.isSuccess(presence) ? presence.value?.[provider] : undefined;
+  const key = useCloudKeyDraft(environment, provider);
+  const { draft, credential, keyChanged } = key;
   const connected = canUse && prepared !== null;
   // Fixed providers edit the key only when nothing is saved or the device already uses them.
   const editingKey = canManage && saved !== undefined && (routed || active || !saved);
@@ -262,70 +339,21 @@ export function CloudVoiceConfiguration({
     close();
   };
 
-  const keyField = (
-    <>
-      <Label htmlFor="voice-cloud-key">
-        {routed && saved ? gt("Replace API key") : gt("API key")}
-      </Label>
-      <div className="flex min-w-0 items-start gap-2">
-        {sources.length > 0 && (
-          <SecretSourceSelect
-            value={sourceId}
-            sources={sources}
-            label={gt("{company} API key", { company })}
-            disabled={busy}
-            onValueChange={(next) => {
-              setSourceId(next);
-              setDraft("");
-              setError("");
-            }}
-          />
-        )}
-        <div className="min-w-0 flex-1">
-          {sourceId !== null ? (
-            <Input
-              key={sourceId}
-              id="voice-cloud-key"
-              name="reference"
-              aria-label={gt("{company} API key reference", { company })}
-              autoFocus={!routed}
-              placeholder={source?.referencePlaceholder}
-              value={draft}
-              disabled={busy}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => setDraft(event.target.value)}
-            />
-          ) : (
-            <SecretInput
-              id="voice-cloud-key"
-              name="key"
-              aria-label={gt("{company} API key", { company })}
-              autoFocus={!routed}
-              placeholder={gt("Enter API key")}
-              value={draft}
-              configured={saved === true}
-              disabled={busy}
-              maxLength={4096}
-              onChange={(event) => setDraft(event.target.value)}
-            />
-          )}
-        </div>
-      </div>
-      <p className="text-sm text-muted-foreground">
-        {draft.trim() && !credential
-          ? (source?.invalidReferenceMessage ??
-            gt("Enter an API key, not a URL or secret reference."))
-          : active && !routed
-            ? gt("Updating the key keeps dictation enabled.")
-            : routed && saved
-              ? gt("Leave blank to keep the saved key.")
-              : gt("Anyone with dictation access to {environment} can bill this key.", {
-                  environment: environment.label,
-                })}
-      </p>
-    </>
-  );
+  const keyField = key.field({
+    label: routed && saved ? gt("Replace API key") : gt("API key"),
+    hint:
+      active && !routed
+        ? gt("Updating the key keeps dictation enabled.")
+        : routed && saved
+          ? gt("Leave blank to keep the saved key.")
+          : gt("Anyone with dictation access to {environment} can bill this key.", {
+              environment: environment.label,
+            }),
+    saved: saved === true,
+    busy,
+    autoFocus: !routed,
+    onChange: () => setError(""),
+  });
 
   return (
     <Dialog

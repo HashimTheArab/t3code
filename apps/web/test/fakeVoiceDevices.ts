@@ -1,7 +1,12 @@
 // The device side of a voice conversation, faked at the browser's own boundaries: the
-// microphone and audio graph (running the real capture worklet), the /ws/voice socket, the
-// environment's speech HTTP routes, system speech and the clock audio is stamped with.
-import type { SpeechStreamEvent, SpeechStreamText } from "@t3tools/contracts";
+// microphone and audio graph (running the real capture worklet and playing rendered speech),
+// the /ws/voice and /ws/voice/session sockets, the environment's speech HTTP routes, system
+// speech and the clock audio is stamped with.
+import type {
+  ElevenLabsStreamEvent,
+  SpeechStreamEvent,
+  SpeechStreamText,
+} from "@t3tools/contracts";
 import { vi } from "vite-plus/test";
 
 import { voiceClock } from "../src/speech/useVoiceConversation";
@@ -47,6 +52,21 @@ const noise = (i: number) => {
 };
 const LEVEL = { silence: 0.001, speech: 0.3 };
 
+/** A rendered buffer scheduled on the page's output. */
+export interface PlayedNode {
+  readonly at: number;
+  readonly duration: number; // seconds
+  stopped: boolean; // cut before it ended
+  ended: boolean;
+}
+
+// The page primes one output context and keeps it across tests, so its clock and nodes are
+// read through the current install.
+const output = {
+  time: () => ORIGIN_FRAME / RATE,
+  nodes: [] as Array<PlayedNode & { end(): void }>,
+};
+
 export interface FakeVoiceSocket {
   readonly url: string;
   closed: boolean;
@@ -56,7 +76,12 @@ export interface FakeVoiceSocket {
   preview: SpeechStreamText | null;
   /** The server accepts the stream with endpointing. */
   ready(): void;
-  receive(event: SpeechStreamEvent): void;
+  open(): void;
+  receive(event: SpeechStreamEvent | ElevenLabsStreamEvent): void;
+  /** A binary frame from the server, such as relayed mp3. */
+  binary(bytes: Uint8Array): void;
+  /** The server closes the socket. */
+  close(): void;
 }
 
 export interface SpokenSegment {
@@ -91,6 +116,9 @@ export function installVoiceDevices() {
   let captured = 0;
   let processor: Processor | null = null;
   const sockets: FakeVoiceSocket[] = [];
+  const relays: FakeVoiceSocket[] = []; // /ws/voice/session
+  let heldTicket: Promise<void> | null = null;
+  const tickets = { requested: 0, served: 0 };
   const spoken: SpokenSegment[] = [];
   const uploads: Array<{ respond(text: string): void }> = [];
   const stopTrack = vi.fn();
@@ -101,18 +129,46 @@ export function installVoiceDevices() {
   resources.defer(() => {
     voiceClock.now = realClock;
   });
+  output.time = () => graphTime;
+  output.nodes = [];
   resources.use(
     stubGlobal(
       "AudioContext",
       class {
         readonly sampleRate = RATE;
+        readonly state = "running";
+        readonly outputLatency = 0;
         get currentTime() {
-          return graphTime;
+          return output.time();
         }
         readonly audioWorklet = { addModule: async () => {} };
         readonly destination = {};
         createMediaStreamSource() {
           return { connect() {} };
+        }
+        createGain() {
+          return { gain: { value: 1, setTargetAtTime() {} }, connect() {} };
+        }
+        createBuffer(_channels: number, length: number, rate: number) {
+          const data = new Float32Array(length);
+          return { duration: length / rate, getChannelData: () => data };
+        }
+        createBufferSource() {
+          let node: (typeof output.nodes)[number] | null = null;
+          const source = {
+            buffer: null as { readonly duration: number } | null,
+            onended: null as (() => void) | null,
+            connect() {},
+            start(at: number) {
+              const duration = source.buffer!.duration;
+              node = { at, duration, stopped: false, ended: false, end: () => source.onended?.() };
+              output.nodes.push(node);
+            },
+            stop() {
+              if (node && !node.ended) node.stopped = true;
+            },
+          };
+          return source;
         }
         resume = async () => {};
         close = async () => {};
@@ -153,7 +209,7 @@ export function installVoiceDevices() {
         preview: SpeechStreamText | null = null;
         constructor(readonly url: string) {
           super();
-          sockets.push(this);
+          (url.includes("/ws/voice/session") ? relays : sockets).push(this);
         }
         private revision = 0;
         send(data: string | Uint8Array) {
@@ -170,11 +226,17 @@ export function installVoiceDevices() {
           this.dispatchEvent(new Event("close"));
         }
         ready() {
-          this.dispatchEvent(new Event("open"));
+          this.open();
           this.receive({ type: "ready", endpointing: true });
         }
-        receive(event: SpeechStreamEvent) {
+        open() {
+          this.dispatchEvent(new Event("open"));
+        }
+        receive(event: SpeechStreamEvent | ElevenLabsStreamEvent) {
           this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+        }
+        binary(bytes: Uint8Array) {
+          this.dispatchEvent(new MessageEvent("message", { data: bytes.slice().buffer }));
         }
       },
     ),
@@ -190,6 +252,9 @@ export function installVoiceDevices() {
         return promise;
       }
       if (url.includes("/api/auth/websocket-ticket")) {
+        tickets.requested += 1;
+        await heldTicket;
+        tickets.served += 1;
         return Response.json({ ticket: "media-ticket", expiresAt: "2030-01-01T00:00:00.000Z" });
       }
       return environmentFetch(input, init);
@@ -235,6 +300,21 @@ export function installVoiceDevices() {
 
   return {
     sockets,
+    relays,
+    /** Rendered buffers the page scheduled, in order. */
+    get played(): ReadonlyArray<PlayedNode> {
+      return output.nodes;
+    },
+    tickets,
+    /** Media tickets wait until `release`. */
+    holdTickets() {
+      const held = Promise.withResolvers<void>();
+      heldTicket = held.promise;
+      return () => {
+        heldTicket = null;
+        held.resolve();
+      };
+    },
     /** Held recordings, uploaded once each; `respond` is the environment's transcript. */
     uploads,
     spoken,
@@ -253,6 +333,11 @@ export function installVoiceDevices() {
         processor?.process([[samples]]);
         captured += length;
         graphTime += length / RATE;
+        for (const node of output.nodes) {
+          if (node.stopped || node.ended || node.at + node.duration > graphTime) continue;
+          node.ended = true;
+          node.end();
+        }
       }
     },
     [Symbol.dispose]: () => resources.dispose(),

@@ -3,10 +3,11 @@ import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { CloudSpeechError, SPEECH_STREAM_PATH } from "@t3tools/contracts";
+import { CloudSpeechError, ElevenLabsError, SPEECH_STREAM_PATH } from "@t3tools/contracts";
 import type {
   CloudSpeechModelId,
   CloudSpeechProvider,
+  CloudVoiceKeyProvider,
   EnvironmentSpeechModelDownload,
   SettingsSecretValue,
   SpeechAcceleration,
@@ -27,6 +28,7 @@ import { VoiceTranscriptionError } from "./transcription.ts";
 
 const INFERENCE_OR_DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 const isCloudSpeechError = Schema.is(CloudSpeechError);
+const isElevenLabsError = Schema.is(ElevenLabsError);
 type EnvironmentApiClient<G extends "voice" | "auth"> = Effect.Success<
   ReturnType<typeof makeEnvironmentHttpApiGroupClient<G>>
 >;
@@ -111,7 +113,7 @@ export const requireCloudSpeechKey = (
 
 export const setCloudSpeechKey = (
   prepared: PreparedConnection,
-  provider: CloudSpeechProvider,
+  provider: CloudVoiceKeyProvider,
   key: SettingsSecretValue | null,
 ) =>
   request({
@@ -162,7 +164,43 @@ export const transcribeCloudPcm = (
   );
 };
 
-export const getEnvironmentSpeechStreamUrl = (prepared: PreparedConnection) => {
+/** Fails with the server's `ElevenLabsError` itself, so its reason can be shown. */
+const elevenLabsReason = <A, E extends { readonly _tag: string; readonly cause?: unknown }, R>(
+  effect: Effect.Effect<A, E, R>,
+) =>
+  Effect.mapError(effect, (error) =>
+    error._tag === "RemoteEnvironmentAuthFetchError" && isElevenLabsError(error.cause)
+      ? error.cause
+      : error,
+  );
+
+export const getElevenLabsVoices = (prepared: PreparedConnection) =>
+  elevenLabsReason(
+    request({
+      group: "voice",
+      prepared,
+      method: "GET",
+      path: (urls) => urls.elevenLabsVoices(),
+      run: ({ client, headers }) => client.elevenLabsVoices({ headers }),
+    }),
+  );
+
+export const getElevenLabsUsage = (prepared: PreparedConnection) =>
+  elevenLabsReason(
+    request({
+      group: "voice",
+      prepared,
+      method: "GET",
+      path: (urls) => urls.elevenLabsUsage(),
+      run: ({ client, headers }) => client.elevenLabsUsage({ headers }),
+    }),
+  );
+
+/** A media ticket's URL for `path`: speech recognition, or the ElevenLabs relay. */
+export const getEnvironmentSpeechStreamUrl = (
+  prepared: PreparedConnection,
+  path: string = SPEECH_STREAM_PATH,
+) => {
   let endpoint = prepared.httpBaseUrl;
   return request({
     group: "auth",
@@ -175,7 +213,7 @@ export const getEnvironmentSpeechStreamUrl = (prepared: PreparedConnection) => {
     run: ({ client, headers }) => client.webSocketTicketFor({ headers, params: { use: "media" } }),
   }).pipe(
     Effect.map(({ ticket }) => {
-      const url = new URL(SPEECH_STREAM_PATH, endpoint);
+      const url = new URL(path, endpoint);
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
       url.searchParams.set("wsTicket", Redacted.value(ticket));
       return url.toString();

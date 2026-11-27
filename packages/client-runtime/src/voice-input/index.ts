@@ -18,6 +18,8 @@ export {
   getEnvironmentSpeechModels,
   getCloudSpeechKeys,
   getCloudSpeechModels,
+  getElevenLabsUsage,
+  getElevenLabsVoices,
   requireCloudSpeechKey,
   setCloudSpeechKey,
   transcribeCloudPcm,

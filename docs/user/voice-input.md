@@ -147,6 +147,23 @@ here over the last 20 turns.
   chosen, English replies use it. Other languages, a device that cannot keep up (**Retry**
   measures again), or a failure switch replies to a device voice, and the strip says why.
   Pages served over plain http on a LAN cannot keep the copy, so the row is hidden there.
+- **ElevenLabs** reads replies with a voice from your ElevenLabs account. Pick one environment
+  at the top of Settings, then choose **Set up…** in its row: enter the API key (it is saved on
+  that environment and never shown again), pick a voice and choose **Use ElevenLabs**. The
+  environment sends the text read aloud from replies to ElevenLabs, which sees the environment's
+  network address, not this device's; your own words are not sent. Anyone who can use voice on
+  that environment can bill the key. **Monthly character cap** limits what the environment sends
+  each calendar month (UTC), and **Manage…** shows the characters used so far. If the key is missing
+  or refused, the account is out of quota, the cap is reached, or ElevenLabs cannot be reached,
+  replies fall back to Phonon, then a device voice, for the rest of that conversation, and the
+  strip says why. **Test voice** in the **Voice** row says how many characters it uses before you
+  play it. A new voice applies from the next conversation; **Stop using ElevenLabs** stops it at
+  once.
+- **Usage unavailable** means the environment cannot read its count, so it sends nothing to
+  ElevenLabs. The count lives in `elevenlabs-usage.json` in the environment's state folder. To
+  recover, restore that file with this month's count from your ElevenLabs usage page, or set the
+  cap to 0 until you can. Deleting the file alone starts the month from zero and reopens the whole
+  allowance.
 - Speech never stops the agent and never answers an approval or question. Use the
   composer's Stop button, and answer requests on screen: the strip says **Answer on
   screen** and listens again once you have.
@@ -165,7 +182,7 @@ Audio leaves the device only for transcription, to your chosen destination, one
 utterance at a time. With a cloud destination, the first conversation after you choose
 it says so before the microphone opens: hands-free sends everything it hears as speech,
 nearby voices included, and each utterance is billed. Answers are read on this device,
-Phonon included; no text goes to a speech service.
+Phonon included, unless you set up ElevenLabs, which receives the text it reads.
 
 ### Direct relay or a front model
 
@@ -207,7 +224,8 @@ first words; the "done" cue plays only when nothing is read aloud, as under **Ca
 front model shows how fast it reached its first words on this device; **Recommended** marks
 the fastest one you allowed once it answers within 0.9 seconds, and direct relay until then.
 
-The voices cost nothing: installed device voices and Phonon both run on this device.
+Installed device voices and Phonon run on this device and cost nothing; ElevenLabs bills your
+ElevenLabs account per character.
 
 ## Improve recognition
 

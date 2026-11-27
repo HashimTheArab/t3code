@@ -28,7 +28,7 @@ import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
 import { containsSecretReference, SettingsSecretValue } from "./settingsSecretValue.ts";
 import { EnvironmentMachineKind, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
 import { KeybindingShortcut } from "./keybindings.ts";
-import { FrontModelRuntimeSelection } from "./speech.ts";
+import { ElevenLabsVoiceId, FrontModelRuntimeSelection } from "./speech.ts";
 import {
   CustomModelSetting,
   DEFAULT_TEXT_GENERATION_MODEL,
@@ -407,6 +407,10 @@ export const VoiceConversationShortcuts = Schema.Record(
 );
 export type VoiceConversationShortcuts = typeof VoiceConversationShortcuts.Type;
 
+/** `name` labels the choice in Settings without asking ElevenLabs. */
+export const ElevenLabsChoice = Schema.Struct({ voiceId: ElevenLabsVoiceId, name: Schema.String });
+export type ElevenLabsChoice = typeof ElevenLabsChoice.Type;
+
 export const VoiceMicrophoneEntry = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("default") }),
   Schema.Struct({ kind: Schema.Literal("device"), deviceId: Schema.String, label: Schema.String }),
@@ -621,6 +625,10 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   // Per environment id; a missing entry is direct relay.
   voiceFrontModels: Schema.Record(Schema.String, FrontModelRuntimeSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  // Per environment id: the voice this device chose after the ElevenLabs disclosure there.
+  voiceElevenLabs: Schema.Record(Schema.String, ElevenLabsChoice).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
   speechLanguage: SpeechLanguage.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
@@ -2237,6 +2245,7 @@ export const ClientSettingsPatch = Schema.Struct({
   voiceConversationRate: Schema.optionalKey(VoiceConversationRate),
   voiceConversationShortcuts: Schema.optionalKey(VoiceConversationShortcuts),
   voiceFrontModels: Schema.optionalKey(Schema.Record(Schema.String, FrontModelRuntimeSelection)),
+  voiceElevenLabs: Schema.optionalKey(Schema.Record(Schema.String, ElevenLabsChoice)),
   speechLanguage: Schema.optionalKey(SpeechLanguage),
   speechTranslateToEnglish: Schema.optionalKey(Schema.Boolean),
   speechCustomWords: Schema.optionalKey(SpeechCustomWords),

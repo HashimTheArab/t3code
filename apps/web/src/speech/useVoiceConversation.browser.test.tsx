@@ -75,6 +75,7 @@ import { render, stubGlobal } from "../../test/render";
 import { devVoiceConversation, useVoiceConversationActive } from "./useVoiceConversation";
 import { chooseAudioDestination } from "./voiceConsent";
 import { PHONON_VOICE } from "@t3tools/shared/speech";
+import mp3Url from "../../test/fixtures/elevenlabs-440hz.mp3?url";
 import { phonon } from "./phononVoice";
 
 // The socket and the devices are the only fake layers; see test/appScenarios.renders.tsx.
@@ -181,6 +182,10 @@ const THREADS = {
   relay: threadWithHistory("relay", 1),
   rewrite: threadWithHistory("rewrite", 1),
   consent: threadWithHistory("consent", 1),
+  elevenLabs: threadWithHistory("elevenlabs", 1),
+  elevenLabsFallback: threadWithHistory("elevenlabs-fallback", 1),
+  elevenLabsRevoke: threadWithHistory("elevenlabs-revoke", 1),
+  elevenLabsEnd: threadWithHistory("elevenlabs-end", 1),
 } satisfies Record<string, FakeThread>;
 
 /** A run that starts, answers and completes, as its events. */
@@ -1006,6 +1011,148 @@ it("an English conversation whose Phonon copy fails to load says why and replies
     expect(app.devices.spoken.map((segment) => segment.text)).toContain("All tests pass."),
   );
   expect(workers).toEqual([]); // the copy is checked before any worker starts
+});
+
+// ElevenLabs as the environment relays it: the real mp3 decoder plays the fixture's frames.
+const MP3 = new Uint8Array(await (await fetch(mp3Url)).arrayBuffer());
+const ELEVENLABS = { capabilities: { elevenLabsVoice: true } };
+const ELEVENLABS_ON = {
+  speechLanguage: "en",
+  voiceElevenLabs: { [ENVIRONMENT_ID]: { voiceId: "voice1", name: "Rachel" } },
+};
+const relay = async (devices: VoiceDevices, index: number) => {
+  await vi.waitFor(() => expect(devices.relays).toHaveLength(index + 1));
+  return devices.relays[index]!;
+};
+const answer = async (thread: FakeThread, key: string, ordinal: number, text: string) => {
+  for (const event of answeredRun(thread, key, ordinal, text))
+    await emitThreadEvent(thread.id, event);
+};
+const heardText = (devices: VoiceDevices) => devices.spoken.map((segment) => segment.text);
+// Every buffer decoded from one fixture segment is scheduled: about 0.37 s of audio.
+const allScheduled = async (devices: VoiceDevices, from: number) =>
+  vi.waitFor(() =>
+    expect(
+      devices.played.slice(from).reduce((sum, node) => sum + node.duration, 0),
+    ).toBeGreaterThan(0.35),
+  );
+
+it("ElevenLabs reads an answer's lead in the page; Stop audio over buffered audio, a barge-in and Stop using ElevenLabs close its socket", async () => {
+  const thread = THREADS.elevenLabs;
+  await using app = await openApp(thread, ELEVENLABS, ELEVENLABS_ON);
+  await startListening(app.devices);
+  app.devices.play(100, "silence"); // capture's first frames, so a hold can start
+
+  await answer(thread, "one", 2, "All tests pass.");
+  const first = await relay(app.devices, 0);
+  expect(first.url).toContain("/ws/voice/session?wsTicket=media-ticket");
+  first.open();
+  expect(first.commands).toEqual([
+    { type: "start", voiceId: "voice1" },
+    { type: "segment", text: "All tests pass." },
+  ]);
+  first.receive({ type: "ready" });
+  first.binary(MP3);
+  first.receive({ type: "segment-end" });
+  await allScheduled(app.devices, 0);
+  voice()!.audio.stop(); // its audio is still playing after segment-end
+  expect(app.devices.played.every((node) => node.stopped)).toBe(true);
+  await vi.waitFor(() => expect(first.closed).toBe(true));
+
+  const cut = app.devices.played.length;
+  await answer(thread, "two", 3, "Second answer.");
+  const second = await relay(app.devices, 1);
+  second.open();
+  second.receive({ type: "ready" });
+  second.binary(MP3.subarray(0, 3_000));
+  await vi.waitFor(() => expect(app.devices.played.length).toBeGreaterThan(cut));
+  expect(voice()!.hold.start()).toBe(true); // talking over it
+  expect(app.devices.played.every((node) => node.stopped)).toBe(true);
+  await vi.waitFor(() => expect(second.closed).toBe(true));
+  voice()!.hold.cancel();
+
+  const before = app.devices.played.length;
+  await answer(thread, "three", 4, "Third answer.");
+  const third = await relay(app.devices, 2);
+  third.open();
+  third.binary(MP3);
+  third.receive({ type: "segment-end" });
+  await allScheduled(app.devices, before);
+  app.devices.play(1_000, "silence"); // it plays to the end
+  await vi.waitFor(() => expect(voice()?.state?.speech.speaking).toBe(false));
+  expect(third.closed).toBe(false);
+  // Stop using ElevenLabs closes the idle socket at once; choosing it again waits for the next
+  // conversation.
+  await updateClientSettings({ voiceElevenLabs: {} });
+  expect(third.closed).toBe(true);
+  await updateClientSettings(ELEVENLABS_ON);
+  await answer(thread, "four", 5, "Fourth answer.");
+  await vi.waitFor(() => expect(heardText(app.devices)).toEqual(["Fourth answer."]));
+  expect(app.devices.relays).toHaveLength(3);
+});
+
+it("End, as a replacing conversation does, closes the socket ElevenLabs keeps between segments", async () => {
+  const thread = THREADS.elevenLabsEnd;
+  await using app = await openApp(thread, ELEVENLABS, ELEVENLABS_ON);
+  await startListening(app.devices);
+  await answer(thread, "idle", 2, "Idle after this.");
+  const socket = await relay(app.devices, 0);
+  socket.open();
+  socket.binary(MP3);
+  socket.receive({ type: "segment-end" });
+  await allScheduled(app.devices, 0);
+  app.devices.play(1_000, "silence");
+  await vi.waitFor(() => expect(voice()?.state?.speech.speaking).toBe(false));
+  expect(socket.closed).toBe(false);
+  voice()!.end();
+  await vi.waitFor(() => expect(socket.closed).toBe(true));
+});
+
+it("ElevenLabs refusals fall back with the reason: the cap to the device voice, and quota past a Phonon that failed", async () => {
+  const thread = THREADS.elevenLabsFallback;
+  await using app = await openApp(thread, ELEVENLABS, ELEVENLABS_ON);
+  await startListening(app.devices);
+  await answer(thread, "cap", 2, "Over the cap.");
+  const capped = await relay(app.devices, 0);
+  capped.open();
+  capped.receive({ type: "error", reason: "cap-reached" });
+  capped.close();
+  await vi.waitFor(() => expect(heardText(app.devices)).toContain("Over the cap."));
+  expect(voice()?.voiceNotice).toBe(
+    "This month's ElevenLabs character cap on Render scenarios is reached. Replies use a device voice.",
+  );
+  voice()!.end();
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+
+  // The next conversation tries ElevenLabs again; Phonon's own failure waits until it falls.
+  using resources = new DisposableStack();
+  await storePhonon(resources);
+  await startListening(app.devices);
+  await answer(thread, "quota", 3, "Out of quota.");
+  const spent = await relay(app.devices, 1);
+  expect(voice()?.voiceNotice).toBeNull();
+  spent.open();
+  spent.receive({ type: "error", reason: "quota" });
+  spent.close();
+  await vi.waitFor(() => expect(heardText(app.devices)).toContain("Out of quota."));
+  expect(voice()?.voiceNotice).toBe(
+    "The ElevenLabs account is out of quota. The Phonon copy on this device is damaged, so replies use a device voice. Download it again in Settings.",
+  );
+});
+
+it("Stop using ElevenLabs while its ticket mints sends no text, and the device voice reads the answer", async () => {
+  const thread = THREADS.elevenLabsRevoke;
+  await using app = await openApp(thread, ELEVENLABS, ELEVENLABS_ON);
+  await startListening(app.devices);
+  const release = app.devices.holdTickets();
+  await answer(thread, "held", 2, "Held answer.");
+  await vi.waitFor(() => expect(app.devices.tickets.requested).toBe(1));
+  await updateClientSettings({ voiceElevenLabs: {} });
+  await vi.waitFor(() => expect(heardText(app.devices)).toContain("Held answer."));
+  release();
+  await vi.waitFor(() => expect(app.devices.tickets.served).toBe(1));
+  expect(app.devices.relays).toEqual([]);
+  expect(voice()?.voiceNotice).toBeNull();
 });
 
 // The voice session RPC as the server answers it; a test emits each session's events.

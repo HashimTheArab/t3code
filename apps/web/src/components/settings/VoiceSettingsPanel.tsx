@@ -94,12 +94,14 @@ import {
   useCleanupGrant,
 } from "../../speech/voiceConsent";
 import {
+  getClientSettings,
   updateClientSettings,
   useClientSettings,
   useUpdateEnvironmentSettings,
 } from "../../hooks/useSettings";
 import { runEnvironmentSpeech } from "../../speech/runEnvironmentSpeech";
 import { createDeviceSpeechOutput, subscribeInstalledVoices } from "../../speech/deviceSpeech";
+import { elevenLabsFallbackReason, elevenLabsSpeechOutput } from "../../speech/elevenLabsVoice";
 import {
   clearPhononSlowVerdict,
   phonon,
@@ -191,6 +193,7 @@ import { toastManager } from "../ui/toast";
 import { MicrophoneOrderList } from "./MicrophoneOrderList";
 import { MicrophoneTest } from "./MicrophoneTest";
 import { CloudVoiceConfiguration } from "./CloudVoiceConfiguration";
+import { ElevenLabsRow } from "./ElevenLabsVoiceSettings";
 import { ModelBenchmarks, orderSpeechLanguages } from "./SpeechModelComparison";
 import { languageLabel, SpeechLanguageSelect } from "./SpeechLanguageSelect";
 import { filterSpeechModels, type SpeechModelSort } from "./speechModelBrowser";
@@ -1644,6 +1647,7 @@ function PhononRow(props: {
 const PHONON_SAMPLE = "This is how replies will sound.";
 
 const FRONT_MODEL_OFF = "off";
+const EMPTY_ENVIRONMENT_IDS: readonly EnvironmentId[] = [];
 const ENGINE_BUILT_IN = "built-in";
 const seconds = (ms: number) => (ms / 1000).toFixed(1);
 
@@ -2007,6 +2011,8 @@ function ConversationSettings(props: {
   readonly destination: ReturnType<typeof useVoiceTranscriptionDestination>;
   /** Whose runtimes the front model row offers. */
   readonly frontModelSource: EnvironmentId | null;
+  /** The Settings scope's environments; ElevenLabs is set up for exactly one. */
+  readonly scopeEnvironmentIds: readonly EnvironmentId[];
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -2062,6 +2068,15 @@ function ConversationSettings(props: {
   }, [conversationActive, testing]);
   const chosen = settings.voiceConversationVoice;
   const captionsOnly = chosen === VOICE_CONVERSATION_CAPTIONS_ONLY;
+  const elevenLabsTarget =
+    props.scopeEnvironmentIds.length === 1 ? props.scopeEnvironmentIds[0]! : null;
+  const elevenLabsEnvironment = useEnvironment(elevenLabsTarget);
+  // What a conversation on the target speaks with: Test voice and the pipeline say the same.
+  const elevenLabs =
+    elevenLabsTarget !== null &&
+    elevenLabsEnvironment?.serverConfig?.environment.capabilities.elevenLabsVoice === true
+      ? (settings.voiceElevenLabs[elevenLabsTarget] ?? null)
+      : null;
   const automaticLabel = phononReady
     ? gt("Automatic (Phonon)", {
         $context: "voice choice: Phonon for English, else the best installed voice",
@@ -2076,6 +2091,15 @@ function ConversationSettings(props: {
         ? gt("Captions only")
         : (voices.find((voice) => voice.voiceURI === chosen)?.name ??
           gt("Unavailable voice: the automatic one is used"));
+  const elevenLabsLeaves =
+    elevenLabs === null || captionsOnly
+      ? null
+      : gt("The text read aloud from replies, from {environment} to ElevenLabs.", {
+          environment: elevenLabsEnvironment?.label ?? "",
+        });
+  const testsPhonon =
+    phononReady && chosen === VOICE_CONVERSATION_AUTOMATIC && phononSpeaks(agentVoice());
+  const testSample = testsPhonon ? PHONON_SAMPLE : gt("This is how replies will sound.");
   const testVoice = () => {
     const controller = new AbortController();
     unlockNotificationAudio(); // in the click: the page player needs a running context
@@ -2084,8 +2108,7 @@ function ConversationSettings(props: {
     const { rate, ...voice } = agentVoice();
     const device = createDeviceSpeechOutput();
     let output: SpeechOutput = device;
-    let sample = gt("This is how replies will sound.");
-    if (phononReady && chosen === VOICE_CONVERSATION_AUTOMATIC && phononSpeaks(voice)) {
+    if (testsPhonon) {
       output = phononSpeechOutput(phonon.open(), device, {
         renders: () => true,
         onFallback: (error) => {
@@ -2093,15 +2116,29 @@ function ConversationSettings(props: {
             setTestNotice(phononFallbackReason(error) ?? phononFallbackReason(null));
         },
       });
-      sample = PHONON_SAMPLE;
+    }
+    if (elevenLabs !== null && elevenLabsTarget !== null) {
+      output = elevenLabsSpeechOutput({
+        environmentId: elevenLabsTarget,
+        choice: elevenLabs,
+        device: output,
+        allowed: () => getClientSettings().voiceElevenLabs[elevenLabsTarget] !== undefined,
+        onFallback: (error) => {
+          if (!controller.signal.aborted)
+            setTestNotice(elevenLabsFallbackReason(error, elevenLabsTarget));
+        },
+      });
     }
     void output
-      .speak(sample, { voice, rate, signal: controller.signal })
+      .speak(testSample, { voice: { ...voice, reply: true }, rate, signal: controller.signal })
       .catch((error: unknown) => {
         if (!controller.signal.aborted)
           toastManager.add({ type: "error", title: thrownErrorMessage(error) });
       })
-      .finally(() => setTesting((current) => (current === controller ? null : current)));
+      .finally(() => {
+        output.close?.();
+        setTesting((current) => (current === controller ? null : current));
+      });
   };
   return (
     <SettingsSection id="voice-conversations" title={gt("Conversations")}>
@@ -2216,7 +2253,19 @@ function ConversationSettings(props: {
             gt("Replies show as captions only.")
           ) : (
             <span className="flex flex-col gap-0.5">
-              <PipelineFacts runs={gt("this device")} leaves={null} />
+              {elevenLabs === null ? (
+                <PipelineFacts runs={gt("this device")} leaves={null} />
+              ) : (
+                <>
+                  <PipelineFacts runs="ElevenLabs" leaves={elevenLabsLeaves} />
+                  <span>
+                    {gt(
+                      "Test voice uses {count, plural, one {{count} ElevenLabs character} other {{count} ElevenLabs characters}}.",
+                      { count: Array.from(testSample).length },
+                    )}
+                  </span>
+                </>
+              )}
               {testNotice === null ? null : <span data-voice-test-notice="true">{testNotice}</span>}
             </span>
           )
@@ -2285,6 +2334,10 @@ function ConversationSettings(props: {
           </div>
         }
       />
+      <ElevenLabsRow
+        environmentId={elevenLabsTarget}
+        several={props.scopeEnvironmentIds.length > 1}
+      />
       {runnable ? (
         <PhononRow
           environmentId={props.phononSource}
@@ -2296,9 +2349,13 @@ function ConversationSettings(props: {
         {...setting("voice-conversation-rate")}
         title={gt("Speaking rate")}
         description={
-          phononReady
-            ? gt("How fast device voices read replies aloud. Phonon keeps its own pace.")
-            : gt("How fast replies are read aloud.")
+          elevenLabs !== null
+            ? gt(
+                "How fast device voices read replies aloud. ElevenLabs and Phonon keep their own pace.",
+              )
+            : phononReady
+              ? gt("How fast device voices read replies aloud. Phonon keeps its own pace.")
+              : gt("How fast replies are read aloud.")
         }
         control={
           <Select
@@ -2344,6 +2401,7 @@ function ConversationSettings(props: {
         >
           <li>{gt("What you say, as a message to the thread's agent, as typing does.")}</li>
           {speechPlace?.leaves == null ? null : <li>{speechPlace.leaves}</li>}
+          {elevenLabsLeaves === null ? null : <li>{elevenLabsLeaves}</li>}
           {chosenRuntime?.destination == null ? null : (
             <li>
               {gt("What you say and a short summary of this thread go to {destination}.", {
@@ -2556,6 +2614,7 @@ export function VoiceSettingsPanel() {
           primaryEnvironmentId ??
           destination.environmentId
         }
+        scopeEnvironmentIds={settingsScope?.scope.environmentIds ?? EMPTY_ENVIRONMENT_IDS}
       />
 
       <SettingsSection id="voice-transcription" title={gt("Transcription")}>
