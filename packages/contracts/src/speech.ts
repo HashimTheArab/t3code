@@ -545,6 +545,12 @@ export const FrontModelRuntimeSelection = Schema.Union([
 ]);
 export type FrontModelRuntimeSelection = typeof FrontModelRuntimeSelection.Type;
 
+/** Where a provider instance's own front model sends the user's words, by driver kind. */
+export const FRONT_MODEL_SUBSCRIPTION_ORIGINS = {
+  claudeAgent: "https://api.anthropic.com",
+  codex: "https://chatgpt.com",
+} as const;
+
 /** Why a front model cannot run: refused at start, or lost mid-session. */
 export const FrontModelUnavailable = Schema.Literals([
   "not-configured",

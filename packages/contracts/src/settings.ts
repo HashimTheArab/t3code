@@ -28,6 +28,7 @@ import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
 import { containsSecretReference, SettingsSecretValue } from "./settingsSecretValue.ts";
 import { EnvironmentMachineKind, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
 import { KeybindingShortcut } from "./keybindings.ts";
+import { FrontModelRuntimeSelection } from "./speech.ts";
 import {
   CustomModelSetting,
   DEFAULT_TEXT_GENERATION_MODEL,
@@ -603,6 +604,10 @@ export const ClientSettingsSchema = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(VOICE_CONVERSATION_AUTOMATIC)),
   ),
   voiceConversationRate: VoiceConversationRate.pipe(Schema.withDecodingDefault(Effect.succeed(1))),
+  // Per environment id; a missing entry is direct relay.
+  voiceFrontModels: Schema.Record(Schema.String, FrontModelRuntimeSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   speechLanguage: SpeechLanguage.pipe(Schema.withDecodingDefault(Effect.succeed("auto"))),
   speechTranslateToEnglish: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   speechCustomWords: SpeechCustomWords.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
@@ -2203,6 +2208,7 @@ export const ClientSettingsPatch = Schema.Struct({
   voiceConversationListen: Schema.optionalKey(VoiceConversationListen),
   voiceConversationVoice: Schema.optionalKey(Schema.String),
   voiceConversationRate: Schema.optionalKey(VoiceConversationRate),
+  voiceFrontModels: Schema.optionalKey(Schema.Record(Schema.String, FrontModelRuntimeSelection)),
   speechLanguage: Schema.optionalKey(SpeechLanguage),
   speechTranslateToEnglish: Schema.optionalKey(Schema.Boolean),
   speechCustomWords: Schema.optionalKey(SpeechCustomWords),

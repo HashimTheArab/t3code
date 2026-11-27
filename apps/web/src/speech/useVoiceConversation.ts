@@ -1,7 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { RpcSession } from "@t3tools/client-runtime/rpc";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
-import { environmentConnectionAtom, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import {
+  environmentConnectionAtom,
+  runAtomCommand,
+  runInEnvironmentGuarded,
+} from "@t3tools/client-runtime/state/runtime";
 import { resolveActiveThreadRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
@@ -10,6 +14,7 @@ import {
   type ConversationState,
   type ConversationSuspension,
   type ConversationThreadView,
+  createSessionEngine,
   createSpokenSendLedger,
   createThreadEventReducer,
   type SpeechOutput,
@@ -30,10 +35,12 @@ import {
   CLOUD_SPEECH_LABELS,
   CommandId,
   type EnvironmentId,
+  type FrontModelRuntimeSelection,
   type ScopedThreadRef,
   type SpeechTranscriptionOptions,
   VOICE_CONVERSATION_AUTOMATIC,
   VOICE_CONVERSATION_CAPTIONS_ONLY,
+  VOICE_ENGINE_CASCADE,
   type VoiceConversationListen,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -56,6 +63,7 @@ import { readEnvironmentScope } from "../state/session";
 import {
   childThreadApprovalsAtom,
   environmentThreadDetails,
+  environmentThreadShells,
   threadEnvironment,
 } from "../state/threads";
 import { chooseRecordingMicrophone } from "./browserMicrophones";
@@ -74,6 +82,7 @@ import {
   phononSpeaks,
   phononSpeechOutput,
 } from "./phononVoice";
+import { DIRECT_RELAY_TURNS, frontModelKey, recordTrace, recordVoiceTurn } from "./frontModel";
 import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
 import { useVoiceTranscriptionDestination } from "./useEnvironmentSpeechInput";
 import { spokenTurnInput, submitOutcome } from "./useVoiceConversation.logic";
@@ -257,6 +266,7 @@ interface SessionInput {
   readonly sendBlocked: () => string | null;
   readonly editing: () => boolean;
   readonly suspended: ReadonlySet<ConversationSuspension>;
+  readonly frontModel: FrontModelRuntimeSelection | null; // null is direct relay
   readonly onState: (state: ConversationState) => void;
   /** Why replies are not read the way the voice setting says, or null. */
   readonly onNotice: (notice: string | null) => void;
@@ -273,11 +283,13 @@ function openSession(input: SessionInput) {
   const quiet = environmentThreadDetails.quietThreadAtom(ref);
   const connection = connectionAtom(ref.environmentId);
   const children = childThreadApprovalsAtom(ref);
+  const shell = environmentThreadShells.threadShellAtom(ref);
   const abort = new AbortController();
   const suspended = new Set(input.suspended);
   const hasAudioConsent = bindAudioGrant(input.grantId);
   let bound = input.bound;
   let connectionLost = false;
+  let relayed = input.frontModel === null; // hand-offs go straight to the ledger
   let controller: ConversationController | null = null;
   let ended = false;
   let initial: VoiceThreadEvent[] = [];
@@ -286,12 +298,35 @@ function openSession(input: SessionInput) {
     readonly moment: ThreadMoment | null;
     readonly structure: unknown;
     readonly children: unknown;
+    readonly card: string | null;
   } | null = null;
 
   const projection = () => registry.get(quiet)?.projection ?? null;
   const live = () => registry.get(state).status === "live";
+  const pendingRequest = () => registry.get(shell)?.source.pendingRuntimeRequest ?? null;
+  // The state block reads only a user-only request from the shell: a link card.
+  const linkCard = () => {
+    const pending = pendingRequest();
+    return pending?.userOnly === true ? pending.id : null;
+  };
   const transport = () => connectedSession(registry.get(connection));
-  const view = () => threadView(projection(), reducer.pendingRequest());
+  // Only a front model reads the thread's state, rebuilt whenever the thread view changes.
+  const view = (): ConversationThreadView => {
+    const base = threadView(projection(), reducer.pendingRequest());
+    const current = registry.get(state);
+    if (input.frontModel === null || current.status !== "live" || Option.isNone(current.data)) {
+      return base;
+    }
+    return {
+      ...base,
+      state: {
+        projection: current.data.value,
+        requests: reducer.pendingRequestKinds(),
+        pendingRequest: pendingRequest(),
+        now: Date.now(),
+      },
+    };
+  };
 
   const deliver = (events: ReadonlyArray<VoiceThreadEvent>) => {
     if (events.length === 0) return;
@@ -308,6 +343,7 @@ function openSession(input: SessionInput) {
     const current = registry.get(state);
     const structure = registry.get(quiet);
     const approvals = registry.get(children);
+    const card = input.frontModel === null ? null : linkCard();
     const moment =
       current.status === "live" && Option.isSome(current.data)
         ? { projection: current.data.value, sequence: current.sequence }
@@ -317,9 +353,10 @@ function openSession(input: SessionInput) {
       seen !== null &&
       (seen.moment === null) === (moment === null) &&
       seen.structure === structure &&
-      seen.children === approvals;
+      seen.children === approvals &&
+      seen.card === card;
     const previous = seen?.moment ?? null;
-    seen = { moment, structure, children: approvals };
+    seen = { moment, structure, children: approvals, card };
     if (!unchanged) {
       deliver(reducer.update(previous, moment, approvals));
       controller?.updateThread(view());
@@ -376,7 +413,15 @@ function openSession(input: SessionInput) {
     ) {
       return unsent({ kind: "failed" });
     }
-    recordMarks([markNow("submit")]);
+    const submitted = markNow("submit");
+    // An utterance's marks are recorded by its transcript, so its endpoint is already here.
+    const last = timing.marks.findLast(
+      (mark) => mark.kind === "endpoint" || mark.kind === "submit",
+    );
+    recordMarks([submitted]);
+    if (relayed && last?.kind === "endpoint") {
+      recordVoiceTurn(DIRECT_RELAY_TURNS, { response: submitted.at - last.at });
+    }
     const result = await runAtomCommand(
       registry,
       threadEnvironment.startSpokenTurn,
@@ -463,6 +508,8 @@ function openSession(input: SessionInput) {
     registry.subscribe(state, onThread),
     registry.subscribe(connection, onThread),
     registry.subscribe(children, onThread),
+    // The shell can name a link card after the thread shows it; only a front model reads it.
+    input.frontModel === null ? () => undefined : registry.subscribe(shell, onThread),
     subscribeAudioGrant(() => {
       if (!hasAudioConsent()) end("consent");
     }),
@@ -479,6 +526,32 @@ function openSession(input: SessionInput) {
     void controller?.end(reason);
     input.onEnd();
   }
+
+  const { frontModel } = input;
+  const turnsKey = frontModel === null ? null : frontModelKey(frontModel);
+  const engine =
+    frontModel === null
+      ? null
+      : createSessionEngine({
+          session: () => bound,
+          start: {
+            threadId: ref.threadId,
+            engine: VOICE_ENGINE_CASCADE,
+            runtime: frontModel,
+          },
+          run: (effect, signal) =>
+            runInEnvironmentGuarded(
+              registry,
+              connectionAtomRuntime,
+              ref.environmentId,
+              effect,
+              signal,
+            ),
+          log: (message, detail) => console.warn(`[voice] ${message}`, detail),
+          onSend: (message) => {
+            if (turnsKey !== null) recordTrace(turnsKey, message);
+          },
+        });
 
   void startConversation(
     {
@@ -508,7 +581,11 @@ function openSession(input: SessionInput) {
         return () => clearTimeout(timer);
       },
       uiLocale: getActiveLocale,
-      onStateChange: input.onState,
+      engine,
+      onStateChange: (state) => {
+        relayed = state.frontModel === null || state.frontModel.mode === "direct";
+        input.onState(state);
+      },
     },
     abort.signal,
   ).then((started) => {
@@ -563,10 +640,15 @@ interface Hosted {
 const hosted = new Set<Hosted>();
 const activeListeners = new Set<() => void>();
 let anyActive = false;
+let activeDirectRelay: boolean | null = null;
 function publishActive() {
-  const next = [...hosted].some((entry) => entry.read()?.state != null);
-  if (next === anyActive) return;
+  const states = [...hosted].map((entry) => entry.read()?.state).filter((state) => state != null);
+  const next = states.length > 0;
+  const frontModel = states[0]?.frontModel ?? null;
+  const direct = frontModel === null ? null : frontModel.mode === "direct";
+  if (next === anyActive && direct === activeDirectRelay) return;
   anyActive = next;
+  activeDirectRelay = direct;
   for (const listener of activeListeners) listener();
 }
 const subscribeActive = (listener: () => void) => {
@@ -579,6 +661,11 @@ const subscribeActive = (listener: () => void) => {
 /** Whether a conversation is open anywhere in this client; changes only on start and end. */
 export function useVoiceConversationActive(): boolean {
   return useSyncExternalStore(subscribeActive, () => anyActive);
+}
+
+/** Whether the open conversation is in direct relay; null without a front model. For the palette. */
+export function useVoiceDirectRelay(): boolean | null {
+  return useSyncExternalStore(subscribeActive, () => activeDirectRelay);
 }
 
 /** The active conversation, else the one hosted for `ref`, else the newest hosted one. */
@@ -620,6 +707,8 @@ export interface VoiceConversation {
   } | null;
   readonly acceptCloudNotice: () => void;
   readonly dismissCloudNotice: () => void;
+  /** Retry front model or Switch to direct relay, and the rewrite preview's Send and Discard. */
+  readonly frontModel: ConversationController["frontModel"];
   /** Call inside the gesture: speech must be primed while the page has activation. */
   readonly start: () => void;
   readonly end: () => void;
@@ -664,6 +753,7 @@ export function useVoiceConversation(input: {
   const destination = useVoiceTranscriptionDestination();
   const config = useEnvironment(threadRef.environmentId)?.serverConfig;
   const spokenMessages = config?.environment.capabilities.spokenMessages === true;
+  const voiceSessions = config?.environment.capabilities.voiceSessions === true;
   const currentSession = useAtomValue(connectionAtom(threadRef.environmentId), connectedSession);
   const transcriptionHost = useAtomValue(
     connectionAtom(destination.device ? null : destination.environmentId),
@@ -677,6 +767,9 @@ export function useVoiceConversation(input: {
   const [cloudNoticeFor, setCloudNoticeFor] = useState<string | null>(null); // its audio grant
   const listenSetting = useClientSettings((settings) => settings.voiceConversationListen);
   const noticed = useCloudNoticeShown(destination.grantId, listenSetting);
+  const frontModelChoice = useClientSettings(
+    (settings) => settings.voiceFrontModels[environmentId] ?? null,
+  );
   const sessionRef = useRef<VoiceSession | null>(null);
   const transcriber: ConversationTranscriber | null = destination.device
     ? destination.onDevice
@@ -797,6 +890,8 @@ export function useVoiceConversation(input: {
       sendBlocked: () => latest.current.input.sendBlocked ?? latest.current.input.unavailable,
       editing: latest.current.input.readEditing,
       suspended: new Set<ConversationSuspension>(input.editing ? ["editing"] : []),
+      // The server refuses a destination without consent; the strip offers direct relay then.
+      frontModel: voiceSessions ? frontModelChoice : null,
       onState: (next) => {
         if (current()) setState(next);
       },
@@ -844,6 +939,11 @@ export function useVoiceConversation(input: {
       open();
     },
     dismissCloudNotice: () => setCloudNoticeFor(null),
+    frontModel: {
+      use: (on) => sessionRef.current?.controller?.frontModel.use(on),
+      send: (id) => sessionRef.current?.controller?.frontModel.send(id),
+      discard: (id) => sessionRef.current?.controller?.frontModel.discard(id),
+    },
     end: () => sessionRef.current?.end("user"),
     resume: () => {
       if (resumeBlocked !== null || sessionRef.current?.resume() !== false) return;
@@ -892,10 +992,10 @@ export function useVoiceConversation(input: {
       publishActive();
     };
   }, [environmentId, threadId]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells palette subscribers when a conversation starts or ends
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells palette subscribers when a conversation starts or ends, or its front model switches
   useEffect(() => {
     publishActive();
-  }, [state === null]);
+  }, [state === null, state?.frontModel?.mode === "direct"]);
 
   return conversation;
 }

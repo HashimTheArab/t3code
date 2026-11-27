@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import { readLocalStorageValue } from "../hooks/useLocalStorage";
 import { randomUUID } from "../lib/utils";
+import { stubGlobal } from "../../test/render";
 import type { PhononWorkerPort } from "./phononEngine";
 import type { PhononReply, PhononRequest } from "./phononWorker";
 import {
@@ -381,6 +382,16 @@ describe("the copy changing in another tab", () => {
     const none = reads("none");
     await other.voice.remove();
     await none;
+  });
+
+  it("a browser without BroadcastChannel still copies and reads its own copy", async () => {
+    using _channel = stubGlobal("BroadcastChannel", undefined);
+    using h = setup();
+    using _network = serveFiles();
+    await download(h.voice);
+    expect(await h.voice.refresh()).toBe("complete");
+    await h.voice.remove();
+    expect(await h.voice.refresh()).toBe("none");
   });
 });
 

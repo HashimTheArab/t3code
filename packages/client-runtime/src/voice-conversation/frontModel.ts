@@ -154,6 +154,7 @@ export function createFrontModel(host: FrontModelHost) {
   let reply: string | null = null;
   let history: FrontModelHistory = [];
   let nextId = 0;
+  let standing = false; // capture closed: the server was told, or is told once ready
   let stepping = false;
   let again = false;
 
@@ -229,13 +230,13 @@ export function createFrontModel(host: FrontModelHost) {
     );
   }
 
-  function addRow(text: string, reason: SpokenRecoveryReason) {
+  // `corrected`: the same change already spoke a correction.
+  function addRow(text: string, reason: SpokenRecoveryReason, corrected = false) {
     ledger.send(threadId, {
       text,
       messageId: host.ids().messageId,
       withheld: reason,
-      // The failed send it followed already played its correction.
-      ...(reason.kind === "preceding-unsent" ? {} : { onFailed: correct }),
+      ...(corrected ? {} : { onFailed: correct }),
       submit: () => Promise.resolve({ kind: "unsent", reason }),
     });
   }
@@ -247,6 +248,7 @@ export function createFrontModel(host: FrontModelHost) {
     const heard = text === entry.transcript ? undefined : entry.transcript;
     ledger.send(threadId, {
       text,
+      ...(heard === undefined ? {} : { heard }),
       messageId: ids.messageId,
       onFailed: correct,
       submit: (ready) =>
@@ -361,7 +363,7 @@ export function createFrontModel(host: FrontModelHost) {
 
   // Stops the awaited turn's audio and drops a delegate not yet admitted; offered back as `row` when
   // one was held, the front model never had it, or (`open`) its reply was open.
-  function cut(entry: Turn, row: SpokenRecoveryReason | null, open: boolean) {
+  function cut(entry: Turn, row: SpokenRecoveryReason | null, open: boolean, corrected = false) {
     if (turn !== entry || entry.cut) return;
     const offered =
       !entry.admitted &&
@@ -374,7 +376,7 @@ export function createFrontModel(host: FrontModelHost) {
     entry.held = null;
     entry.preview = null;
     speech.cut(entry.clauses);
-    if (offered && row !== null) addRow(entry.transcript, row);
+    if (offered && row !== null) addRow(entry.transcript, row, corrected);
     settle(entry);
   }
 
@@ -420,7 +422,7 @@ export function createFrontModel(host: FrontModelHost) {
       case "ready":
         source.status = "ready";
         // Capture closed while it opened: the server's grace timer starts now.
-        if (!host.capturing()) send(source, { type: "standby" }).catch(() => undefined);
+        if (standing) send(source, { type: "standby" }).catch(() => undefined);
         break;
       case "reply.delta":
         if (entry === null) break;
@@ -588,19 +590,31 @@ export function createFrontModel(host: FrontModelHost) {
     barge() {
       if (turn !== null) cut(turn, { kind: "front-model" }, false);
     },
-    /** A send before the awaited utterance failed: it is offered back unless already admitted. */
-    preceded() {
-      if (turn !== null && !turn.admitted) cut(turn, { kind: "preceding-unsent" }, true);
+    /**
+     * A send before the awaited utterance failed: it is offered back unless already admitted, or
+     * answered with no delegate to come. `corrected`: that failure already spoke a correction.
+     */
+    preceded(corrected: boolean) {
+      if (turn === null || turn.admitted) return;
+      if (turn.ended && turn.held === null && turn.preview === null) return;
+      cut(turn, { kind: "preceding-unsent" }, true, corrected);
     },
-    /** Stop (`null`: nothing is offered back), a request, an edit or a lost connection. */
-    abandon(row: SpokenRecoveryReason | null) {
-      if (turn !== null) cut(turn, row, true);
+    /**
+     * Stop (`null`: nothing is offered back), a request, an edit or a lost connection;
+     * `corrected`: the same change already spoke a correction.
+     */
+    abandon(row: SpokenRecoveryReason | null, corrected = false) {
+      if (turn !== null) cut(turn, row, true, corrected);
       if (row?.kind === "connection-lost" && link !== null) release(link);
     },
+    /** Capture closed; `resume` once it reopens. */
     standby() {
+      standing = true;
       if (link?.status === "ready") send(link, { type: "standby" }).catch(() => undefined);
     },
     resume() {
+      if (!standing) return;
+      standing = false;
       if (link?.status === "ready") send(link, { type: "resume" }).catch(() => undefined);
     },
     /** Retry front model, or Switch to direct relay; either undoes the other. */

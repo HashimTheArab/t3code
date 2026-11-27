@@ -564,6 +564,34 @@ function runInEnvironment<A, E, R>(
   );
 }
 
+/** Gives an effect's guarded RPCs the client's permission checks for each method. */
+export const provideCommandPermissions = <R, E>(
+  registry: AtomRegistry.AtomRegistry,
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+) =>
+  Effect.provideService(RpcPermissionGuard, {
+    authorize: (id, method, payload) =>
+      createCommandPermissions(runtime, method).authorize(registry, id, payload),
+  });
+
+/**
+ * Runs `effect` in one environment with the client's RPC permission checks, as a command does,
+ * without a command's scheduling; aborting `signal` interrupts it.
+ */
+export function runInEnvironmentGuarded<A, E, R, ER>(
+  registry: AtomRegistry.AtomRegistry,
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, ER>,
+  environmentId: EnvironmentIdType,
+  effect: Effect.Effect<A, E, EnvironmentSupervisor.EnvironmentSupervisor>,
+  signal?: AbortSignal,
+): Promise<A> {
+  const guarded = effect.pipe(provideCommandPermissions(registry, runtime));
+  return Effect.runPromise(
+    runInEnvironment(environmentId, guarded).pipe(provideAtomRuntime(registry, runtime)),
+    signal === undefined ? undefined : { signal },
+  );
+}
+
 /**
  * `Atom.makeRefreshOnSignal` subscribes to the signal, so a query that outlives its view on an
  * idle TTL still re-runs on every change. Reading the signal as a dependency instead lets the
@@ -1176,10 +1204,7 @@ export function createEnvironmentRpcCommand<
             options.execute?.(input, registry, environmentId) ?? requestGuarded(options.tag, input)
           );
         }),
-        Effect.provideService(RpcPermissionGuard, {
-          authorize: (id, method, payload) =>
-            createCommandPermissions(runtime, method).authorize(registry, id, payload),
-        }),
+        provideCommandPermissions(registry, runtime),
         Effect.tap(
           (result) => options.onSuccess?.(target, registry, result, started) ?? Effect.void,
         ),

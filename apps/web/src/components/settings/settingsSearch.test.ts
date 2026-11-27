@@ -100,6 +100,19 @@ describe("searchSettings", () => {
     }
   });
 
+  it("finds the voice conversation pipeline rows by what people call them", () => {
+    for (const [query, id] of [
+      ["front model", "voice-front-model"],
+      ["direct relay", "voice-front-model"],
+      ["turn detection", "voice-conversation-listen"],
+      ["speech to text", "voice-conversation-transcription"],
+      ["gpt-live", "voice-engine"],
+      ["what leaves this machine", "voice-conversation-summary"],
+    ] as const) {
+      expect(searchSettings(query)[0], query).toMatchObject({ id, to: "/settings/voice" });
+    }
+  });
+
   it("finds the Scheduled tasks page", () => {
     expect(searchSettings("scheduled tasks")[0]).toMatchObject({
       id: "scheduled-tasks",

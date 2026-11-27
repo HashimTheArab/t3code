@@ -45,12 +45,16 @@ export interface SpokenSendItem {
 export interface SpokenLatest {
   readonly id: string;
   readonly text: string;
+  readonly heard?: string; // what the user said, when the sent text is a rewrite of it
   readonly messageId: MessageId;
   readonly sent: boolean; // confirmed while still the newest
 }
 
 /** A send on `threadId` was confirmed, or settled unsent or uncertain. */
-export type SpokenSettlement = { readonly kind: "sent" | "failed"; readonly threadId: ThreadId };
+export type SpokenSettlement =
+  | { readonly kind: "sent"; readonly threadId: ThreadId }
+  // `corrected`: an `onFailed` of the items this failure left unsent or uncertain spoke for it.
+  | { readonly kind: "failed"; readonly threadId: ThreadId; readonly corrected: boolean };
 
 /**
  * The only sender of spoken messages in one environment; outlives controllers so an outcome that
@@ -62,6 +66,7 @@ export interface SpokenSendLedger {
     threadId: ThreadId,
     input: {
       readonly text: string;
+      readonly heard?: string;
       readonly messageId: MessageId;
       /** Calls `ready()` right before the frame is written; false means it was withdrawn: send nothing. */
       readonly submit: (ready: () => boolean) => Promise<SpokenSubmitOutcome>;
@@ -70,8 +75,11 @@ export interface SpokenSendLedger {
       readonly onFailed?: (kind: "unsent" | "uncertain") => void;
     },
   ): void;
-  /** Every item on the thread whose frame has not left becomes unsent with `reason`. */
-  withdraw(threadId: ThreadId, reason?: SpokenRecoveryReason): void;
+  /**
+   * Every item on the thread whose frame has not left becomes unsent with `reason`; returns
+   * whether an `onFailed` spoke for them.
+   */
+  withdraw(threadId: ThreadId, reason?: SpokenRecoveryReason): boolean;
   /** Stop or End: forgets what never reached the server; the rest keep their outcome. */
   discard(threadId: ThreadId): void;
   /** The same array until the ledger next notifies. */
@@ -104,6 +112,7 @@ export function createSpokenSendLedger(): SpokenSendLedger {
   const latest = new Map<ThreadId, SpokenLatest>();
   let nextId = 0;
 
+  const voiced = (record: LedgerRecord) => record.onFailed !== undefined;
   const snapshots = new Map<ThreadId, ReadonlyArray<SpokenSendItem>>(); // until the next notify
   // `failed`: the records this change made unsent or uncertain; one `onFailed` speaks for them all.
   const notify = (
@@ -111,9 +120,9 @@ export function createSpokenSendLedger(): SpokenSendLedger {
     failed: ReadonlyArray<LedgerRecord> = [],
   ) => {
     snapshots.clear();
-    const voiced = failed.filter((record) => record.onFailed !== undefined);
-    voiced[0]?.onFailed?.(
-      voiced.some((record) => record.status === "uncertain") ? "uncertain" : "unsent",
+    const spoken = failed.filter(voiced);
+    spoken[0]?.onFailed?.(
+      spoken.some((record) => record.status === "uncertain") ? "uncertain" : "unsent",
     );
     for (const listener of listeners) listener(settled);
   };
@@ -154,7 +163,8 @@ export function createSpokenSendLedger(): SpokenSendLedger {
         other.status = "unsent";
         other.reason = { kind: "preceding-unsent" };
       }
-      notify({ kind: "failed", threadId: record.threadId }, [record, ...waiting]);
+      const failed = [record, ...waiting];
+      notify({ kind: "failed", threadId: record.threadId, corrected: failed.some(voiced) }, failed);
     };
     const ready = () => {
       if (!live(record) || record.status !== "sending") return false;
@@ -181,6 +191,7 @@ export function createSpokenSendLedger(): SpokenSendLedger {
       latest.set(threadId, {
         id: record.id,
         text: record.text,
+        ...(input.heard === undefined ? {} : { heard: input.heard }),
         messageId: record.messageId,
         sent: false,
       });
@@ -194,6 +205,7 @@ export function createSpokenSendLedger(): SpokenSendLedger {
         record.reason = reason;
       }
       if (withdrawn.length > 0) notify(null, withdrawn);
+      return withdrawn.some(voiced);
     },
     discard(threadId) {
       const discarded = onThread(threadId).filter(neverLeft);

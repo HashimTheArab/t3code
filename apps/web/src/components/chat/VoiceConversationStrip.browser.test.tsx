@@ -1,4 +1,8 @@
-import type { ConversationState, SpokenSendItem } from "@t3tools/client-runtime/voice-conversation";
+import type {
+  ConversationState,
+  FrontModelState,
+  SpokenSendItem,
+} from "@t3tools/client-runtime/voice-conversation";
 import { MessageId } from "@t3tools/contracts";
 import { Profiler, type ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
@@ -42,6 +46,7 @@ function fakeVoice(patch: Partial<VoiceConversation> = {}) {
     cloudNotice: null,
     acceptCloudNotice: vi.fn(),
     dismissCloudNotice: vi.fn(),
+    frontModel: { use: vi.fn(), send: vi.fn(), discard: vi.fn() },
     start: vi.fn(),
     end: vi.fn(),
     resume: vi.fn(),
@@ -521,4 +526,99 @@ it("a voice message dropped before it was sent never turns Sent when an earlier 
   await screen.rerender(strip({ ...voice, sends: [] }));
   await expect.element(screen.getByText("said b")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Sent", { exact: true })).not.toBeInTheDocument();
+});
+
+const frontModel = (patch: Partial<FrontModelState> = {}): FrontModelState => ({
+  mode: "on",
+  link: "ready",
+  reply: null,
+  replying: false,
+  preview: null,
+  reason: null,
+  ...patch,
+});
+
+it("shows the front model's reply, a rewrite's Send and Discard, and a send with what was heard", async () => {
+  const sent = { ...sendItem("rewrite", "sending"), text: "Rename foo to bar" };
+  const { voice } = fakeVoice({
+    latest: { ...latestOf(sent, true), heard: "do the second one" },
+  });
+  await using screen = await render(
+    strip({
+      ...voice,
+      state: conversationState({
+        gate: ["preview"],
+        frontModel: frontModel({
+          reply: "Here is what I'd send.",
+          replying: true,
+          preview: { id: "u2", text: "Tag it v2", heard: "tag the second one" },
+        }),
+      }),
+    }),
+    { router: false },
+  );
+  await expect.element(screen.getByText("Here is what I'd send.")).toBeVisible();
+  await expect.element(screen.getByText("Send or discard the rewrite")).toBeVisible();
+  await expect.element(screen.getByText("Rename foo to bar")).toBeVisible();
+  await expect.element(screen.getByText("heard: do the second one")).toBeVisible();
+  await expect.element(screen.getByText("Send: Tag it v2")).toBeVisible();
+  await expect.element(screen.getByText("Heard: tag the second one")).toBeVisible();
+  // A reply still being written can be stopped before its first sound.
+  await expect.element(screen.getByRole("button", { name: "Stop audio" })).toBeVisible();
+
+  expect(voice.frontModel.send).not.toHaveBeenCalled();
+  await screen.getByRole("button", { name: "Send", exact: true }).click();
+  expect(voice.frontModel.send).toHaveBeenCalledWith("u2");
+  await screen.getByRole("button", { name: "Discard" }).click();
+  expect(voice.frontModel.discard).toHaveBeenCalledWith("u2");
+});
+
+it("a stopped or fallen-back front model says why and offers both ways back", async () => {
+  const { voice } = fakeVoice();
+  const withFrontModel = (state: FrontModelState) =>
+    strip({ ...voice, state: conversationState({ frontModel: state }) });
+  await using screen = await render(withFrontModel(frontModel({ mode: "failed", link: null })), {
+    router: false,
+  });
+  await expect.element(screen.getByText("Voice replies stopped working.")).toBeVisible();
+  await screen.getByRole("button", { name: "Switch to direct relay" }).click();
+  expect(voice.frontModel.use).toHaveBeenLastCalledWith(false);
+  await screen.getByRole("button", { name: "Retry front model" }).click();
+  expect(voice.frontModel.use).toHaveBeenLastCalledWith(true);
+
+  await screen.rerender(
+    withFrontModel(frontModel({ mode: "direct", link: null, reason: "usage-limit" })),
+  );
+  await expect
+    .element(
+      screen.getByText("Voice replies hit a usage limit, so your words go straight to the agent."),
+    )
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Switch to direct relay" }))
+    .not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Retry front model" })).toBeVisible();
+
+  await screen.rerender(withFrontModel(frontModel({ link: "connecting" })));
+  await expect.element(screen.getByText("Connecting voice replies…")).toBeVisible();
+});
+
+it("names a front-model send that did not go out, and one the server refused", async () => {
+  const { voice } = fakeVoice({
+    sends: [
+      sendItem("a", "unsent", { kind: "front-model" }),
+      sendItem("b", "unsent", { kind: "preceding-unsent" }),
+      sendItem("c", "unsent", { kind: "refused", refusal: "no-spoken-capability" }),
+      sendItem("d", "uncertain"),
+    ],
+  });
+  await using screen = await render(strip(voice), { router: false });
+  await expect
+    .element(screen.getByText("Not sent: voice replies did not pass it on"))
+    .toBeVisible();
+  await expect
+    .element(screen.getByText("Not sent: the message before it did not send"))
+    .toBeVisible();
+  await expect.element(screen.getByText("Not sent: the server refused it")).toBeVisible();
+  await expect.element(screen.getByText("May not have been sent")).toBeVisible();
 });
