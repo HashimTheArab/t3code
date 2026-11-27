@@ -39,11 +39,17 @@ import { getDefaultBuildArch } from "./lib/build-target-arch.ts";
 import {
   findInlinedExternalPackages,
   selectCliRuntimeExternalDependencies,
+  SPEECH_WORKER_DISK_PACKAGES,
 } from "./lib/cli-external-packages.ts";
 import { loadRepoEnv } from "./lib/public-config.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
 import { resolveTaggedSourceVersion } from "./lib/tagged-source-version.ts";
+import {
+  findMissingPhononAssets,
+  findMissingRuntimeDependencies,
+  provisionSmartTurnProbeModel,
+} from "./lib/voice-runtime-checks.ts";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -64,6 +70,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
 const DESKTOP_APP_ID = "com.t3tools.t3code";
+const LINUX_EXECUTABLE_NAME = "t3code";
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
 
 const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
@@ -594,6 +601,8 @@ const BUNDLE_SELF_CONTAINED_SENTINEL = "effect";
 
 const BUNDLE_SELF_CHECK_TIMEOUT = Duration.seconds(120);
 const WINDOWS_PRIMARY_NATIVE_PROBE_TIMEOUT = Duration.seconds(30);
+// The probe bounds its own worker at 60 s; this bounds a parent that hangs before it starts.
+const SMART_TURN_PROBE_TIMEOUT = Duration.seconds(120);
 
 const WINDOWS_PRIMARY_FFF_PROBE_SOURCE = `
 const { join } = await import("node:path");
@@ -741,6 +750,15 @@ export class WindowsPrimaryNativeProbeError extends Schema.TaggedError<WindowsPr
 ) {
   override get message(): string {
     return `The packaged Windows primary could not load fff from server.asar (exit ${this.exitCode}). Output:\n${this.output}`;
+  }
+}
+
+export class SmartTurnProbeError extends Schema.TaggedError<SmartTurnProbeError>()(
+  "SmartTurnProbeError",
+  { executablePath: Schema.String, exitCode: Schema.Number, output: Schema.String },
+) {
+  override get message(): string {
+    return `The packaged app could not run a Smart Turn prediction through ${this.executablePath} (exit ${this.exitCode}). ONNX Runtime, its WASM files or a dependency may be missing from the archive. Output:\n${this.output}`;
   }
 }
 
@@ -1032,12 +1050,25 @@ export const WINDOWS_SERVER_ASAR_RESOURCE = "server.asar";
 // Native modules and executables need real paths, so place them in ASAR's .unpacked sibling.
 export const WINDOWS_NATIVE_ASAR_UNPACK_GLOB =
   "{**/*.node,**/*.dll,**/*.exe,**/*.so,**/*.so.*,**/*.dylib}";
+// ONNX Runtime imports its loader as ESM and Emscripten reads the binary by URL, both outside ASAR's fs.
+export const ONNX_RUNTIME_WASM_ASAR_UNPACK_GLOBS = [
+  "**/node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs",
+  "**/node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm",
+] as const;
+// Everything else in onnxruntime-web is other backends, bundles, sources and maps (141 MB).
+export const ONNX_RUNTIME_WEB_KEPT_FILES = [
+  "package.json",
+  "dist/ort.node.min.js",
+  "dist/ort-wasm-simd-threaded.mjs",
+  "dist/ort-wasm-simd-threaded.wasm",
+] as const;
 export const WINDOWS_SERVER_ASAR_UNPACK_GLOBS = [
   "**/*.dll",
   "**/*.exe",
   "**/*.so",
   "**/*.so.*",
   "**/*.dylib",
+  ...ONNX_RUNTIME_WASM_ASAR_UNPACK_GLOBS,
 ] as const;
 // Keep sidecar exclusions aligned with the app; .bin symlinks are unused and unsupported by ASAR extraction.
 export const WINDOWS_SERVER_ASAR_IGNORE_GLOBS = [
@@ -2217,6 +2248,47 @@ export const copyDirectoryPreservingSymlinks = Effect.fn("copyDirectoryPreservin
   },
 );
 
+/** Deletes everything in a staged onnxruntime-web except its Node entry and single-thread WASM. */
+export const pruneOnnxRuntimeWeb = Effect.fn("pruneOnnxRuntimeWeb")(function* (
+  nodeModulesDir: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const linked = path.join(nodeModulesDir, "onnxruntime-web");
+  if (!(yield* fs.exists(linked))) return;
+  const packageDir = yield* fs.realPath(linked);
+  const kept = new Set<string>(ONNX_RUNTIME_WEB_KEPT_FILES);
+  const keptDirectories = new Set(ONNX_RUNTIME_WEB_KEPT_FILES.map((file) => path.dirname(file)));
+  for (const entry of yield* fs.readDirectory(packageDir, { recursive: true })) {
+    const relative = entry.split(path.sep).join("/");
+    if (kept.has(relative) || keptDirectories.has(relative)) continue;
+    yield* fs.remove(path.join(packageDir, entry), { recursive: true, force: true });
+  }
+});
+
+const verifyPackagedVoiceRuntimes = Effect.fn("verifyPackagedVoiceRuntimes")(function* (
+  appRoot: string,
+) {
+  const path = yield* Path.Path;
+  const missing = yield* Effect.tryPromise({
+    try: async () => [
+      ...(await findMissingRuntimeDependencies(appRoot, SPEECH_WORKER_DISK_PACKAGES)),
+      ...(await findMissingPhononAssets(path.join(appRoot, "apps/server/dist/client/assets"))),
+    ],
+    catch: (cause) =>
+      new BundleNotSelfContainedError({
+        exitCode: -1,
+        output: `Could not inspect the packaged voice runtimes: ${String(cause)}`,
+      }),
+  });
+  if (missing.length > 0) {
+    return yield* new BundleNotSelfContainedError({
+      exitCode: -1,
+      output: `The packaged tree lacks voice runtime files: ${missing.join(", ")}.`,
+    });
+  }
+});
+
 export const verifyPackagedBundleIsSelfContained = Effect.fn("verifyPackagedBundleIsSelfContained")(
   function* (input: { readonly asarPath: string; readonly verbose: boolean }) {
     // A PR preview's bundle is untrusted and this job may hold signing secrets, so never run it.
@@ -2261,6 +2333,7 @@ export const verifyPackagedBundleIsSelfContained = Effect.fn("verifyPackagedBund
         output: `Expected the server entry at ${entryPoint}.`,
       });
     }
+    yield* verifyPackagedVoiceRuntimes(probeApp);
 
     yield* runCommand(
       ChildProcess.make(
@@ -2839,7 +2912,12 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     // Disable smart unpack so native packages' JS/metadata stay archived and avoid slowing NSIS with loose files.
     ...(platform === "win"
       ? { asar: { smartUnpack: false }, asarUnpack: [WINDOWS_NATIVE_ASAR_UNPACK_GLOB] }
-      : { asarUnpack: ["**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}"] }),
+      : {
+          asarUnpack: [
+            "**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}",
+            ...ONNX_RUNTIME_WASM_ASAR_UNPACK_GLOBS,
+          ],
+        }),
     extraResources: [
       ...DESKTOP_EXTRA_RESOURCES,
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
@@ -2953,7 +3031,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.afterPack = path.join(repoRoot, "scripts/linux-after-pack.ts");
     buildConfig.linux = {
       target: target === "AppImage" ? [target, "deb"] : [target],
-      executableName: "t3code",
+      executableName: LINUX_EXECUTABLE_NAME,
       icon: "icons",
       category: "Development",
       synopsis: "Desktop GUI for coding agents",
@@ -3207,6 +3285,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     }),
     { label: "vp install --prod (server sidecar)", verbose: input.verbose },
   );
+  yield* pruneOnnxRuntimeWeb(path.join(serverStageDir, "node_modules"));
 
   yield* Effect.log("[desktop-artifact] Packing server.asar...");
   yield* fs.makeDirectory(path.dirname(input.asarPath), { recursive: true });
@@ -3342,10 +3421,92 @@ export const verifyWindowsPrimaryFffNativeLoad = Effect.fn(
   );
 });
 
+/** The pinned Smart Turn weights, provisioned at most once per process and only when a probe runs. */
+export const smartTurnProbeModel = Effect.tryPromise({
+  try: provisionSmartTurnProbeModel,
+  catch: (cause) =>
+    new SmartTurnProbeError({
+      executablePath: "(none)",
+      exitCode: -1,
+      output: `Could not provision the pinned Smart Turn weights: ${String(cause)}`,
+    }),
+}).pipe(Effect.cached, Effect.runSync);
+
 /**
- * The fff probe needs a host of the target's platform and architecture; the
- * bundle self-check needs a Windows host. A cross build defers both to
- * scripts/verify-windows-desktop-artifact.ts.
+ * Runs one Smart Turn prediction through the packaged Electron executable on its own archive, and
+ * fails unless ONNX Runtime resolved from inside `asarPath`. `launcher` prefixes the command (Rosetta).
+ */
+export const verifySmartTurnInPackagedElectron = Effect.fn(
+  "desktopArtifact.verifySmartTurnInPackagedElectron",
+)(function* (input: {
+  readonly executablePath: string;
+  readonly asarPath: string;
+  readonly cwd: string;
+  readonly launcher?: ReadonlyArray<string>;
+  readonly smartTurnModel: Effect.Effect<string, SmartTurnProbeError>;
+}) {
+  if (yield* Config.Boolean("T3CODE_DESKTOP_UNTRUSTED_BUNDLE").pipe(Config.withDefault(false))) {
+    yield* Effect.log("[desktop-artifact] Skipped the Smart Turn probe for an untrusted bundle.");
+    return;
+  }
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const modelPath = yield* input.smartTurnModel;
+  // Without preloads or module-path overrides, the worker this spawns resolves from the archive alone.
+  const probeEnv = { ...process.env };
+  delete probeEnv.ELECTRON_NO_ASAR;
+  delete probeEnv.NODE_OPTIONS;
+  const [command = input.executablePath, ...prefix] = [
+    ...(input.launcher ?? []),
+    input.executablePath,
+  ];
+  const fail = (exitCode: number, output: string) =>
+    new SmartTurnProbeError({ executablePath: input.executablePath, exitCode, output });
+  const result = yield* spawnAndCollectOutput(
+    ChildProcess.make(
+      command,
+      [
+        ...prefix,
+        "--no-global-search-paths",
+        path.join(input.asarPath, "apps/server/dist/bin.mjs"),
+        "__smart-turn-probe",
+        modelPath,
+      ],
+      {
+        cwd: input.cwd,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...probeEnv, ELECTRON_RUN_AS_NODE: "1", NODE_PATH: "" },
+      },
+    ),
+  ).pipe(
+    Effect.timeoutOrElse({
+      duration: SMART_TURN_PROBE_TIMEOUT,
+      orElse: () =>
+        Effect.fail(fail(-1, `No result within ${Duration.toSeconds(SMART_TURN_PROBE_TIMEOUT)}s.`)),
+    }),
+  );
+  const output = `${result.stderr}${result.stdout}`.trim();
+  if (result.exitCode !== 0) return yield* fail(result.exitCode, output);
+  const [, probability, entry] = /^smart-turn-probe (\S+) (.+)$/m.exec(result.stdout.trim()) ?? [];
+  // The probe reports a resolved path, so compare against the resolved archive (macOS /var -> /private/var).
+  const inside = entry && path.relative(yield* fs.realPath(input.asarPath), entry);
+  if (!inside || inside.startsWith("..") || path.isAbsolute(inside)) {
+    return yield* fail(
+      0,
+      `ONNX Runtime must resolve from inside ${input.asarPath}, not from the host. Output:\n${output}`,
+    );
+  }
+  yield* Effect.log(
+    `[desktop-artifact] Smart Turn scored ${probability} through ${input.executablePath}.`,
+  );
+});
+
+/**
+ * The fff and Smart Turn probes need a host of the target's platform and
+ * architecture; the bundle self-check needs a Windows host. A cross build
+ * defers them to scripts/verify-windows-desktop-artifact.ts.
  */
 export const verifyWindowsPackagedRuntime = Effect.fn(
   "desktopArtifact.verifyWindowsPackagedRuntime",
@@ -3353,6 +3514,7 @@ export const verifyWindowsPackagedRuntime = Effect.fn(
   readonly packagedAppDir: string;
   readonly appExecutableName: string;
   readonly targetArch: typeof BuildArch.Type;
+  readonly smartTurnModel: Effect.Effect<string, SmartTurnProbeError>;
   readonly verbose: boolean;
 }) {
   const path = yield* Path.Path;
@@ -3361,11 +3523,23 @@ export const verifyWindowsPackagedRuntime = Effect.fn(
   const hostPlatform = yield* HostProcess.Platform;
   if (hostPlatform !== "win32") {
     yield* Effect.log(
-      `[desktop-artifact] Skipped the bundle self-check on a ${hostPlatform} host.`,
+      `[desktop-artifact] Skipped the bundle self-check and Smart Turn probe on a ${hostPlatform} host.`,
     );
     return;
   }
   yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose });
+  if (input.targetArch !== (yield* HostProcess.Architecture)) {
+    yield* Effect.log(
+      `[desktop-artifact] Skipped the Smart Turn probe: a ${input.targetArch} payload on this host.`,
+    );
+    return;
+  }
+  yield* verifySmartTurnInPackagedElectron({
+    executablePath: path.join(input.packagedAppDir, input.appExecutableName),
+    asarPath,
+    cwd: input.packagedAppDir,
+    smartTurnModel: input.smartTurnModel,
+  });
 });
 
 export const validateWindowsPackagedPayload = Effect.fn(
@@ -3377,6 +3551,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
   readonly appVersion: string;
   readonly expectWslRuntime?: boolean;
   readonly fileLimit?: number;
+  readonly smartTurnModel: Effect.Effect<string, SmartTurnProbeError>;
   readonly verbose?: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
@@ -3582,6 +3757,7 @@ export const validateWindowsPackagedPayload = Effect.fn(
     packagedAppDir,
     appExecutableName: input.appExecutableName,
     targetArch: input.targetArch,
+    smartTurnModel: input.smartTurnModel,
     verbose: input.verbose ?? false,
   });
 
@@ -3600,29 +3776,66 @@ export class MacPackagedAppMissingError extends Schema.TaggedError<MacPackagedAp
   }
 }
 
+/** How this host runs a mac executable of `targetArch`, or why it cannot. */
+const resolveMacProbeLauncher = Effect.fn("desktopArtifact.resolveMacProbeLauncher")(function* (
+  targetArch: typeof BuildArch.Type,
+) {
+  const hostPlatform = yield* HostProcess.Platform;
+  const hostArch = yield* HostProcess.Architecture;
+  if (hostPlatform !== "darwin") return { skip: `a ${hostPlatform} host` } as const;
+  if (targetArch === hostArch || targetArch === "universal") return { launcher: [] } as const;
+  if (targetArch === "x64" && hostArch === "arm64") {
+    const rosetta = yield* spawnAndCollectOutput(
+      ChildProcess.make("/usr/bin/arch", ["-x86_64", "/usr/bin/true"], { stdin: "ignore" }),
+    ).pipe(Effect.orElseSucceed(() => ({ exitCode: -1 })));
+    if (rosetta.exitCode === 0) return { launcher: ["/usr/bin/arch", "-x86_64"] } as const;
+    return { skip: "an arm64 host without Rosetta" } as const;
+  }
+  return { skip: `a ${hostArch} host` } as const;
+});
+
 export const validateMacPackagedPayload = Effect.fn("desktopArtifact.validateMacPackagedPayload")(
-  function* (input: { readonly stageDistDir: string; readonly verbose?: boolean }) {
+  function* (input: {
+    readonly stageDistDir: string;
+    readonly targetArch: typeof BuildArch.Type;
+    readonly smartTurnModel: Effect.Effect<string, SmartTurnProbeError>;
+    readonly verbose?: boolean;
+  }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const asarPaths: string[] = [];
+    const apps: string[] = [];
     for (const entry of yield* fs.readDirectory(input.stageDistDir)) {
       if (!entry.startsWith("mac")) continue;
       const outputDir = path.join(input.stageDistDir, entry);
-      const apps = yield* fs.readDirectory(outputDir).pipe(Effect.orElseSucceed(() => []));
-      for (const app of apps) {
-        if (app.endsWith(".app")) {
-          asarPaths.push(path.join(outputDir, app, "Contents/Resources/app.asar"));
-        }
+      const names = yield* fs.readDirectory(outputDir).pipe(Effect.orElseSucceed(() => []));
+      for (const app of names) {
+        if (app.endsWith(".app")) apps.push(path.join(outputDir, app));
       }
     }
-    if (asarPaths.length === 0) {
+    if (apps.length === 0) {
       return yield* new MacPackagedAppMissingError({ stageDistDir: input.stageDistDir });
     }
-    for (const asarPath of asarPaths) {
+    for (const app of apps) {
+      const asarPath = path.join(app, "Contents/Resources/app.asar");
       yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+      const probe = yield* resolveMacProbeLauncher(input.targetArch);
+      if ("skip" in probe) {
+        yield* Effect.log(
+          `[desktop-artifact] Skipped the Smart Turn probe of a ${input.targetArch} app on ${probe.skip}.`,
+        );
+        continue;
+      }
+      yield* verifySmartTurnInPackagedElectron({
+        // electron-builder names the executable after the bundle.
+        executablePath: path.join(app, "Contents/MacOS", path.basename(app, ".app")),
+        asarPath,
+        cwd: path.dirname(app),
+        launcher: probe.launcher,
+        smartTurnModel: input.smartTurnModel,
+      });
     }
     yield* Effect.log(
-      `[desktop-artifact] Validated macOS payload (${String(asarPaths.length)} app bundle(s)).`,
+      `[desktop-artifact] Validated macOS payload (${String(apps.length)} app bundle(s)).`,
     );
   },
 );
@@ -3636,22 +3849,34 @@ export class LinuxPackagedAppMissingError extends Schema.TaggedError<LinuxPackag
   }
 }
 
+/** Callers run this only on a Linux host of the target's architecture. */
 export const validateLinuxPackagedPayload = Effect.fn(
   "desktopArtifact.validateLinuxPackagedPayload",
-)(function* (input: { readonly stageDistDir: string; readonly verbose?: boolean }) {
+)(function* (input: {
+  readonly stageDistDir: string;
+  readonly smartTurnModel: Effect.Effect<string, SmartTurnProbeError>;
+  readonly verbose?: boolean;
+}) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const asarPaths = (yield* fs.readDirectory(input.stageDistDir))
+  const appDirs = (yield* fs.readDirectory(input.stageDistDir))
     .filter((entry) => entry.startsWith("linux") && entry.endsWith("-unpacked"))
-    .map((entry) => path.join(input.stageDistDir, entry, "resources/app.asar"));
-  if (asarPaths.length === 0) {
+    .map((entry) => path.join(input.stageDistDir, entry));
+  if (appDirs.length === 0) {
     return yield* new LinuxPackagedAppMissingError({ stageDistDir: input.stageDistDir });
   }
-  for (const asarPath of asarPaths) {
+  for (const appDir of appDirs) {
+    const asarPath = path.join(appDir, "resources/app.asar");
     yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+    yield* verifySmartTurnInPackagedElectron({
+      executablePath: path.join(appDir, LINUX_EXECUTABLE_NAME),
+      asarPath,
+      cwd: appDir,
+      smartTurnModel: input.smartTurnModel,
+    });
   }
   yield* Effect.log(
-    `[desktop-artifact] Validated Linux payload (${String(asarPaths.length)} app bundle(s)).`,
+    `[desktop-artifact] Validated Linux payload (${String(appDirs.length)} app bundle(s)).`,
   );
 });
 
@@ -4022,6 +4247,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     }),
     { label: "vp install --prod", verbose: options.verbose },
   );
+  yield* pruneOnnxRuntimeWeb(path.join(stageAppDir, "node_modules"));
   yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
 
@@ -4155,6 +4381,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         platform: options.platform,
         runtimeArchivePath: options.wslRuntime,
       }),
+      smartTurnModel: smartTurnProbeModel,
       verbose: options.verbose,
     });
   }
@@ -4164,11 +4391,19 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     hostPlatform === "linux" &&
     options.arch === (yield* HostProcess.Architecture)
   ) {
-    yield* validateLinuxPackagedPayload({ stageDistDir, verbose: options.verbose });
+    yield* validateLinuxPackagedPayload({
+      stageDistDir,
+      smartTurnModel: smartTurnProbeModel,
+      verbose: options.verbose,
+    });
   }
-  // x64 builds on arm64 runners; the arm64 check covers the shared JS bundle.
-  if (options.platform === "mac" && options.arch === "arm64" && hostPlatform === "darwin") {
-    yield* validateMacPackagedPayload({ stageDistDir, verbose: options.verbose });
+  if (options.platform === "mac" && hostPlatform === "darwin") {
+    yield* validateMacPackagedPayload({
+      stageDistDir,
+      targetArch: options.arch,
+      smartTurnModel: smartTurnProbeModel,
+      verbose: options.verbose,
+    });
   }
 
   const copiedArtifacts = yield* copyDesktopBuildArtifacts(

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
-// Runs the native-load probes a cross-built Windows desktop artifact skipped,
-// on a host of the target's architecture.
+// Runs the native-load and Smart Turn probes a cross-built Windows desktop artifact
+// skipped, on a host of the target's architecture. Without a source checkout it
+// downloads the pinned weights unless T3CODE_SMART_TURN_PROBE_MODEL names a local copy.
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -12,6 +13,7 @@ import { Command, Flag } from "effect/cli";
 
 import {
   resolveDesktopProductName,
+  smartTurnProbeModel,
   verifyWindowsPackagedRuntime,
 } from "./build-desktop-artifact.ts";
 
@@ -32,6 +34,7 @@ const verifyWindowsDesktopArtifactCli = Command.make("verify-windows-desktop-art
         packagedAppDir: appDir,
         appExecutableName: `${resolveDesktopProductName(buildVersion)}.exe`,
         targetArch: arch,
+        smartTurnModel: smartTurnProbeModel,
         verbose,
       });
       yield* Effect.log(`[verify-windows-desktop-artifact] ${appDir} passed.`);
