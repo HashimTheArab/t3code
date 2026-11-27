@@ -25,7 +25,9 @@ export type EnvironmentRunner = <A, E>(
 
 /**
  * The voice session RPC as a conversation's engine. Each open runs on the connection `session`
- * names then, and stays on it, so a reconnect never carries a voice session over.
+ * names then, and stays on it, so a reconnect never carries a voice session over. A server on
+ * that connection that cannot keep a conversation on one host is refused `engine-unavailable`
+ * before anything is sent.
  */
 export function createSessionEngine(input: {
   readonly session: () => RpcSession;
@@ -37,20 +39,27 @@ export function createSessionEngine(input: {
   const { run } = input;
   return {
     log: input.log,
-    open(history, on) {
+    open(history, on, historyDestination) {
       const session = input.session();
       const abort = new AbortController();
       let sessionId: string | null = null;
       let ended = false;
-      const events = runStreamInSession(session, WS_METHODS.voiceSessionOpen, {
-        ...input.start,
-        history,
-      }).pipe(
-        Stream.runForEach((event) =>
-          Effect.sync(() => {
-            if (event.type === "ready") sessionId = event.sessionId;
-            on(event);
-          }),
+      const events = session.initialConfig.pipe(
+        Effect.flatMap((config) =>
+          config.environment.capabilities.voiceFrontModels === true
+            ? runStreamInSession(session, WS_METHODS.voiceSessionOpen, {
+                ...input.start,
+                history,
+                ...(historyDestination === undefined ? {} : { historyDestination }),
+              }).pipe(
+                Stream.runForEach((event) =>
+                  Effect.sync(() => {
+                    if (event.type === "ready") sessionId = event.sessionId;
+                    on(event);
+                  }),
+                ),
+              )
+            : Effect.fail(new VoiceSessionError({ code: "engine-unavailable" })),
         ),
         Effect.exit,
       );

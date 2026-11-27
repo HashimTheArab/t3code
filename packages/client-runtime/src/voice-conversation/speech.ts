@@ -352,15 +352,33 @@ export function createSpeechQueue(
       pump();
     },
     events(events: ReadonlyArray<VoiceThreadEvent>) {
+      const leads = new Map<string, ReturnType<typeof readAloudLead>>();
       for (const event of events) {
-        if (event.kind === "answer") {
-          if (once(`run:${event.runId}`)) queue.push({ kind: "cue", cue: "done" });
-          if (!once(`answer:${event.itemId}`)) continue;
-          if (reply?.runId !== event.runId) reply = { runId: event.runId, leads: [], rest: [] };
-          const { lead, remainder } = readAloudLead(event.text, {
+        if (event.kind !== "answer" || played.has(`answer:${event.itemId}`)) continue;
+        leads.set(
+          event.itemId,
+          readAloudLead(event.text, {
             code: translate(msg("Code is on screen.")),
             hash: translate(msg("a hash", { $context: "spoken in place of a hex identifier" })),
-          });
+          }),
+        );
+      }
+      // A run whose answer is read aloud needs no done cue first: its first word says it.
+      const speaks = (runId: RunId) =>
+        events.some(
+          (event) =>
+            event.kind === "answer" &&
+            event.runId === runId &&
+            spoken(leads.get(event.itemId)?.lead ?? "").length > 0,
+        );
+      for (const event of events) {
+        if (event.kind === "answer") {
+          if (once(`run:${event.runId}`) && !speaks(event.runId))
+            queue.push({ kind: "cue", cue: "done" });
+          const read = leads.get(event.itemId);
+          if (read === undefined || !once(`answer:${event.itemId}`)) continue;
+          if (reply?.runId !== event.runId) reply = { runId: event.runId, leads: [], rest: [] };
+          const { lead, remainder } = read;
           reply.leads.push(lead);
           if (remainder) reply.rest.push(remainder);
           queue.push(...spoken(lead));
