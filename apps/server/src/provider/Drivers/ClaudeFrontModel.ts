@@ -127,7 +127,13 @@ const claudeLaunchEndpoint = Effect.fn("claudeLaunchEndpoint")(function* (
     customClaudeApiEndpointHost(baseUrl) === undefined
   )
     return undefined;
-  const token = settings.ANTHROPIC_AUTH_TOKEN ?? env.ANTHROPIC_AUTH_TOKEN;
+  // Read as the sign-in token is: `settingSources: []` drops the user's settings, so the launch
+  // carries it; a managed one that differs is refused by the CLI's own route check.
+  const userEnv = (yield* readClaudeUserSettings(config, undefined, env))?.env;
+  const token =
+    (typeof userEnv === "object" && userEnv !== null && "ANTHROPIC_AUTH_TOKEN" in userEnv
+      ? userEnv.ANTHROPIC_AUTH_TOKEN
+      : undefined) ?? env.ANTHROPIC_AUTH_TOKEN;
   return { baseUrl, origin, token: typeof token === "string" ? token.trim() : "" };
 });
 
