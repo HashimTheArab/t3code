@@ -30,6 +30,11 @@ export async function runCliCommand() {
     if (mode !== "discover" && mode !== "model") throw new Error("Unknown speech worker mode.");
     const { runNativeSpeechWorker } = await import("./speech/native.ts");
     await runNativeSpeechWorker(mode, process.argv[4]);
+  } else if (command === "__smart-turn-probe") {
+    // Packaged builds run this to prove ONNX Runtime and its WASM load from the shipped tree.
+    const { probeSmartTurn } = await import("./speech/native.ts");
+    const { probability, entry } = await probeSmartTurn(process.argv[3]!);
+    process.stdout.write(`smart-turn-probe ${probability} ${entry}\n`);
   } else if (command === "__cursor-sdk-worker") {
     const [NodeServices, { runCursorSdkWorker }] = await Promise.all([
       import("@effect/platform-node/NodeServices"),

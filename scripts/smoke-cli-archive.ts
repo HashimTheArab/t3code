@@ -17,6 +17,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystemTar } from "./lib/windows-tar.ts";
+import {
+  findMissingPhononAssets,
+  provisionSmartTurnProbeModel,
+  smartTurnProbeScore,
+} from "./lib/voice-runtime-checks.ts";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
 export class CliArchiveSmokeError extends Schema.TaggedError<CliArchiveSmokeError>()(
@@ -127,6 +132,16 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     }
   }
 
+  const missingPhonon = yield* Effect.promise(() =>
+    findMissingPhononAssets(path.join(contentDir, "client/assets")),
+  );
+  if (missingPhonon.length > 0) {
+    return yield* new CliArchiveSmokeError({
+      step: "checking the Phonon assets",
+      detail: `missing ${missingPhonon.join(", ")}`,
+    });
+  }
+
   const version = yield* runExecutable(executable, ["--version"], contentDir);
   if (version.exitCode !== 0 || !version.stdout.includes(input.expectVersion)) {
     return yield* new CliArchiveSmokeError({
@@ -141,6 +156,40 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     return yield* new CliArchiveSmokeError({
       step: "running __service-launcher",
       detail: `exit ${String(launcher.exitCode)}\n${launcher.stdout}${launcher.stderr}`,
+    });
+  }
+
+  // One prediction through the executable's own speech worker and the archive's ONNX Runtime.
+  const smartTurnModel = yield* Effect.tryPromise({
+    try: provisionSmartTurnProbeModel,
+    catch: (cause) =>
+      new CliArchiveSmokeError({
+        step: "provisioning the Smart Turn weights",
+        detail: String(cause),
+      }),
+  });
+  const turn = yield* runExecutable(
+    executable,
+    ["__smart-turn-probe", smartTurnModel],
+    contentDir,
+  ).pipe(
+    Effect.timeoutOrElse({
+      duration: Duration.seconds(120),
+      orElse: () => Effect.succeed({ exitCode: -1, stdout: "", stderr: "no result within 120s" }),
+    }),
+  );
+  const score = yield* Effect.tryPromise({
+    try: () => smartTurnProbeScore(turn.stdout, contentDir),
+    catch: (cause) =>
+      new CliArchiveSmokeError({
+        step: "running one Smart Turn prediction",
+        detail: String(cause),
+      }),
+  });
+  if (turn.exitCode !== 0 || score === undefined) {
+    return yield* new CliArchiveSmokeError({
+      step: "running one Smart Turn prediction",
+      detail: `exit ${String(turn.exitCode)}\n${turn.stdout}${turn.stderr}`,
     });
   }
 
@@ -201,7 +250,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     });
   }
   yield* Effect.log(
-    `[cli-smoke] ${root}: --version and __service-launcher passed, and serve answered on ${String(port)}.`,
+    `[cli-smoke] ${root}: Phonon assets, --version, __service-launcher and Smart Turn passed, and serve answered on ${String(port)}.`,
   );
 });
 

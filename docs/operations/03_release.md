@@ -41,7 +41,9 @@ Labeling a same-repo PR `relay:preview` deploys stage `pr-<number>` (cleaned up 
 
 ## Windows payload topology and update validation
 
-Windows packages the bundled server and its unpacked native modules in `resources/server.asar` (+ `server.asar.unpacked`) and embeds the matching-architecture Linux CLI archive as `resources/wsl-runtime.tar.gz` + SHA-256 sidecar (passed via `--wsl-runtime`). Avoid whole-package smart unpacking (keeps unpacked file counts and NSIS differential blockmaps bounded). `scripts/build-desktop-artifact.ts` enforces all structural, native-load, and WSL archive checks at build time.
+Windows packages the bundled server and its unpacked native modules in `resources/server.asar` (+ `server.asar.unpacked`) and embeds the matching-architecture Linux CLI archive as `resources/wsl-runtime.tar.gz` + SHA-256 sidecar (passed via `--wsl-runtime`). ONNX Runtime's WASM loader and binary are unpacked beside the native modules. Avoid whole-package smart unpacking (keeps unpacked file counts and NSIS differential blockmaps bounded). `scripts/build-desktop-artifact.ts` enforces all structural, native-load, and WSL archive checks at build time.
+
+Every packaged server (macOS and Linux `app.asar`, Windows `server.asar`, the CLI archive) runs one Smart Turn prediction with the pinned weights, on a host of the target's architecture (macOS x64 relies on the arm64 run). The checks download the weights unless `T3CODE_SMART_TURN_PROBE_MODEL` points at a local copy, which is hash-checked either way.
 
 ## One-time credentials setup
 
