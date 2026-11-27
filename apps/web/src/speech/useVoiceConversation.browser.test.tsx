@@ -1355,7 +1355,7 @@ it("desktop shortcuts register only for an open conversation, stand down under S
   await vi.waitFor(() => expect(shell.requests.at(-1)).toBeNull());
   expect(spokenSends()).toHaveLength(1);
 });
-it("Talk with a pending question focuses it and captures nothing; Stop agent focuses Stop without stopping the run", async () => {
+it("Talk with a pending question focuses it and captures nothing; Stop agent focuses Stop without stopping the run, a draft notwithstanding", async () => {
   const thread = THREADS.shortcutRequest;
   await using app = await openApp(thread, {}, SHORTCUTS);
   using shell = fakeShortcutBridge();
@@ -1377,8 +1377,14 @@ it("Talk with a pending question focuses it and captures nothing; Stop agent foc
   const run = runningRun(thread.id, `${thread.id}-run-1`, 2, `${thread.id}-user-1`);
   await emitThreadEvent(thread.id, { type: "run.created", payload: run });
   await expect.element(page.getByRole("button", { name: "Stop generation" })).toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.type(editor, "a draft"); // Steer takes Stop's place
+  await expect
+    .element(page.getByRole("button", { name: "Stop generation" }))
+    .not.toBeInTheDocument();
   shell.press("stopAgent");
   await vi.waitFor(() => expect(focusedTarget()).toBe("stop"));
+  await expect.element(editor).toHaveTextContent("a draft");
   expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toEqual([]);
   expect(voice()?.state?.status.kind).not.toBe("paused");
 });

@@ -61,6 +61,8 @@ interface ComposerPrimaryActionsProps {
   canResume?: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage?: boolean;
+  /** Stop beside Send while a draft would hide it, as the Stop agent shortcut asked. */
+  revealStop?: boolean;
   onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
   onResume?: () => void;
   onPreviousPendingQuestion: () => void;
@@ -255,6 +257,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   canResume = false,
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
+  revealStop = false,
   onSubmitMessage,
   onResume,
   onPreviousPendingQuestion,
@@ -300,7 +303,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const withStopButton = (action: ReactNode) => (
     <>
       {action}
-      {stopPhase === "pending" || stopPhase === "timedOut"
+      {stopPhase === "pending" || stopPhase === "timedOut" || revealStop
         ? renderStopGenerationButton(false)
         : null}
     </>
