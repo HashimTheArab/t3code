@@ -19,10 +19,12 @@ const CLI_RUNTIME_EXTERNAL_PREFIXES = [
   "node-addon-api",
   "bufferutil",
   "utf-8-validate",
+  "@protobufjs/",
 ] as const;
 
-// Match Cursor dependency boundaries so zod does not externalize zod-to-json-schema.
-const CURSOR_RUNTIME_DEPENDENCIES = [
+// Exact names (and their subpaths), so `long` or `platform` cannot capture unrelated packages.
+const CLI_RUNTIME_EXTERNAL_PACKAGES = [
+  // Cursor's dependency boundaries, so zod does not externalize zod-to-json-schema.
   "@bufbuild/protobuf",
   "@connectrpc/connect",
   "@connectrpc/connect-node",
@@ -32,12 +34,25 @@ const CURSOR_RUNTIME_DEPENDENCIES = [
   "zod",
   "undici",
   "@fastify/busboy",
+  // onnxruntime-web's declared closure (with the @protobufjs/ prefix above).
+  "onnxruntime-web",
+  "onnxruntime-common",
+  "flatbuffers",
+  "guid-typescript",
+  "long",
+  "platform",
+  "protobufjs",
+  "@types/node",
+  "undici-types",
 ] as const;
+
+/** Packages the speech worker requires from disk at runtime, so the bundler never sees them. */
+export const SPEECH_WORKER_DISK_PACKAGES = ["transcribe-cpp", "onnxruntime-web"] as const;
 
 export function isRuntimeExternalCliDependency(id: string): boolean {
   return (
     CLI_RUNTIME_EXTERNAL_PREFIXES.some((prefix) => id.startsWith(prefix)) ||
-    CURSOR_RUNTIME_DEPENDENCIES.some((name) => id === name || id.startsWith(`${name}/`))
+    CLI_RUNTIME_EXTERNAL_PACKAGES.some((name) => id === name || id.startsWith(`${name}/`))
   );
 }
 

@@ -14,6 +14,7 @@ import {
   findInlinedExternalPackages,
   selectCliRuntimeExternalDependencies,
   shouldBundleCliDependency,
+  SPEECH_WORKER_DISK_PACKAGES,
 } from "./cli-external-packages.ts";
 
 // Native bindings live in optionalDependencies; checking dependencies alone misses them.
@@ -42,6 +43,8 @@ describe("shouldBundleCliDependency", () => {
       "koffi",
       "@clerk/electron-passkeys",
       "node-addon-api",
+      "onnxruntime-web",
+      "@protobufjs/float",
     ]) {
       assert.strictEqual(shouldBundleCliDependency(id), false, id);
     }
@@ -49,6 +52,12 @@ describe("shouldBundleCliDependency", () => {
 
   it("treats prefix-matched siblings as external", () => {
     assert.strictEqual(shouldBundleCliDependency("node-gyp-build-optional-packages"), false);
+  });
+
+  it("matches short closure names exactly, not as prefixes", () => {
+    assert.strictEqual(shouldBundleCliDependency("long"), false);
+    assert.strictEqual(shouldBundleCliDependency("longest-streak"), true);
+    assert.strictEqual(shouldBundleCliDependency("platform-name"), true);
   });
 });
 
@@ -125,6 +134,24 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
         [],
         `these dependencies of external packages would be bundled away and fail to resolve under WSL: ${violations.join(", ")}`,
       );
+    }),
+  );
+
+  // The speech worker requires these at runtime, so the bundle never pulls them into a stage.
+  it.effect("stages the packages the speech worker loads from disk", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const server = decodeManifest(
+        yield* fileSystem.readFileString(
+          path.resolve(
+            path.dirname(NodeURL.fileURLToPath(import.meta.url)),
+            "../../apps/server/package.json",
+          ),
+        ),
+      );
+      const staged = Object.keys(selectCliRuntimeExternalDependencies(server.dependencies ?? {}));
+      for (const name of SPEECH_WORKER_DISK_PACKAGES) assert.include(staged, name);
     }),
   );
 
