@@ -267,7 +267,11 @@ function ElevenLabsVoiceDialog(props: {
     setBusy(false);
   };
   const choose = (next: { readonly voiceId: string; readonly name: string } | null) => {
-    const { [id]: _previous, ...others } = getClientSettings().voiceElevenLabs;
+    const others = Object.fromEntries(
+      Object.entries(getClientSettings().voiceElevenLabs).filter(
+        ([environment]) => environment !== id,
+      ),
+    );
     void updateClientSettings({
       voiceElevenLabs: next === null ? others : { ...others, [id]: next },
     });
