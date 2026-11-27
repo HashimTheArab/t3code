@@ -36,14 +36,16 @@ const MODIFIER_CODES: Readonly<Record<SnapShotModifier, readonly [string, string
 export function useSnapShotShortcutRecorder({
   shortcut,
   shortcutLabel,
+  label,
   disabled = false,
   allowModifierPairs = true,
   onRecord,
   onStart,
   onError,
 }: {
-  shortcut: SnapShotShortcut;
+  shortcut: SnapShotShortcut | null; // null: none chosen yet
   shortcutLabel?: string | undefined;
+  label?: string; // the button's accessible name, for a shortcut other than SnapShot's
   disabled?: boolean;
   allowModifierPairs?: boolean;
   onRecord: (shortcut: SnapShotShortcut) => void;
@@ -134,11 +136,12 @@ export function useSnapShotShortcutRecorder({
         variant={recording ? "secondary" : "outline"}
         disabled={disabled}
         aria-label={
-          displayShortcut
+          label ??
+          (displayShortcut
             ? gt("Record snapshot shortcut, currently {shortcut}", {
                 shortcut: formatSnapShotShortcutLabel(displayShortcut),
               })
-            : gt("Change snapshot shortcut")
+            : gt("Change snapshot shortcut"))
         }
         aria-pressed={recording}
         data-keybinding-capture=""
@@ -149,6 +152,8 @@ export function useSnapShotShortcutRecorder({
       >
         {recording ? (
           gt("Press shortcut…")
+        ) : shortcut === null ? (
+          gt("Choose shortcut")
         ) : !displayShortcut ? (
           gt("Change shortcut")
         ) : !allowModifierPairs && isModifierPairShortcut(displayShortcut) ? (

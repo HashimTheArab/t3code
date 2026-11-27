@@ -34,6 +34,7 @@ import {
   AuthOrchestrationOperateScope,
   CLOUD_SPEECH_LABELS,
   CommandId,
+  type DesktopVoiceShortcutsResult,
   type EnvironmentId,
   type FrontModelRuntimeSelection,
   type ScopedThreadRef,
@@ -42,6 +43,8 @@ import {
   VOICE_CONVERSATION_CAPTIONS_ONLY,
   VOICE_ENGINE_CASCADE,
   type VoiceConversationListen,
+  type VoiceConversationShortcuts,
+  type VoiceShortcutAction,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -157,6 +160,44 @@ const subscribeLevel = (listener: (rms: number) => void) => {
   };
 };
 
+export interface VoiceShortcutsStatus {
+  /** Each chosen chord's result from the last registration, keyed to the chord it was for. */
+  readonly results: Partial<
+    Record<
+      VoiceShortcutAction,
+      {
+        readonly chord: NonNullable<VoiceConversationShortcuts[VoiceShortcutAction]>;
+        readonly status: NonNullable<DesktopVoiceShortcutsResult[VoiceShortcutAction]>;
+      }
+    >
+  >;
+  /** Accelerators are registered or a clear has not landed: recording a chord would fire them. */
+  readonly held: boolean;
+}
+let shortcutsStatus: VoiceShortcutsStatus = { results: {}, held: false };
+const shortcutsListeners = new Set<() => void>();
+function publishShortcuts(next: Partial<VoiceShortcutsStatus>) {
+  shortcutsStatus = { ...shortcutsStatus, ...next };
+  for (const listener of shortcutsListeners) listener();
+}
+const subscribeShortcuts = (listener: () => void) => {
+  shortcutsListeners.add(listener);
+  return () => {
+    shortcutsListeners.delete(listener);
+  };
+};
+
+/** The desktop shell's global shortcut bridge; undefined in a browser. */
+export const desktopVoiceShortcuts = () => {
+  const bridge = typeof window === "undefined" ? undefined : window.desktopBridge;
+  return bridge?.setVoiceShortcuts === undefined ? undefined : bridge;
+};
+
+/** What the desktop shell made of the open conversation's global shortcuts. */
+export function useVoiceShortcutsStatus(): VoiceShortcutsStatus {
+  return useSyncExternalStore(subscribeShortcuts, () => shortcutsStatus);
+}
+
 type Capture = ReturnType<typeof createBrowserConversationCapture>;
 
 // An utterance's marks wait until its transcript; a no-speech end drops them for a count.
@@ -268,6 +309,8 @@ interface SessionInput {
   readonly suspended: ReadonlySet<ConversationSuspension>;
   readonly frontModel: FrontModelRuntimeSelection | null; // null is direct relay
   readonly onState: (state: ConversationState) => void;
+  /** Focuses `"stop"` or a request's key on the thread's own view; never activates it. */
+  readonly focus: (target: string) => void;
   /** Why replies are not read the way the voice setting says, or null. */
   readonly onNotice: (notice: string | null) => void;
   readonly onEnd: () => void;
@@ -517,9 +560,74 @@ function openSession(input: SessionInput) {
   const releaseSounds = beginDeviceConversation(ref);
   onThread();
 
+  // Desktop only: global shortcuts live while this conversation runs outside Settings.
+  const desktop = desktopVoiceShortcuts();
+  const owner = randomUUID();
+  let registered = "null"; // what main holds for this owner
+  const syncShortcuts = () => {
+    if (desktop === undefined) return;
+    const chosen = getClientSettings().voiceConversationShortcuts;
+    const wanted =
+      ended ||
+      controller === null ||
+      suspended.has("background") ||
+      Object.values(chosen).every((chord) => chord === null)
+        ? null
+        : chosen;
+    const key = JSON.stringify(wanted);
+    if (key === registered) return;
+    registered = key;
+    if (wanted !== null) publishShortcuts({ held: true });
+    const current = () => registered === key;
+    void desktop.setVoiceShortcuts({ owner, shortcuts: wanted }).then(
+      (result) => {
+        if (!current()) return;
+        const results: VoiceShortcutsStatus["results"] = {};
+        for (const action of ["talk", "stopAudio", "stopAgent"] as const) {
+          const chord = wanted?.[action] ?? null;
+          const status = result[action];
+          if (chord !== null && status !== null) results[action] = { chord, status };
+        }
+        publishShortcuts(wanted === null ? { held: false } : { results });
+      },
+      () => {
+        if (current()) publishShortcuts({ held: false }); // main registered nothing
+      },
+    );
+  };
+  // A link card waits on the user only, so the request gate omits it; Talk reveals it instead.
+  const pendingLink = () => {
+    const card = linkCard();
+    return card !== null && reducer.requestSummary(`secret:${card}`) === undefined ? card : null;
+  };
+  const onPress = (action: VoiceShortcutAction) => {
+    // Under Settings the conversation is suspended: a press queued before the clear does nothing.
+    if (ended || controller === null || suspended.has("background")) return;
+    const link = pendingLink();
+    const outcome = controller.press(action, {
+      hidden: !document.hasFocus(),
+      linkPending: link !== null,
+    });
+    if (outcome !== "stop-agent" && outcome !== "request") return;
+    const target =
+      outcome === "stop-agent"
+        ? "stop"
+        : (reducer.firstPendingRequest() ?? (link === null ? null : `link:${link}`));
+    void desktop?.revealWindow().then(() => {
+      if (!ended && target !== null) input.focus(target);
+    });
+  };
+  unsubscribers.push(
+    desktop?.onVoiceShortcut((press) => {
+      if (press.owner === owner) onPress(press.action);
+    }) ?? (() => undefined),
+    subscribeClientSettings(syncShortcuts),
+  );
+
   function end(reason: "user" | "left" | "consent") {
     if (ended) return;
     ended = true;
+    syncShortcuts();
     abort.abort();
     for (const unsubscribe of unsubscribers) unsubscribe();
     releaseSounds();
@@ -599,6 +707,7 @@ function openSession(input: SessionInput) {
     initial = [];
     started.updateThread(view());
     onThread();
+    syncShortcuts();
   });
 
   return {
@@ -612,6 +721,7 @@ function openSession(input: SessionInput) {
       if (on) suspended.add(reason);
       else suspended.delete(reason);
       controller?.suspend(reason, on);
+      syncShortcuts();
     },
     pause(reason: ConversationHeldPause) {
       controller?.pause(reason);
@@ -721,6 +831,9 @@ export interface VoiceConversation {
   readonly audio: ConversationController["speech"];
   /** Push-to-talk and interrupt-and-talk: a hold stops our audio and opens an utterance. */
   readonly hold: ConversationController["hold"];
+  /** The strip's Send for a Talk shortcut's hold, as its second press. */
+  readonly press: (action: VoiceShortcutAction) => void;
+  readonly cancelTalk: () => void;
   /** Raw microphone RMS per capture frame, for a meter drawn outside React. */
   readonly subscribeLevel: (listener: (rms: number) => void) => () => void;
   readonly dismiss: (id: string) => void;
@@ -745,6 +858,8 @@ export function useVoiceConversation(input: {
   readonly readEditing: () => boolean;
   /** User messages the server has acknowledged on this thread. */
   readonly acknowledged: ReadonlySet<string>;
+  /** Focuses `"stop"` or a request's key in this thread's view, after the window is revealed. */
+  readonly focusTarget?: (target: string) => void;
 }): VoiceConversation {
   const gt = useGT();
   const { threadRef } = input;
@@ -895,6 +1010,9 @@ export function useVoiceConversation(input: {
       onState: (next) => {
         if (current()) setState(next);
       },
+      focus: (target) => {
+        if (current()) latest.current.input.focusTarget?.(target);
+      },
       onNotice: (notice) => {
         if (current()) setVoiceNotice(notice);
       },
@@ -963,6 +1081,8 @@ export function useVoiceConversation(input: {
       release: () => sessionRef.current?.controller?.hold.release(),
       cancel: () => sessionRef.current?.controller?.hold.cancel(),
     },
+    press: (action) => sessionRef.current?.controller?.press(action, { hidden: false }),
+    cancelTalk: () => sessionRef.current?.controller?.cancelTalk(),
     subscribeLevel,
     dismiss: (id) => ledger.dismiss(id),
     take: (id) => ledger.take(id),

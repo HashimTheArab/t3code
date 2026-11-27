@@ -55,6 +55,8 @@ function fakeVoice(patch: Partial<VoiceConversation> = {}) {
     mute: vi.fn(),
     audio: { stop: vi.fn(), repeat: vi.fn(), readMore: vi.fn(), voiceOff: vi.fn() },
     hold: { start: vi.fn(() => true), release: vi.fn(), cancel: vi.fn() },
+    press: vi.fn(),
+    cancelTalk: vi.fn(),
     subscribeLevel: (listener) => {
       levels.add(listener);
       return () => {
@@ -630,4 +632,33 @@ it("names a front-model send that did not go out, and one the server refused", a
     .toBeVisible();
   await expect.element(screen.getByText("Not sent: the server refused it")).toBeVisible();
   await expect.element(screen.getByText("May not have been sent")).toBeVisible();
+});
+
+it("a Talk shortcut's opening microphone offers Cancel, and its hold offers Send and Cancel instead of Hold to talk", async () => {
+  const { voice } = fakeVoice({
+    listen: "push-to-talk",
+    state: conversationState({ status: { kind: "opening" } }),
+  });
+  await using screen = await render(strip(voice), { router: false });
+  await expect.element(screen.getByText("Opening microphone")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Send" })).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: "Hold to talk" }))
+    .not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Cancel" }).click();
+  expect(voice.cancelTalk).toHaveBeenCalledOnce();
+
+  await screen.rerender(
+    strip({
+      ...voice,
+      state: conversationState({
+        status: { kind: "capturing" },
+        utterance: { mode: "held", phase: "hearing", text: "", toggled: true },
+      }),
+    }),
+  );
+  await screen.getByRole("button", { name: "Send" }).click();
+  expect(voice.press).toHaveBeenCalledWith("talk");
+  await screen.getByRole("button", { name: "Cancel" }).click();
+  expect(voice.cancelTalk).toHaveBeenCalledTimes(2);
 });

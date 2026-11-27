@@ -152,6 +152,12 @@ here over the last 20 turns.
   screen** and listens again once you have.
 - After a few quiet minutes, or half an hour without a tap, key press or hold, the
   conversation goes to standby and releases the microphone. Press **Resume** to continue.
+- On desktop, **Global shortcuts** in the same settings work from any app while a
+  conversation is open. Press **Talk** once to start talking, even from standby, and again to
+  send; while the window is hidden, a short tone confirms each press. Talk left on for five
+  minutes is kept for you to send or discard rather than sent. **Stop agent** brings the
+  window forward with Stop focused but does not press it, and with a request waiting, **Talk**
+  brings that request forward instead. A shortcut another app holds says so in settings.
 - Only one tab or window of the same app address can hold a conversation or dictate at
   a time.
 

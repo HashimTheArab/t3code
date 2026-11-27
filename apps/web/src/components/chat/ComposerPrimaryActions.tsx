@@ -167,6 +167,7 @@ function StopGenerationButton({
             )}
             onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
             disabled={!canOperateThread || isStopDisabled}
+            data-voice-target="stop"
             onClick={() => {
               if (!canOperateThread || isStopDisabled) return;
               onStopRequested();

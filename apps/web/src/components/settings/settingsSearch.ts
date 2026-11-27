@@ -684,6 +684,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("read aloud speed faster slower reply tts")],
   },
   {
+    id: "voice-conversation-shortcuts",
+    title: msg("Voice conversation global shortcuts"),
+    to: "/settings/voice",
+    searchTerms: [msg("talk push to talk keyboard hotkey stop audio stop agent background")],
+    desktopOnly: true,
+  },
+  {
     id: "speech-language",
     title: msg("Transcription language"),
     to: "/settings/voice",
