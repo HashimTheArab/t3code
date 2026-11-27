@@ -246,7 +246,7 @@ export function createFrontModel(host: FrontModelHost) {
     );
   }
 
-  // `corrected`: the same change already spoke a correction.
+  // `corrected`: none is due, since the same change spoke one or the user cut the turn.
   function addRow(text: string, reason: SpokenRecoveryReason, corrected = false) {
     ledger.send(threadId, {
       text,
@@ -609,9 +609,12 @@ export function createFrontModel(host: FrontModelHost) {
         host.changed();
       });
     },
-    /** Confirmed speech, a hold, Stop audio, Repeat or Read more over the awaited reply. */
+    /**
+     * Confirmed speech, a hold, Stop audio, Repeat or Read more over the awaited reply: the user cut
+     * it, so a delegate it drops is offered back unspoken.
+     */
     barge() {
-      if (turn !== null) cut(turn, { kind: "front-model" }, false);
+      if (turn !== null) cut(turn, { kind: "front-model" }, false, true);
     },
     /**
      * A send before the awaited utterance failed: it is offered back unless already admitted, or

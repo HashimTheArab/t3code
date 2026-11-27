@@ -2567,6 +2567,53 @@ describe("front model", () => {
     });
   });
 
+  it.each<[string, SpeechOutput["kind"], (h: Harness) => Promise<unknown>]>([
+    [
+      "talk-over on a device voice",
+      "device",
+      async (h) => {
+        const onset = h.onset()!;
+        onset.streams[0]!.resolve("ok");
+        onset.events.speechStart("server");
+        onset.events.endpoint({ endSample: h.pass(900), voicedMs: 800, source: "server" });
+        await h.finish(onset, "wait, not that");
+      },
+    ],
+    [
+      "talk-over on a rendered voice",
+      "rendered",
+      async (h) => {
+        await h.sounds[0]!.audible;
+        const onset = h.onset()!;
+        onset.streams[0]!.resolve("ok");
+        onset.events.speechStart("server");
+        onset.events.voiced(600);
+        onset.events.endpoint({ endSample: h.pass(900), voicedMs: 800, source: "server" });
+        await h.finish(onset, "wait, not that");
+      },
+    ],
+    ["Stop audio", "device", async (h) => h.controller.speech.stop()],
+    [
+      "a hold",
+      "device",
+      async (h) => {
+        expect(h.controller.hold.start()).toBe(true);
+        h.controller.hold.cancel();
+      },
+    ],
+  ])("%s cancelling a held delegate speaks no correction", async (_label, output, cancel) => {
+    const { h, link } = await engaged({ output });
+    h.controller.headphones(true);
+    link.emit(delta("Let me pass that on."));
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    h.pass(100);
+    await cancel(h);
+
+    expect(h.items()).toEqual([["run the tests", "unsent", "front-model"]]);
+    expect(await h.drain()).toEqual(["Let me pass that on."]);
+  });
+
   it("on a rendered voice, talk-over that restores the volume lets the held delegate send", async () => {
     const { h, link } = await engaged({ output: "rendered" });
     h.controller.headphones(true);
