@@ -21,6 +21,7 @@ import {
   AuthSettingsWriteScope,
   CLOUD_SPEECH_LABELS,
   CloudSpeechProvider,
+  DEFAULT_SERVER_SETTINGS,
   DEFAULT_SPEECH_POST_PROCESSING_PROMPT,
   type EnvironmentId,
   type EnvironmentSpeechModel,
@@ -89,7 +90,11 @@ import {
   chooseTranscriptCleanup,
   useCleanupGrant,
 } from "../../speech/voiceConsent";
-import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
+import {
+  updateClientSettings,
+  useClientSettings,
+  useUpdateEnvironmentSettings,
+} from "../../hooks/useSettings";
 import { runEnvironmentSpeech } from "../../speech/runEnvironmentSpeech";
 import { createDeviceSpeechOutput, subscribeInstalledVoices } from "../../speech/deviceSpeech";
 import {
@@ -113,10 +118,22 @@ import {
 } from "../../modelSelection";
 import { useTextGenerationTargets } from "../../textGenerators";
 import {
+  useEnvironment,
   useEnvironmentProviders,
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../../state/environments";
+import { isLoopbackHostname } from "../../environments/primary/target";
+import {
+  destinationHost,
+  DIRECT_RELAY_TURNS,
+  FRONT_MODEL_RECOMMENDED_MS,
+  frontModelKey,
+  type FrontModelRuntime,
+  frontModelRuntimes,
+  typicalTime,
+  useVoiceTurns,
+} from "../../speech/frontModel";
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import {
@@ -1623,16 +1640,242 @@ function PhononRow(props: {
 // Phonon is English only, so its Test voice sample stays English in every UI language.
 const PHONON_SAMPLE = "This is how replies will sound.";
 
+const FRONT_MODEL_OFF = "off";
+const ENGINE_BUILT_IN = "built-in";
+const seconds = (ms: number) => (ms / 1000).toFixed(1);
+
+/** Where a pipeline step runs and what of it leaves this machine, under its row. */
+function PipelineFacts(props: { readonly runs: string; readonly leaves: string | null }) {
+  const gt = useGT();
+  return (
+    <span className="flex flex-col gap-0.5" data-voice-pipeline-facts="true">
+      <span>{gt("Runs on: {place}", { place: props.runs })}</span>
+      <span>{props.leaves ?? gt("Nothing leaves this machine.")}</span>
+    </span>
+  );
+}
+
+/** The transcription destination as the pipeline names it. */
+interface SpeechPlace {
+  readonly runs: string;
+  /** Null when audio stays on this machine. */
+  readonly leaves: string | null;
+  /** Where turn detection runs: with the transcriber, except on this device. */
+  readonly endpoints: string;
+}
+
+function useSpeechPlace(destination: ReturnType<typeof useVoiceTranscriptionDestination>) {
+  const gt = useGT();
+  const connection = Option.getOrNull(usePreparedConnection(destination.environmentId));
+  const here = gt("this device");
+  if (destination.device === true) return { runs: here, leaves: null, endpoints: here };
+  const local =
+    connection !== null && isLoopbackHostname(URL.parse(connection.httpBaseUrl)?.hostname ?? "");
+  const server = local ? here : (destination.label ?? gt("your server"));
+  const serverLeaves = local ? null : gt("Your voice, to {server}.", { server });
+  if (destination.cloudProvider !== undefined) {
+    const provider = CLOUD_SPEECH_LABELS[destination.cloudProvider];
+    return {
+      runs: provider,
+      leaves: gt("Your voice, to {provider}.", { provider }),
+      endpoints: server,
+    } satisfies SpeechPlace;
+  }
+  if (destination.environmentId === null) return null;
+  return { runs: server, leaves: serverLeaves, endpoints: server } satisfies SpeechPlace;
+}
+
+/**
+ * The front model row: Off, or a runtime of `environmentId` with its disclosure, measured time
+ * here and revocable consent per destination.
+ */
+function FrontModelRow(props: {
+  readonly environmentId: EnvironmentId | null;
+  readonly runtimes: ReadonlyArray<FrontModelRuntime>;
+  readonly chosen: FrontModelRuntime | null;
+  readonly consent: Readonly<Record<string, boolean>>;
+  readonly turns: ReturnType<typeof useVoiceTurns>;
+}) {
+  const gt = useGT();
+  const setting = useSearchableSetting();
+  const settings = useClientSettings();
+  const updateSettings = useUpdateEnvironmentSettings(props.environmentId);
+  const { chosen, runtimes, consent, turns, environmentId } = props;
+  const measured = (runtime: FrontModelRuntime) => typicalTime(turns[runtime.key], "model");
+  const recommended =
+    runtimes.find((runtime) => {
+      const time = measured(runtime);
+      return (
+        consent[runtime.destination] === true &&
+        time !== null &&
+        time.ms <= FRONT_MODEL_RECOMMENDED_MS
+      );
+    })?.key ?? FRONT_MODEL_OFF;
+  const choose = (key: string) => {
+    if (environmentId === null) return;
+    const runtime = runtimes.find((candidate) => candidate.key === key);
+    const { [environmentId]: _previous, ...others } = settings.voiceFrontModels;
+    void updateClientSettings({
+      voiceFrontModels:
+        runtime === undefined ? others : { ...others, [environmentId]: runtime.selection },
+    });
+  };
+  const optionLabel = (runtime: FrontModelRuntime) =>
+    runtime.billing === "plan"
+      ? gt("{name} (your plan)", { name: runtime.label })
+      : gt("{name} (API key)", { name: runtime.label });
+  const optionHint = (runtime: FrontModelRuntime) => {
+    const time = measured(runtime);
+    return time === null
+      ? gt("Not measured on this device yet")
+      : gt("Typically {seconds} s to its first words here", { seconds: seconds(time.ms) });
+  };
+  const recommendedTag = (
+    <Badge variant="outline" size="sm">
+      {gt("Recommended")}
+    </Badge>
+  );
+  const host = chosen === null ? null : destinationHost(chosen.destination);
+  const allowed = chosen !== null && consent[chosen.destination] === true;
+  return (
+    <SettingsRow
+      {...setting("voice-front-model")}
+      title={gt("Front model", {
+        $context: "the model that answers first in a voice conversation",
+      })}
+      description={gt(
+        "Answers you at once and passes your words on to the agent. Off sends your words straight to the agent.",
+      )}
+      status={
+        chosen === null || host === null ? (
+          <PipelineFacts runs={gt("nowhere: it is off")} leaves={null} />
+        ) : (
+          <span className="flex flex-col gap-0.5">
+            <PipelineFacts
+              runs={host}
+              leaves={gt("What you say and a short summary of this thread, to {host}.", { host })}
+            />
+            <span>
+              {chosen.billing === "plan"
+                ? gt("Uses your plan's limits; no per-token charge.")
+                : gt("Billed per token to this API key.")}
+            </span>
+            <span data-voice-front-model-consent="true">
+              {allowed
+                ? gt("You allowed {host}.", { host })
+                : gt("Asks before the first conversation sends anything to {host}.", { host })}
+            </span>
+          </span>
+        )
+      }
+      control={
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Select
+            value={chosen?.key ?? FRONT_MODEL_OFF}
+            onValueChange={(value) => {
+              if (value !== null) choose(value);
+            }}
+          >
+            <SelectTrigger
+              size="sm"
+              aria-label={gt("Front model")}
+              className="min-w-0 @min-[32rem]/settings-row:max-w-64"
+            >
+              <SelectValue>
+                <span className="truncate">
+                  {chosen === null ? gt("Off: send my words directly") : optionLabel(chosen)}
+                </span>
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              <SelectItem value={FRONT_MODEL_OFF}>
+                <span className="flex flex-col">
+                  <span className="flex items-center gap-1.5">
+                    {gt("Off: send my words directly")}
+                    {recommended === FRONT_MODEL_OFF ? recommendedTag : null}
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    {gt("Nothing leaves this machine for it")}
+                  </span>
+                </span>
+              </SelectItem>
+              {runtimes.map((runtime) => (
+                <SelectItem key={runtime.key} value={runtime.key}>
+                  <span className="flex flex-col">
+                    <span className="flex items-center gap-1.5">
+                      {optionLabel(runtime)}
+                      {recommended === runtime.key ? recommendedTag : null}
+                    </span>
+                    <span className="text-xs text-muted-foreground">{optionHint(runtime)}</span>
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+          {chosen === null ? null : (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                updateSettings({ voiceFrontModelConsent: { [chosen.destination]: !allowed } })
+              }
+            >
+              {allowed
+                ? gt("Revoke", { $context: "withdraw consent for voice replies" })
+                : gt("Allow", { $context: "consent to voice replies" })}
+            </Button>
+          )}
+        </div>
+      }
+    />
+  );
+}
+
 /** Listening mode and the voice and rate replies are read with. */
 function ConversationSettings(props: {
   readonly phononSource: EnvironmentId | null;
   readonly catalog: VoiceModels;
   readonly catalogSource: EnvironmentId | null;
+  readonly destination: ReturnType<typeof useVoiceTranscriptionDestination>;
+  /** Whose runtimes the front model row offers. */
+  readonly frontModelSource: EnvironmentId | null;
 }) {
   const gt = useGT();
   const messages = useMessages();
   const setting = useSearchableSetting();
   const settings = useClientSettings();
+  const speechPlace = useSpeechPlace(props.destination);
+  const frontModelEnvironment = useEnvironment(props.frontModelSource);
+  const serverSettings = frontModelEnvironment?.serverConfig?.settings ?? DEFAULT_SERVER_SETTINGS;
+  const frontModelProviders =
+    useEnvironmentProviders().get(props.frontModelSource ?? ("" as EnvironmentId)) ??
+    EMPTY_SERVER_PROVIDERS;
+  const generatorTargets = useTextGenerationTargets({
+    environmentId: props.frontModelSource,
+    settings: serverSettings,
+    providers: frontModelProviders,
+    projectId: null,
+    selections: [],
+  });
+  const runtimes = frontModelRuntimes({
+    providers: frontModelProviders,
+    textGenerators: serverSettings.textGenerators,
+    generatorModels: new Map(
+      generatorTargets.providers
+        .filter((provider) => Object.hasOwn(serverSettings.textGenerators, provider.instanceId))
+        .map((provider) => [provider.instanceId, provider.models.map(({ slug }) => slug)]),
+    ),
+    resolve: messages,
+  });
+  const choice =
+    props.frontModelSource === null ? null : settings.voiceFrontModels[props.frontModelSource];
+  const chosenRuntime =
+    choice === undefined || choice === null
+      ? null
+      : (runtimes.find((runtime) => runtime.key === frontModelKey(choice)) ?? null);
+  const turns = useVoiceTurns();
+  const typical = typicalTime(turns[chosenRuntime?.key ?? DIRECT_RELAY_TURNS], "response");
   const conversationActive = useVoiceConversationActive();
   const runnable = phononRunnable();
   const phononDevice = useSyncExternalStore(phonon.subscribe, phonon.device);
@@ -1694,9 +1937,47 @@ function ConversationSettings(props: {
   return (
     <SettingsSection id="voice-conversations" title={gt("Conversations")}>
       <SettingsRow
+        {...setting("voice-engine")}
+        title={gt("Engine", { $context: "what runs a voice conversation" })}
+        description={gt(
+          "Built-in runs the four steps below. Realtime voice models will plug in here later.",
+        )}
+        control={
+          <Select value={ENGINE_BUILT_IN}>
+            <SelectTrigger size="sm" aria-label={gt("Voice engine")}>
+              <SelectValue>
+                {gt("Built-in", { $context: "the voice engine T3 Code ships" })}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              <SelectItem value={ENGINE_BUILT_IN}>
+                {gt("Built-in", { $context: "the voice engine T3 Code ships" })}
+              </SelectItem>
+              <SelectItem value="gpt-live" disabled>
+                {gt("GPT-Live (coming later)")}
+              </SelectItem>
+            </SelectPopup>
+          </Select>
+        }
+      />
+      <SettingsRow
         {...setting("voice-conversation-listen")}
-        title={gt("Listening")}
+        title={gt("Hearing you finish")}
         description={`${messages(LISTEN_MODES[settings.voiceConversationListen].hint)}.`}
+        status={
+          <PipelineFacts
+            runs={
+              settings.voiceConversationListen === "push-to-talk"
+                ? gt("this device")
+                : (speechPlace?.endpoints ?? gt("this device"))
+            }
+            leaves={
+              settings.voiceConversationListen === "push-to-talk"
+                ? null
+                : (speechPlace?.leaves ?? null)
+            }
+          />
+        }
         control={
           <Select
             value={settings.voiceConversationListen}
@@ -1728,8 +2009,46 @@ function ConversationSettings(props: {
         }
       />
       <SettingsRow
+        {...setting("voice-conversation-transcription")}
+        title={gt("Speech to text")}
+        description={gt("Turns what you say into the words that are sent.")}
+        status={
+          speechPlace === null ? (
+            gt("Choose where speech is transcribed below.")
+          ) : (
+            <PipelineFacts runs={speechPlace.runs} leaves={speechPlace.leaves} />
+          )
+        }
+        control={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              document.getElementById("voice-transcription")?.scrollIntoView({ block: "start" })
+            }
+          >
+            {gt("Change", { $context: "jump to where speech is transcribed" })}
+          </Button>
+        }
+      />
+      <FrontModelRow
+        environmentId={props.frontModelSource}
+        runtimes={runtimes}
+        chosen={chosenRuntime}
+        consent={serverSettings.voiceFrontModelConsent}
+        turns={turns}
+      />
+      <SettingsRow
         {...setting("voice-conversation-voice")}
         title={gt("Voice", { $context: "the voice replies are read aloud with" })}
+        status={
+          captionsOnly ? (
+            gt("Replies show as captions only.")
+          ) : (
+            <PipelineFacts runs={gt("this device")} leaves={null} />
+          )
+        }
         description={
           phononReady
             ? gt("English replies are read by Phonon, others by a voice installed on this device.")
@@ -1829,6 +2148,38 @@ function ConversationSettings(props: {
           </Select>
         }
       />
+      <SettingsRow
+        {...setting("voice-conversation-summary")}
+        title={gt("Response time and what leaves this machine")}
+        description={
+          typical === null
+            ? gt("Not measured on this device yet. It fills in as you talk.")
+            : chosenRuntime === null
+              ? gt(
+                  "Typically {seconds} s from when you stop talking until your words are sent, over the last {count, plural, one {{count} turn} other {{count} turns}} here.",
+                  { seconds: seconds(typical.ms), count: typical.turns },
+                )
+              : gt(
+                  "Typically {seconds} s from when you stop talking to the first spoken words, over the last {count, plural, one {{count} turn} other {{count} turns}} here.",
+                  { seconds: seconds(typical.ms), count: typical.turns },
+                )
+        }
+      >
+        <ul
+          aria-label={gt("What leaves this machine")}
+          className="list-disc ps-5 pb-3 text-xs text-muted-foreground"
+        >
+          <li>{gt("What you say, as a message to the thread's agent, as typing does.")}</li>
+          {speechPlace?.leaves == null ? null : <li>{speechPlace.leaves}</li>}
+          {chosenRuntime === null ? null : (
+            <li>
+              {gt("What you say and a short summary of this thread, to {host}.", {
+                host: destinationHost(chosenRuntime.destination),
+              })}
+            </li>
+          )}
+        </ul>
+      </SettingsRow>
     </SettingsSection>
   );
 }
@@ -2026,6 +2377,12 @@ export function VoiceSettingsPanel() {
         phononSource={phononSource}
         catalog={catalog}
         catalogSource={prepared?.environmentId ?? null}
+        destination={destination}
+        frontModelSource={
+          settingsScope?.environment?.environmentId ??
+          primaryEnvironmentId ??
+          destination.environmentId
+        }
       />
 
       <SettingsSection id="voice-transcription" title={gt("Transcription")}>

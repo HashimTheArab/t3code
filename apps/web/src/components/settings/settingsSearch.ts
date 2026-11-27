@@ -628,10 +628,40 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("speech voice keyboard hotkey hold toggle auto")],
   },
   {
-    id: "voice-conversation-listen",
-    title: msg("Voice conversation listening"),
+    id: "voice-engine",
+    title: msg("Voice engine"),
     to: "/settings/voice",
-    searchTerms: [msg("talk speak hands-free push-to-talk hold conversation")],
+    searchTerms: [msg("conversation built-in realtime gpt-live speech to speech")],
+  },
+  {
+    id: "voice-conversation-listen",
+    title: msg("Hearing you finish"),
+    to: "/settings/voice",
+    searchTerms: [
+      msg(
+        "voice conversation listening turn detection endpoint talk speak hands-free push-to-talk hold",
+      ),
+    ],
+  },
+  {
+    id: "voice-conversation-transcription",
+    title: msg("Speech to text"),
+    to: "/settings/voice",
+    searchTerms: [msg("voice conversation transcription stt where audio goes")],
+  },
+  {
+    id: "voice-front-model",
+    title: msg("Front model"),
+    to: "/settings/voice",
+    searchTerms: [
+      msg("voice conversation replies direct relay consent claude codex api key privacy latency"),
+    ],
+  },
+  {
+    id: "voice-conversation-summary",
+    title: msg("What leaves this machine"),
+    to: "/settings/voice",
+    searchTerms: [msg("voice conversation response time latency privacy data")],
   },
   {
     id: "voice-conversation-voice",

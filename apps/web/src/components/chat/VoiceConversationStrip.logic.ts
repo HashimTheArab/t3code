@@ -19,6 +19,8 @@ export type VoiceStripPhase =
         | "transcribing"
         | "speaking"
         | "request"
+        | "preview"
+        | "front-model"
         | "editing"
         | "background"
         | "sending"
@@ -43,7 +45,7 @@ export function voiceStripPhase(state: ConversationState, working: boolean): Voi
   }
   // Half-duplex capture stays closed through cues and the echo tail, not just a spoken reply.
   if (state.speech.speaking || state.gate.includes("playback")) return { kind: "speaking" };
-  for (const reason of ["request", "editing", "background"] as const) {
+  for (const reason of ["request", "preview", "front-model", "editing", "background"] as const) {
     if (state.gate.includes(reason)) return { kind: reason };
   }
   if (status.kind === "sending") return { kind: "sending" };

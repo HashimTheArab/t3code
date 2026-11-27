@@ -1,5 +1,5 @@
 import { isStopPhrase, type SpokenSendItem } from "@t3tools/client-runtime/voice-conversation";
-import type { OrchestrationV2Run } from "@t3tools/contracts";
+import type { FrontModelUnavailable, OrchestrationV2Run } from "@t3tools/contracts";
 import { msg, useGT, useMessages } from "gt-react";
 import {
   AudioLinesIcon,
@@ -29,6 +29,7 @@ import {
 
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import type { MessageResolver } from "~/i18n/messages";
+import { destinationHost } from "~/speech/frontModel";
 import type { VoiceConversation } from "~/speech/useVoiceConversation";
 import { Button } from "../ui/button";
 import { Toggle } from "../ui/toggle";
@@ -83,6 +84,10 @@ function phaseLabel(phase: VoiceStripPhase, resolve: MessageResolver): string {
       return resolve(msg("Speaking", { $context: "voice conversation status" }));
     case "request":
       return resolve(msg("Answer on screen"));
+    case "preview":
+      return resolve(msg("Send or discard the rewrite"));
+    case "front-model":
+      return resolve(msg("Voice replies stopped"));
     case "editing":
       return resolve(msg("Paused while you edit a queued message"));
     case "background":
@@ -108,11 +113,42 @@ function deliveryLabel(delivery: SpokenDelivery, resolve: MessageResolver): stri
       return resolve(msg("May not have been sent"));
     case "unsent": {
       const { reason } = delivery;
-      return reason.kind === "request" ||
+      if (
+        reason.kind === "request" ||
         (reason.kind === "refused" && reason.refusal === "request-pending")
-        ? resolve(msg("Not sent: answer the request on screen first"))
-        : resolve(msg("Not sent", { $context: "voice message status" }));
+      ) {
+        return resolve(msg("Not sent: answer the request on screen first"));
+      }
+      if (reason.kind === "refused") return resolve(msg("Not sent: the server refused it"));
+      if (reason.kind === "preceding-unsent") {
+        return resolve(msg("Not sent: the message before it did not send"));
+      }
+      if (reason.kind === "front-model") {
+        return resolve(msg("Not sent: voice replies did not pass it on"));
+      }
+      return resolve(msg("Not sent", { $context: "voice message status" }));
     }
+  }
+}
+
+function frontModelReason(reason: FrontModelUnavailable | null, resolve: MessageResolver) {
+  switch (reason) {
+    case "usage-limit":
+      return resolve(
+        msg("Voice replies hit a usage limit, so your words go straight to the agent."),
+      );
+    case "auth-failed":
+      return resolve(
+        msg("Voice replies could not sign in, so your words go straight to the agent."),
+      );
+    case "consent-required":
+      return resolve(msg("Voice replies need your permission again in Settings → Voice."));
+    case "policy-blocked":
+      return resolve(msg("Your organization's policy blocks the voice reply model."));
+    case "not-configured":
+      return resolve(msg("The voice reply model is not available for this thread."));
+    case null:
+      return resolve(msg("Voice replies stopped working."));
   }
 }
 
@@ -249,6 +285,9 @@ export function VoiceConversationStrip(props: {
     return <ActiveStrip {...props} state={state} />;
   }
   if (cloudNotice !== null) return <CloudNotice voice={props.voice} notice={cloudNotice} />;
+  if (props.voice.frontModelNotice !== null) {
+    return <FrontModelNotice voice={props.voice} notice={props.voice.frontModelNotice} />;
+  }
   // An uncertain or unsent send outlives its conversation, so its way out does too.
   if (!props.voice.sends.some(needsAction)) return null;
   return (
@@ -307,6 +346,120 @@ function CloudNotice(props: {
         </ComposerBanner.Row>
       </ComposerBanner.Root>
     </ComposerBanner.Attachment>
+  );
+}
+
+/** Says where voice replies send the user's words before the first turn there. */
+function FrontModelNotice(props: {
+  readonly voice: VoiceConversation;
+  readonly notice: NonNullable<VoiceConversation["frontModelNotice"]>;
+}) {
+  const gt = useGT();
+  const host = destinationHost(props.notice.destination);
+  return (
+    <ComposerBanner.Attachment>
+      <ComposerBanner.Root data-voice-front-model-notice="true" density="comfortable">
+        <ComposerBanner.Row layout="wrap-actions">
+          <ComposerBanner.Icon>
+            <CloudIcon />
+          </ComposerBanner.Icon>
+          <ComposerBanner.Content>
+            <span>
+              {props.notice.billing === "plan"
+                ? gt(
+                    "Voice replies send what you say and a short summary of this thread to {host}, using your plan's limits. Direct relay sends your words only to the agent.",
+                    { host },
+                  )
+                : gt(
+                    "Voice replies send what you say and a short summary of this thread to {host}, billed to its API key. Direct relay sends your words only to the agent.",
+                    { host },
+                  )}
+            </span>
+          </ComposerBanner.Content>
+          <ComposerBanner.Actions>
+            <Button size="xs" variant="ghost" onClick={props.voice.dismissFrontModelNotice}>
+              {gt("Cancel")}
+            </Button>
+            <Button size="xs" variant="outline" onClick={props.voice.declineFrontModelNotice}>
+              {gt("Use direct relay")}
+            </Button>
+            <Button size="xs" onClick={props.voice.acceptFrontModelNotice}>
+              {gt("Allow and start")}
+            </Button>
+          </ComposerBanner.Actions>
+        </ComposerBanner.Row>
+      </ComposerBanner.Root>
+    </ComposerBanner.Attachment>
+  );
+}
+
+/** The front model's state: its reply, a rewrite to approve, and why it stopped. */
+function FrontModelRows(props: {
+  readonly voice: VoiceConversation;
+  readonly state: NonNullable<NonNullable<VoiceConversation["state"]>["frontModel"]>;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const { state, voice } = props;
+  const stopped = state.mode === "failed" || state.reason !== null;
+  return (
+    <>
+      {state.mode === "on" && (state.link === "connecting" || state.link === "releasing") ? (
+        <p className="text-muted-foreground">{gt("Connecting voice replies…")}</p>
+      ) : null}
+      {state.mode === "direct" || stopped ? (
+        <p
+          className="flex min-w-0 flex-wrap items-center gap-2"
+          data-voice-front-model-status="true"
+        >
+          <span className="min-w-0 text-muted-foreground">
+            {stopped
+              ? frontModelReason(state.reason, m)
+              : gt("Direct relay: your words go straight to the agent.")}
+          </span>
+          <span className="ms-auto flex shrink-0 items-center gap-1">
+            {state.mode === "failed" ? (
+              <Button size="xs" variant="ghost" onClick={() => voice.frontModel.use(false)}>
+                {gt("Switch to direct relay")}
+              </Button>
+            ) : null}
+            <Button size="xs" variant="ghost" onClick={() => voice.frontModel.use(true)}>
+              {gt("Retry front model")}
+            </Button>
+          </span>
+        </p>
+      ) : null}
+      {state.preview === null ? null : (
+        <div className="flex min-w-0 flex-col gap-1" data-voice-rewrite="true">
+          <p className="min-w-0 break-words">
+            {gt("Send: {text}", {
+              $context: "a rewritten voice message",
+              text: state.preview.text,
+            })}
+          </p>
+          <p className="min-w-0 break-words text-muted-foreground">
+            {gt("Heard: {text}", { text: state.preview.heard })}
+          </p>
+          <span className="flex items-center gap-1">
+            <Button size="xs" onClick={() => voice.frontModel.send(state.preview!.id)}>
+              {gt("Send", { $context: "sends a rewritten voice message" })}
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => voice.frontModel.discard(state.preview!.id)}
+            >
+              {gt("Discard")}
+            </Button>
+          </span>
+        </div>
+      )}
+      {state.reply === null || state.reply === "" ? null : (
+        <p className="line-clamp-3 min-w-0 break-words" data-voice-reply="true">
+          {state.reply}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -429,7 +582,7 @@ function ActiveStrip(props: {
                 <PlayIcon />
               </StripButton>
             ) : null}
-            {speech.speaking ? (
+            {speech.speaking || state.frontModel?.replying ? (
               <StripButton label={gt("Stop audio")} onClick={voice.audio.stop}>
                 <SquareIcon />
               </StripButton>
@@ -492,8 +645,16 @@ function ActiveStrip(props: {
               <span className="shrink-0 text-muted-foreground">
                 {deliveryLabel(lastDelivery, m)}
               </span>
+              {voice.latest!.heard === undefined ? null : (
+                <span className="min-w-0 truncate text-muted-foreground">
+                  {gt("heard: {text}", { text: voice.latest!.heard })}
+                </span>
+              )}
             </p>
           ) : null}
+          {state.frontModel === null ? null : (
+            <FrontModelRows voice={voice} state={state.frontModel} />
+          )}
           <SpokenRecoveryRows {...props} />
           {speech.caption === null ? null : (
             <p className="line-clamp-3 min-w-0 break-words" data-voice-caption="true">

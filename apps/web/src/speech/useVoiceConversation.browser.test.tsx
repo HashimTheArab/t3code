@@ -1,12 +1,25 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { type OrchestrationV2Command, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  type OrchestrationV2Command,
+  ProviderInstanceId,
+  ThreadId,
+  type VoiceSessionEvent,
+  VoiceSessionSend,
+  type VoiceSessionStart,
+  WS_METHODS,
+} from "@t3tools/contracts";
 import { type ClientSettings, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import {
   compileResolvedKeybindingsConfig,
   DEFAULT_RESOLVED_KEYBINDINGS,
 } from "@t3tools/shared/keybindings";
+import type * as Cause from "effect/Cause";
 import type * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -25,6 +38,7 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { getRouter } from "~/router";
 import { environmentThreadDetails } from "~/state/threads";
 import {
+  answerRpc,
   assistantItem,
   dispatchedCommands,
   dropSession,
@@ -124,6 +138,10 @@ const THREADS = {
   stopped: threadWithHistory("stopped", 1),
   phonon: threadWithHistory("phonon", 1),
   french: threadWithHistory("french", 1),
+  front: threadWithHistory("front", 1),
+  relay: threadWithHistory("relay", 1),
+  rewrite: threadWithHistory("rewrite", 1),
+  consent: threadWithHistory("consent", 1),
 } satisfies Record<string, FakeThread>;
 
 /** A run that starts, answers and completes, as its events. */
@@ -943,4 +961,165 @@ it("an English conversation whose Phonon copy fails to load says why and replies
     expect(app.devices.spoken.map((segment) => segment.text)).toContain("All tests pass."),
   );
   expect(workers).toEqual([]); // the copy is checked before any worker starts
+});
+
+// The voice session RPC as the server answers it; a test emits each session's events.
+function fakeVoiceSessions() {
+  const sessions: Array<{
+    readonly start: VoiceSessionStart;
+    readonly queue: Queue.Queue<VoiceSessionEvent, Cause.Done>;
+  }> = [];
+  const sent: Array<typeof VoiceSessionSend.Type> = [];
+  const opened = answerRpc(WS_METHODS.voiceSessionOpen, (start: VoiceSessionStart) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const queue = yield* Queue.unbounded<VoiceSessionEvent, Cause.Done>();
+        sessions.push({ start, queue });
+        yield* Queue.offer(queue, {
+          type: "ready",
+          sessionId: `session-${sessions.length}`,
+          capabilities: { input: "transcript", output: "text", bargeIn: "client" },
+        });
+        return Stream.fromQueue(queue);
+      }),
+    ),
+  );
+  const sends = answerRpc(WS_METHODS.voiceSessionSend, (input: typeof VoiceSessionSend.Type) =>
+    Effect.gen(function* () {
+      sent.push(input);
+      if (input.message.type !== "end") return;
+      const { queue } = sessions[Number(input.sessionId.split("-")[1]) - 1]!;
+      yield* Queue.offer(queue, { type: "closed", reason: "ended" });
+      yield* Queue.end(queue);
+    }),
+  );
+  return {
+    sessions,
+    types: () => sent.map(({ message }) => message.type),
+    emit: (index: number, event: VoiceSessionEvent) =>
+      Queue.offerUnsafe(sessions[index]!.queue, event),
+    [Symbol.dispose]: () => {
+      opened[Symbol.dispose]();
+      sends[Symbol.dispose]();
+    },
+  };
+}
+
+const CODEX_FRONT_MODEL = {
+  kind: "providerInstance",
+  instanceId: ProviderInstanceId.make("codex"),
+} as const;
+const frontModelOn = { voiceFrontModels: { [ENVIRONMENT_ID]: CODEX_FRONT_MODEL } };
+const CONSENTED = { settings: { voiceFrontModelConsent: { "https://chatgpt.com": true } } };
+
+it("a chosen front model opens one session per conversation and closes it at End; Off opens none", async () => {
+  using sessions = fakeVoiceSessions();
+  await using app = await openApp(THREADS.front, CONSENTED, frontModelOn);
+  await startListening(app.devices);
+  await vi.waitFor(() =>
+    expect(voice()?.state?.frontModel).toMatchObject({ mode: "on", link: "ready" }),
+  );
+  expect(sessions.sessions.map(({ start }) => start)).toEqual([
+    { threadId: THREADS.front.id, engine: "cascade", history: [], runtime: CODEX_FRONT_MODEL },
+  ]);
+
+  voice()!.end();
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+  expect(sessions.types()).toContain("end");
+
+  await updateClientSettings({ voiceFrontModels: {} });
+  await startListening(app.devices);
+  expect(voice()?.state?.frontModel).toBeNull();
+  expect(sessions.sessions).toHaveLength(1);
+});
+
+it("the palette entry switches the conversation to direct relay and back", async () => {
+  using sessions = fakeVoiceSessions();
+  await using app = await openApp(THREADS.relay, CONSENTED, frontModelOn);
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(voice()?.state?.frontModel?.link).toBe("ready"));
+  const choose = async (name: string) => {
+    openCommandPalette({ query: name });
+    await page.getByRole("option", { name }).click();
+  };
+
+  await choose("Use direct relay");
+  await vi.waitFor(() => expect(voice()?.state?.frontModel?.mode).toBe("direct"));
+  await expect
+    .element(page.getByText("Direct relay: your words go straight to the agent."))
+    .toBeVisible();
+  await choose("Front model on");
+  await vi.waitFor(() =>
+    expect(voice()?.state?.frontModel).toMatchObject({ mode: "on", link: "ready" }),
+  );
+  expect(sessions.sessions).toHaveLength(2);
+});
+
+it("a rewrite shows Send and Discard, and sends only on Send, with what was heard", async () => {
+  using sessions = fakeVoiceSessions();
+  await using app = await openApp(THREADS.rewrite, CONSENTED, frontModelOn);
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(voice()?.state?.frontModel?.link).toBe("ready"));
+  transcribe(await speak(app.devices), "do the second one");
+  await vi.waitFor(() => expect(sessions.types()).toContain("utterance"));
+
+  sessions.emit(0, {
+    type: "reply.delta",
+    replyId: "u1",
+    utteranceId: "u1",
+    text: "Here is what I'd send.",
+  });
+  sessions.emit(0, {
+    type: "delegate",
+    delegationId: "u1",
+    utteranceId: "u1",
+    mode: "rewrite",
+    text: "Rename foo to bar",
+  });
+  sessions.emit(0, { type: "reply.end", replyId: "u1", utteranceId: "u1" });
+  await expect.element(page.getByText("Here is what I'd send.")).toBeVisible();
+  await expect.element(page.getByText("Send: Rename foo to bar")).toBeVisible();
+  await expect.element(page.getByText("Heard: do the second one")).toBeVisible();
+  expect(spokenSends()).toEqual([]);
+
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
+  expect(spokenSends()[0]).toMatchObject({
+    text: "Rename foo to bar",
+    context: { spoken: true, spokenHeard: "do the second one" },
+  });
+  await expect.element(page.getByText("heard: do the second one")).toBeVisible();
+});
+
+it("a front model asks before its first turn to a new destination; Use direct relay opens none", async () => {
+  using sessions = fakeVoiceSessions();
+  const patches: unknown[] = [];
+  using _save = answerRpc(WS_METHODS.serverUpdateSettings, (input: { patch: unknown }) =>
+    Effect.sync(() => {
+      patches.push(input.patch);
+      return DEFAULT_SERVER_SETTINGS;
+    }),
+  );
+  await using app = await openApp(THREADS.consent, {}, frontModelOn);
+  await vi.waitFor(() => expect(voice()?.availability).toBeNull());
+  voice()!.start();
+  await expect
+    .element(
+      page.getByText(
+        /Voice replies send what you say and a short summary of this thread to chatgpt\.com/,
+      ),
+    )
+    .toBeVisible();
+  expect(app.devices.listening).toBe(false);
+
+  await page.getByRole("button", { name: "Use direct relay" }).click();
+  await vi.waitFor(() => expect(voice()?.state?.status).toEqual({ kind: "listening" }));
+  expect(voice()?.state?.frontModel).toBeNull();
+  voice()!.end();
+  await vi.waitFor(() => expect(voice()?.state).toBeNull());
+
+  voice()!.start();
+  await page.getByRole("button", { name: "Allow and start" }).click();
+  await vi.waitFor(() => expect(sessions.sessions).toHaveLength(1));
+  expect(patches).toEqual([{ voiceFrontModelConsent: { "https://chatgpt.com": true } }]);
 });

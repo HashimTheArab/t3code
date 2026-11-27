@@ -129,7 +129,11 @@ import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
 import { threadEnvironment } from "../state/threads";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
-import { hostedVoiceConversation, useVoiceConversationActive } from "~/speech/useVoiceConversation";
+import {
+  hostedVoiceConversation,
+  useVoiceConversationActive,
+  useVoiceDirectRelay,
+} from "~/speech/useVoiceConversation";
 import { sourceControlEnvironment } from "../state/sourceControl";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -530,6 +534,7 @@ function OpenCommandPaletteDialog(props: {
     activeThread?.environmentId ?? ("" as EnvironmentId),
   );
   const voiceActive = useVoiceConversationActive();
+  const voiceDirectRelay = useVoiceDirectRelay();
   const canOperateActiveThread = useEnvironmentScope(
     activeThread?.environmentId ?? null,
     AuthOrchestrationOperateScope,
@@ -1472,6 +1477,19 @@ function OpenCommandPaletteDialog(props: {
         },
       },
     );
+    if (voiceDirectRelay !== null) {
+      actionItems.push({
+        kind: "action",
+        value: "action:voice-front-model",
+        searchTerms: ["voice", "front model", "direct relay", "replies", "conversation"],
+        title: voiceDirectRelay ? gt("Front model on") : gt("Use direct relay"),
+        icon: <AudioLinesIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          const conversation = hostedVoiceConversation();
+          conversation?.frontModel.use(conversation.state?.frontModel?.mode === "direct");
+        },
+      });
+    }
   } else if (activeThread && canOperateActiveThread) {
     const voiceRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
     actionItems.push({
