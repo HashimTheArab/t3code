@@ -153,7 +153,7 @@ here over the last 20 turns.
   environment sends the text read aloud from replies to ElevenLabs, which sees the environment's
   network address, not this device's; your own words are not sent. Anyone who can use voice on
   that environment can bill the key. **Monthly character cap** limits what the environment sends
-  each calendar month (UTC), and the row shows the characters used so far. If the key is missing
+  each calendar month (UTC), and **Manage…** shows the characters used so far. If the key is missing
   or refused, the account is out of quota, the cap is reached, or ElevenLabs cannot be reached,
   replies fall back to Phonon, then a device voice, for the rest of that conversation, and the
   strip says why. **Test voice** in the **Voice** row says how many characters it uses before you
