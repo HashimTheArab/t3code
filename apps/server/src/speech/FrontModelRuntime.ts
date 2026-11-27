@@ -317,10 +317,10 @@ const makeCascadeEngine = (
           Effect.map((grant): FrontModelGrant | FrontModelUnavailable =>
             "unavailable" in grant
               ? grant.unavailable
-              : snapshot.voiceFrontModelConsent[grant.destination] !== true
-                ? "consent-required"
-                : origin !== undefined && grant.destination !== origin
-                  ? "destination-changed"
+              : origin !== undefined && grant.destination !== origin
+                ? "destination-changed"
+                : snapshot.voiceFrontModelConsent[grant.destination] !== true
+                  ? "consent-required"
                   : grant,
           ),
         );

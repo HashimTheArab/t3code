@@ -13,9 +13,12 @@ import {
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient } from "effect/http";
@@ -76,6 +79,9 @@ export class TextGenerators extends Context.Service<
 // are skipped.
 const QUICK_MODEL = /haiku|mini|flash|nano/i;
 const NOT_CHAT = /transcribe|whisper|tts|embed|moderation|image|dall-e|realtime/i;
+// How long eligibility waits on a model list before saying `checking`, so one unreachable API
+// never holds every other runtime's answer.
+const FRONT_MODEL_LIST_WAIT = Duration.seconds(5);
 
 interface CachedModels {
   readonly config: TextGeneratorConfig;
@@ -98,6 +104,17 @@ export const make = Effect.gen(function* () {
   const secrets = yield* SecretResolver.SecretResolver;
   const http = yield* HttpClient.HttpClient;
   const modelCache = yield* Ref.make(new Map<ProviderInstanceId, CachedModels>());
+  const serviceScope = yield* Effect.scope;
+  // Lists eligibility stopped waiting on; a later ask joins one still loading rather than ask again.
+  const listing = yield* Ref.make(
+    new Map<
+      ProviderInstanceId,
+      {
+        readonly config: TextGeneratorConfig;
+        readonly fiber: Fiber.Fiber<ReadonlyArray<TextGeneratorModel>>;
+      }
+    >(),
+  );
   // Settings already drop saved generators under an allow-list; this stops unsaved ones too.
   const allowListed =
     settingsService.managedPolicy?.limits?.providers?.allowedDrivers !== undefined;
@@ -284,7 +301,24 @@ export const make = Effect.gen(function* () {
   ) {
     const resolved = yield* frontModelConfig(settings, id);
     if ("unavailable" in resolved) return { unavailable: resolved.unavailable };
-    const models = yield* modelsFor(id, resolved.config).pipe(Effect.orElseSucceed(() => []));
+    const pending = (yield* Ref.get(listing)).get(id);
+    const fetching =
+      pending !== undefined &&
+      Equal.equals(pending.config, resolved.config) &&
+      pending.fiber.pollUnsafe() === undefined
+        ? pending.fiber
+        : yield* modelsFor(id, resolved.config).pipe(
+            Effect.orElseSucceed(() => []),
+            Effect.forkIn(serviceScope),
+            Effect.tap((fiber) =>
+              Ref.update(listing, (current) =>
+                new Map(current).set(id, { config: resolved.config, fiber }),
+              ),
+            ),
+          );
+    const listed = yield* Fiber.join(fetching).pipe(Effect.timeoutOption(FRONT_MODEL_LIST_WAIT));
+    if (Option.isNone(listed)) return { unavailable: "checking" } as const;
+    const models = listed.value;
     const chat = models.map(({ id: model }) => model).filter((model) => !NOT_CHAT.test(model));
     const model = chat.find((candidate) => QUICK_MODEL.test(candidate)) ?? chat[0];
     return model === undefined ? ({ unavailable: "model-missing" } as const) : { model };

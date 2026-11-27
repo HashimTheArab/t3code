@@ -437,20 +437,26 @@ it.effect("a cascade opens only with a configured and approved generator", () =>
   }),
 );
 
-it.effect("a base URL moved to an unapproved host closes the session before anything is sent", () =>
-  approved((h) =>
-    Effect.gen(function* () {
-      const session = yield* open(h);
-      yield* h.settings.updateSettings({
-        textGenerators: {
-          [ROUTER]: { ...generator, baseUrl: "https://other.test/v1", enabled: true },
-        },
-      });
-      yield* session.send(say("u1", "status"));
-      assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "consent-required" });
-      assert.strictEqual(yield* Queue.size(h.api.calls), 0);
-    }),
-  ),
+// Reported as the move, not the missing consent, so the client drops the old host's history.
+it.effect(
+  "a base URL moved to an unapproved host closes the session as moved, before anything is sent",
+  () =>
+    approved((h) =>
+      Effect.gen(function* () {
+        const session = yield* open(h);
+        yield* h.settings.updateSettings({
+          textGenerators: {
+            [ROUTER]: { ...generator, baseUrl: "https://other.test/v1", enabled: true },
+          },
+        });
+        yield* session.send(say("u1", "status"));
+        assert.deepStrictEqual(yield* session.next, {
+          type: "closed",
+          reason: "destination-changed",
+        });
+        assert.strictEqual(yield* Queue.size(h.api.calls), 0);
+      }),
+    ),
 );
 
 it.effect(
@@ -543,6 +549,41 @@ it.effect(
         ]);
         const encoded = JSON.stringify(encodeEligibility(rows));
         assert.notInclude(encoded, "sk-secret");
+      }),
+    ),
+);
+
+it.effect(
+  "a generator whose model list is slow answers as checking, and the next ask gets that same list",
+  () =>
+    approved((h) =>
+      Effect.gen(function* () {
+        const listed = yield* h.service.frontModels.pipe(Effect.forkScoped);
+        const models = yield* h.api.next;
+        yield* TestClock.adjust("5 seconds");
+        assert.deepStrictEqual(yield* Fiber.join(listed), [
+          {
+            kind: "textGenerator",
+            instanceId: ROUTER,
+            status: { eligible: false, unavailable: "checking" },
+          },
+        ]);
+        models.respond();
+        models.send(
+          JSON.stringify({
+            data: [{ id: "claude-haiku-5-5", display_name: "Haiku" }],
+            has_more: false,
+          }),
+        );
+        models.end();
+        const again = yield* h.service.frontModels;
+        assert.deepStrictEqual(again[0]?.status, {
+          eligible: true,
+          selection: { kind: "textGenerator", instanceId: ROUTER, model: "claude-haiku-5-5" },
+          route: "key",
+          destination: HOST,
+        });
+        assert.strictEqual(yield* Queue.size(h.api.calls), 0);
       }),
     ),
 );
