@@ -1,12 +1,48 @@
 import type { SpeechCustomWords } from "@t3tools/contracts";
 
+import commonWordList from "./commonWords.json" with { type: "json" };
+
 // These scripts are written without spaces, so a neighbor in one of them still ends a word.
 const UNSPACED_SCRIPTS = "\\p{scx=Han}\\p{scx=Hiragana}\\p{scx=Katakana}";
 const LETTER = `[[\\p{L}\\p{M}\\p{N}]--[${UNSPACED_SCRIPTS}]]`;
 const WORD_CHARACTER = `[[\\p{L}\\p{M}\\p{N}\\p{Pc}]--[${UNSPACED_SCRIPTS}]]`;
 const TOKEN = new RegExp(`${LETTER}(?:[^\\s${UNSPACED_SCRIPTS}]*${LETTER})?`, "gv");
 
-/** Fuzzy-matches preferred terms and rewrites aliases to their preferred spelling. */
+// SCOWL's common words (see commonWords.NOTICE) plus everyday technical English it lacks.
+const COMMON_WORDS = new Set([
+  ...commonWordList.words.split(" "),
+  ..."api app apps async backend browser cache config debug dashboard frontend login logout plugin provider runtime schema timeout toggle workflow".split(
+    " ",
+  ),
+]);
+const SUFFIXES: ReadonlyArray<readonly [string, string]> = [
+  ["ies", "y"],
+  ["es", ""],
+  ["s", ""],
+  ["ed", ""],
+  ["ed", "e"],
+  ["ing", ""],
+  ["ing", "e"],
+  ["er", ""],
+  ["er", "e"],
+];
+
+/** Whether `word` is ordinary English, inflections included; case and a possessive are ignored. */
+export function isCommonWord(word: string): boolean {
+  const lower = word.toLowerCase().replace(/['’]s$/u, "");
+  if (COMMON_WORDS.has(lower)) return true;
+  return SUFFIXES.some(
+    ([suffix, stem]) =>
+      lower.length > suffix.length + 2 &&
+      lower.endsWith(suffix) &&
+      COMMON_WORDS.has(lower.slice(0, -suffix.length) + stem),
+  );
+}
+
+/**
+ * Fuzzy-matches preferred terms and rewrites aliases to their preferred spelling. A span of
+ * only common words is rewritten only when it spells a term exactly ("use state", not "use stale").
+ */
 export function makeSpeechTextCorrector(
   words: readonly string[],
   dictionary: SpeechCustomWords = [],
@@ -141,6 +177,7 @@ export function makeSpeechTextCorrector(
         )
           continue;
         const match = bestMatch(text.slice(slice[0]!.start, slice[count - 1]!.end), keys);
+        if (match && match.score > 0 && slice.every(({ value }) => isCommonWord(value))) continue;
         if (
           match &&
           (!best || match.score < best.score || (match.score === best.score && count < best.count))
