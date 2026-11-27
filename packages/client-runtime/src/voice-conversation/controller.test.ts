@@ -2479,6 +2479,7 @@ describe("front model", () => {
     expect(h.submits).toEqual([
       { threadId: THREAD, text: "run the tests", messageId: "m1", commandId: "c1" },
     ]);
+    expect(h.ledger.latest(THREAD)).not.toHaveProperty("heard");
     link.emit(replyEnd());
     expect(await h.drain()).toEqual(["Sure,", "I'll pass that on."]);
     expect(h.submits).toHaveLength(1);
@@ -3018,6 +3019,10 @@ describe("front model", () => {
     ]);
     expect(h.state().frontModel?.preview).toBeNull();
     expect(h.state().gate).not.toContain("preview");
+    expect(h.ledger.latest(THREAD)).toMatchObject({
+      text: "Rename foo to bar in utils.ts",
+      heard: "do the second one",
+    });
     expect(await h.drain()).toEqual(["Here is what I'd send."]);
   });
 

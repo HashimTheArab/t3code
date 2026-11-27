@@ -6,6 +6,7 @@ import {
   type ProviderInstanceId,
   ProviderSessionId,
   type ThreadId,
+  FRONT_MODEL_SUBSCRIPTION_ORIGINS,
 } from "@t3tools/contracts";
 import {
   pickFrontModelProcessEnv,
@@ -50,7 +51,7 @@ import { readClaudeUserSettings } from "./ClaudeSkills.ts";
 // which ships CLI 2.1.321.
 const CLAUDE_FRONT_MODEL_MIN_VERSION = "2.1.321";
 const CLEAR_TIMEOUT = Duration.seconds(2);
-const ANTHROPIC_ORIGIN = "https://api.anthropic.com";
+const ANTHROPIC_ORIGIN = FRONT_MODEL_SUBSCRIPTION_ORIGINS.claudeAgent;
 const FRONT_MODEL_SLUG =
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[ProviderDriverKind.make("claudeAgent")] ??
   "claude-haiku-5-5";

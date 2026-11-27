@@ -1,3 +1,4 @@
+import { FRONT_MODEL_SUBSCRIPTION_ORIGINS } from "@t3tools/contracts";
 import {
   FrontModelError,
   type FrontModelRoute,
@@ -37,7 +38,7 @@ import {
 // The first CLI the isolation below was probed against.
 const CODEX_FRONT_MODEL_MIN_VERSION = "0.171.0";
 const FRONT_MODEL_SLUG = "gpt-6-luna";
-const CHATGPT_ORIGIN = "https://chatgpt.com";
+const CHATGPT_ORIGIN = FRONT_MODEL_SUBSCRIPTION_ORIGINS.codex;
 
 // What Codex turns off for its own title threads, plus plugins, sleep and the REPL.
 const OFF = [

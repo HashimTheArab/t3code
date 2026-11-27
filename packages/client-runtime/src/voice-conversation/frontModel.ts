@@ -248,6 +248,7 @@ export function createFrontModel(host: FrontModelHost) {
     const heard = text === entry.transcript ? undefined : entry.transcript;
     ledger.send(threadId, {
       text,
+      ...(heard === undefined ? {} : { heard }),
       messageId: ids.messageId,
       onFailed: correct,
       submit: (ready) =>

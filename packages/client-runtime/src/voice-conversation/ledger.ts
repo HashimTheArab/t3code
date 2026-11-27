@@ -45,6 +45,7 @@ export interface SpokenSendItem {
 export interface SpokenLatest {
   readonly id: string;
   readonly text: string;
+  readonly heard?: string; // what the user said, when the sent text is a rewrite of it
   readonly messageId: MessageId;
   readonly sent: boolean; // confirmed while still the newest
 }
@@ -65,6 +66,7 @@ export interface SpokenSendLedger {
     threadId: ThreadId,
     input: {
       readonly text: string;
+      readonly heard?: string;
       readonly messageId: MessageId;
       /** Calls `ready()` right before the frame is written; false means it was withdrawn: send nothing. */
       readonly submit: (ready: () => boolean) => Promise<SpokenSubmitOutcome>;
@@ -189,6 +191,7 @@ export function createSpokenSendLedger(): SpokenSendLedger {
       latest.set(threadId, {
         id: record.id,
         text: record.text,
+        ...(input.heard === undefined ? {} : { heard: input.heard }),
         messageId: record.messageId,
         sent: false,
       });

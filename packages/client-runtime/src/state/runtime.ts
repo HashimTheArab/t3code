@@ -565,6 +565,29 @@ function runInEnvironment<A, E, R>(
 }
 
 /**
+ * Runs `effect` in one environment with the client's RPC permission checks, as a command does,
+ * without a command's scheduling; aborting `signal` interrupts it.
+ */
+export function runInEnvironmentGuarded<A, E, R, ER>(
+  registry: AtomRegistry.AtomRegistry,
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, ER>,
+  environmentId: EnvironmentIdType,
+  effect: Effect.Effect<A, E, EnvironmentSupervisor.EnvironmentSupervisor>,
+  signal?: AbortSignal,
+): Promise<A> {
+  const guarded = effect.pipe(
+    Effect.provideService(RpcPermissionGuard, {
+      authorize: (id, method, payload) =>
+        createCommandPermissions(runtime, method).authorize(registry, id, payload),
+    }),
+  );
+  return Effect.runPromise(
+    runInEnvironment(environmentId, guarded).pipe(provideAtomRuntime(registry, runtime)),
+    signal === undefined ? undefined : { signal },
+  );
+}
+
+/**
  * `Atom.makeRefreshOnSignal` subscribes to the signal, so a query that outlives its view on an
  * idle TTL still re-runs on every change. Reading the signal as a dependency instead lets the
  * registry re-run a mounted query right away and only mark an idle one stale, which then

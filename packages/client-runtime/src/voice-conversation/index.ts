@@ -19,6 +19,7 @@ export {
   type UtteranceTranscript,
 } from "./controller.ts";
 export { type ConversationEngine, type EngineLink, type FrontModelState } from "./frontModel.ts";
+export { createSessionEngine, type EnvironmentRunner } from "./session.ts";
 export {
   type ConversationThreadView,
   createSpokenSendLedger,
