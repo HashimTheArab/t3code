@@ -28,4 +28,23 @@ describe("settleListScroll", () => {
 
     expect(settled).toBe(true);
   });
+
+  it("tells a caller that cancelled apart from one that settled", async () => {
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      queueMicrotask(() => callback(0));
+      return 0;
+    });
+    const element = { scrollTop: 4_200, scrollHeight: 5_000, clientHeight: 800 };
+    const list = {
+      getScrollableNode: () => element as unknown as HTMLElement,
+      scrollToOffset: async () => {},
+    };
+    const results = await Promise.all([
+      settleListScroll(list, measuredEndOffset, () => false),
+      settleListScroll(list, measuredEndOffset, () => true),
+    ]);
+    vi.unstubAllGlobals();
+
+    expect(results).toEqual([true, false]);
+  });
 });

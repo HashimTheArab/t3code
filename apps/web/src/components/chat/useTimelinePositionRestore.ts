@@ -11,22 +11,22 @@ const SETTLE_MAX_FRAMES = 60;
  * Index and end scrolling start from estimated row sizes, so they can stop
  * short of a tall row. Corrects against the DOM until the viewport holds the
  * target for two layout frames, the frame budget runs out, the caller cancels,
- * or the target disappears.
+ * or the target disappears. Resolves false only when the caller cancelled.
  */
 export function settleListScroll(
   list: Pick<LegendListRef, "getScrollableNode" | "scrollToOffset">,
   target: (element: HTMLElement) => number | undefined,
   isCancelled: () => boolean,
-): Promise<void> {
+): Promise<boolean> {
   return new Promise((resolve) => {
     let stableFrames = 0;
     let frames = 0;
     const reconcile = () => {
-      if (isCancelled()) return resolve();
+      if (isCancelled()) return resolve(false);
       const element = list.getScrollableNode();
       const offset = element ? target(element) : undefined;
       frames += 1;
-      if (!element || offset === undefined || frames > SETTLE_MAX_FRAMES) return resolve();
+      if (!element || offset === undefined || frames > SETTLE_MAX_FRAMES) return resolve(true);
       if (Math.abs(element.scrollTop - offset) > 1) {
         stableFrames = 0;
         void list.scrollToOffset({ offset, animated: false }).then(() => {
@@ -35,7 +35,7 @@ export function settleListScroll(
         return;
       }
       stableFrames += 1;
-      if (stableFrames >= 2) resolve();
+      if (stableFrames >= 2) resolve(true);
       else requestAnimationFrame(reconcile);
     };
     requestAnimationFrame(reconcile);

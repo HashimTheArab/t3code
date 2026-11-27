@@ -2333,7 +2333,7 @@ export default function ChatView(props: ChatViewProps) {
     const shown = find();
     // A pending request sits at the live end, where the list virtualizes rows away when scrolled up.
     if (shown) shown.focus();
-    else void scrollToEnd().then(() => find()?.focus());
+    else void scrollToEnd().then((settled) => settled && find()?.focus());
   });
 
   useFocusComposerOnThreadOpen(

@@ -62,7 +62,7 @@ function ResumeButton(props: {
     composerRef: props.composerRef,
     persistThreadSettingsForNextTurn: props.persistSettings,
     clearUsageLimitsFor: () => undefined,
-    scrollToEnd: async () => undefined,
+    scrollToEnd: async () => true,
     setThreadError: () => undefined,
   });
   return (

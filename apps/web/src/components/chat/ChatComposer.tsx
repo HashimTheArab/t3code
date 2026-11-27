@@ -377,7 +377,7 @@ export interface ChatComposerHandle {
   };
   validateProviderInput: (providerInput: string) => boolean;
   setMultipleModelSelections: (selections: ReadonlyArray<ModelSelection>) => void;
-  /** Shows Stop beside Send for the current run, so a draft does not hide it. */
+  /** Shows Stop beside Send for the current run, expanding a collapsed composer, so a draft does not hide it. */
   revealStop: () => void;
 }
 
@@ -3544,7 +3544,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }),
       setMultipleModelSelections,
       revealStop: () => {
-        if (canInterrupt) flushSync(() => setStopRevealedThreadId(activeThreadId));
+        if (!canInterrupt) return;
+        // A collapsed phone-width composer shows only Send for a draft; expand it as openControl does.
+        if (composerBlurFrameRef.current !== null) {
+          window.cancelAnimationFrame(composerBlurFrameRef.current);
+          composerBlurFrameRef.current = null;
+        }
+        flushSync(() => {
+          setIsComposerFocused(true);
+          setStopRevealedThreadId(activeThreadId);
+        });
       },
       validateProviderInput: (providerInput: string) => {
         const validationMessage = getComposerSubmissionValidationMessage({

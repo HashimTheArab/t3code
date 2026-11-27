@@ -152,6 +152,7 @@ const LINK_THREAD: FakeThread = {
 const THREADS = {
   voice: threadWithHistory("voice", 1),
   shortcuts: threadWithHistory("shortcuts", 1),
+  shortcutCollapsed: threadWithHistory("shortcut-collapsed", 1),
   shortcutRequest: threadWithQuestion("shortcut-request", "Which file should change?"),
   shortcutLink: LINK_THREAD,
   reconnect: threadWithHistory("reconnect", 1),
@@ -1414,6 +1415,27 @@ it("Talk with a pending question focuses it and captures nothing; Stop agent foc
   await expect.element(editor).toHaveTextContent("a draft");
   expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toEqual([]);
   expect(voice()?.state?.status.kind).not.toBe("paused");
+});
+
+it("Stop agent expands a collapsed phone-width composer with a draft to focus Stop, without stopping", async () => {
+  await page.viewport(390, 844); // a narrow desktop window
+  const thread = THREADS.shortcutCollapsed;
+  await using app = await openApp(thread, {}, SHORTCUTS);
+  using shell = fakeShortcutBridge();
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(shell.requests).toHaveLength(1));
+  const run = runningRun(thread.id, `${thread.id}-run-1`, 2, `${thread.id}-user-1`);
+  await emitThreadEvent(thread.id, { type: "run.created", payload: run });
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.type(editor, "a draft");
+  (editor.element() as HTMLElement).blur(); // T3 Code went behind the editor
+  await expect.element(page.getByRole("button", { name: "Expand composer" })).toBeVisible();
+
+  shell.press("stopAgent");
+  await vi.waitFor(() => expect(focusedTarget()).toBe("stop"));
+  await expect.element(page.getByRole("button", { name: "Stop generation" })).toBeVisible();
+  await expect.element(editor).toHaveTextContent("a draft");
+  expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toEqual([]);
 });
 
 it("Talk with a link card the list unmounted focuses it once scrolled back, capturing nothing", async () => {
