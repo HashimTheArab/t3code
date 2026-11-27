@@ -30,6 +30,9 @@ Core wire invariants:
 - **Voice audio per utterance.** Conversations put microphone audio on the wire only between an
   utterance's onset and its end; listening sends nothing, and a false onset costs at most one short
   stream.
+- **ElevenLabs audio stays compressed.** The relay on `/ws/voice/session` forwards ElevenLabs' mp3
+  (about 16 KB/s) only while a segment is spoken, and stops reading ElevenLabs while the client's
+  socket is backed up. Never decode it to PCM on the server.
 
 ## Server process metrics
 

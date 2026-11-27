@@ -8,6 +8,7 @@ import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequ
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as VoiceSession from "./speech/VoiceSession.ts";
+import * as ElevenLabs from "./speech/ElevenLabs.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
@@ -1530,6 +1531,7 @@ export const layerWsRpc = (
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
       const voiceSessions = yield* VoiceSession.VoiceSessionService;
+      const elevenLabs = yield* ElevenLabs.ElevenLabs;
       const random = yield* SecureRandom.SecureRandom;
       // RPC client ids are only unique within one socket; terminals share viewers across sockets.
       const terminalViewerPrefix = yield* random.uuidV4();
@@ -3791,6 +3793,8 @@ export const layerWsRpc = (
         [WS_METHODS.voiceSessionSend]: (input) =>
           voiceSessions.send(currentSessionId, input.sessionId, input.message),
         [WS_METHODS.voiceFrontModels]: () => voiceSessions.frontModels,
+        [WS_METHODS.voiceElevenLabsUsage]: () => elevenLabs.usage,
+        [WS_METHODS.voiceElevenLabsVoices]: () => elevenLabs.voices,
       });
       const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
       const otherHandlers: Pick<typeof handlers, Exclude<ServerWsRpc, SplitWsRpc>["_tag"]> =
@@ -3824,6 +3828,7 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const voiceSessions = yield* VoiceSession.VoiceSessionService;
+    const elevenLabs = yield* ElevenLabs.ElevenLabs;
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",
@@ -3933,6 +3938,7 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
               Layer.provide(Layer.succeed(VoiceSession.VoiceSessionService, voiceSessions)),
+              Layer.provide(Layer.succeed(ElevenLabs.ElevenLabs, elevenLabs)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

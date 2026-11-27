@@ -59,7 +59,8 @@ import * as FrontModelRuntime from "./speech/FrontModelRuntime.ts";
 import * as VoiceSession from "./speech/VoiceSession.ts";
 import * as CloudSpeech from "./speech/CloudSpeech.ts";
 import { speechHttpApiLayer } from "./speech/http.ts";
-import { speechStreamRouteLayer } from "./speech/stream.ts";
+import { elevenLabsStreamRouteLayer, speechStreamRouteLayer } from "./speech/stream.ts";
+import * as ElevenLabs from "./speech/ElevenLabs.ts";
 import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
@@ -927,6 +928,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
     speechStreamRouteLayer,
+    elevenLabsStreamRouteLayer,
   ),
   McpHttpServer.layer.pipe(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
@@ -969,7 +971,9 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(SpeechModelStore.layer),
     ),
   ),
-  Layer.provide(CloudSpeech.layer.pipe(Layer.provide(SecretResolver.layer))),
+  Layer.provide(
+    Layer.mergeAll(CloudSpeech.layer, ElevenLabs.layer).pipe(Layer.provide(SecretResolver.layer)),
+  ),
   // One registry shared by every connection; the same TextGenerators instance text generation uses.
   Layer.provide(
     VoiceSession.layer.pipe(

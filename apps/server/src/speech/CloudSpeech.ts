@@ -35,7 +35,7 @@ const endpoints = {
 };
 const OPENROUTER_CATALOG_URL =
   "https://openrouter.ai/api/v1/models?output_modalities=transcription&zdr=true";
-const isApiKey = Schema.is(CloudSpeechApiKey);
+export const isApiKey = Schema.is(CloudSpeechApiKey);
 const isModelId = Schema.is(CloudSpeechModelId);
 const sameCredential = Schema.toEquivalence(SettingsSecretValue);
 const OpenRouterCatalog = Schema.Struct({
@@ -43,7 +43,7 @@ const OpenRouterCatalog = Schema.Struct({
 });
 
 /** Vendor requests follow no redirect and carry no trace headers. */
-const executeVendorRequest =
+export const executeVendorRequest =
   (http: HttpClient.HttpClient) => (request: HttpClientRequest.HttpClientRequest) =>
     http
       .execute(request)

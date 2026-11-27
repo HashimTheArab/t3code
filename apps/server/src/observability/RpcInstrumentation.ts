@@ -274,6 +274,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.voiceSessionOpen]: "voice",
   [WS_METHODS.voiceSessionSend]: "voice",
   [WS_METHODS.voiceFrontModels]: "voice",
+  [WS_METHODS.voiceElevenLabsUsage]: "voice",
+  [WS_METHODS.voiceElevenLabsVoices]: "voice",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 const RPC_SPAN_PREFIX = "ws.rpc";

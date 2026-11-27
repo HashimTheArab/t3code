@@ -109,6 +109,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.voiceSessionOpen]: AuthOrchestrationOperateScope,
   [WS_METHODS.voiceSessionSend]: AuthOrchestrationOperateScope,
   [WS_METHODS.voiceFrontModels]: AuthOrchestrationOperateScope,
+  // Usage and voices reveal what the environment's paid account holds and has spent.
+  [WS_METHODS.voiceElevenLabsUsage]: AuthOrchestrationOperateScope,
+  [WS_METHODS.voiceElevenLabsVoices]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 

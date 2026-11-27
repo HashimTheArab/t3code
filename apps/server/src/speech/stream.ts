@@ -1,6 +1,8 @@
+import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import {
   type AuthSessionId,
   AuthOrchestrationOperateScope,
+  ELEVENLABS_STREAM_PATH,
   type CloudSpeechError,
   type ServerSettingsError,
   SPEECH_STREAM_PATH,
@@ -22,6 +24,7 @@ import * as Socket from "effect/socket/Socket";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
+import * as ElevenLabs from "./ElevenLabs.ts";
 import * as SpeechService from "./SpeechService.ts";
 import * as VoiceSession from "./VoiceSession.ts";
 
@@ -273,39 +276,85 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   );
 });
 
+/** A `media`-ticket socket route for operate-scope principals that ends when the session is revoked. */
+const voiceSocketRoute = <E>(
+  path: HttpRouter.PathInput,
+  run: (
+    socket: Socket.Socket,
+    request: HttpServerRequest.HttpServerRequest,
+    principal: AuthSessionId,
+  ) => Effect.Effect<void, E, Scope.Scope>,
+) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const authSessions = yield* SessionStore.SessionStore;
+      return HttpRouter.add(
+        "GET",
+        path,
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          const session = yield* auth
+            .authenticateWebSocketUpgrade(request, "media")
+            .pipe(Effect.result);
+          if (session._tag === "Failure") return HttpServerResponse.empty({ status: 401 });
+          if (!session.success.scopes.includes(AuthOrchestrationOperateScope))
+            return HttpServerResponse.empty({ status: 403 });
+          const socket = yield* request.upgrade;
+          const { sessionId, proofKeyThumbprint } = session.success;
+          yield* Effect.raceFirst(
+            run(socket, request, sessionId).pipe(Effect.scoped),
+            authSessions.awaitInvalidation(sessionId, proofKeyThumbprint).pipe(
+              Effect.catchTags({
+                SessionCredentialVerificationError: (cause) =>
+                  Effect.logError("voice socket session check failed", { cause }),
+              }),
+            ),
+          );
+          return HttpServerResponse.empty();
+        }),
+      );
+    }),
+  );
+
 export const speechStreamRouteLayer = Layer.unwrap(
   Effect.gen(function* () {
-    const auth = yield* EnvironmentAuth.EnvironmentAuth;
-    const authSessions = yield* SessionStore.SessionStore;
     const speech = yield* SpeechService.SpeechService;
     const cloud = yield* CloudSpeech.CloudSpeech;
     const sessions = yield* VoiceSession.VoiceSessionService;
-    return HttpRouter.add(
-      "GET",
-      SPEECH_STREAM_PATH,
-      Effect.gen(function* () {
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        const session = yield* auth
-          .authenticateWebSocketUpgrade(request, "media")
-          .pipe(Effect.result);
-        if (session._tag === "Failure") return HttpServerResponse.empty({ status: 401 });
-        if (!session.success.scopes.includes(AuthOrchestrationOperateScope))
-          return HttpServerResponse.empty({ status: 403 });
-        const socket = yield* request.upgrade;
-        const { sessionId, proofKeyThumbprint } = session.success;
-        yield* Effect.raceFirst(
-          runSpeechSocket(socket, speech, cloud, { sessions, principal: sessionId }).pipe(
-            Effect.scoped,
-          ),
-          authSessions.awaitInvalidation(sessionId, proofKeyThumbprint).pipe(
-            Effect.catchTags({
-              SessionCredentialVerificationError: (cause) =>
-                Effect.logError("speech socket session check failed", { cause }),
-            }),
-          ),
-        );
-        return HttpServerResponse.empty();
-      }),
+    return voiceSocketRoute(SPEECH_STREAM_PATH, (socket, _request, principal) =>
+      runSpeechSocket(socket, speech, cloud, { sessions, principal }),
+    );
+  }),
+);
+
+// Above this the client is not keeping up with the audio, so reading ElevenLabs waits.
+const RELAY_SEND_HIGH_WATER = 256 * 1024;
+
+/** Waits until `transport` holds at most the high-water mark of unsent bytes, or closes. */
+const drainedBelow = (
+  transport: ReturnType<typeof NodeHttpServerRequest.toIncomingMessage>["socket"],
+) =>
+  Effect.callback<void>((resume) => {
+    if (transport.writableLength <= RELAY_SEND_HIGH_WATER || transport.destroyed)
+      return resume(Effect.void);
+    const done = () => resume(Effect.void);
+    transport.once("drain", done);
+    transport.once("close", done);
+    return Effect.sync(() => {
+      transport.off("drain", done);
+      transport.off("close", done);
+    });
+  });
+
+export const elevenLabsStreamRouteLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const elevenLabs = yield* ElevenLabs.ElevenLabs;
+    return voiceSocketRoute(ELEVENLABS_STREAM_PATH, (socket, request) =>
+      elevenLabs.relay(
+        socket,
+        drainedBelow(NodeHttpServerRequest.toIncomingMessage(request).socket),
+      ),
     );
   }),
 );

@@ -460,6 +460,9 @@ import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts
 import {
   FrontModelEligibility,
   VoiceSessionError,
+  ElevenLabsError,
+  ElevenLabsUsage,
+  ElevenLabsVoice,
   VoiceSessionEvent,
   VoiceSessionSend,
   VoiceSessionStart,
@@ -753,6 +756,8 @@ export const WS_METHODS = {
   voiceSessionOpen: "voice.session.open",
   voiceSessionSend: "voice.session.send",
   voiceFrontModels: "voice.frontModels",
+  voiceElevenLabsUsage: "voice.elevenLabs.usage",
+  voiceElevenLabsVoices: "voice.elevenLabs.voices",
 } as const;
 
 const WsVoiceSessionOpenRpc = Rpc.make(WS_METHODS.voiceSessionOpen, {
@@ -767,6 +772,19 @@ const WsVoiceFrontModelsRpc = Rpc.make(WS_METHODS.voiceFrontModels, {
   payload: Schema.Struct({}),
   success: Schema.Array(FrontModelEligibility),
   error: EnvironmentAuthorizationError,
+});
+
+const WsVoiceElevenLabsUsageRpc = Rpc.make(WS_METHODS.voiceElevenLabsUsage, {
+  payload: Schema.Struct({}),
+  success: ElevenLabsUsage,
+  error: Schema.Union([ElevenLabsError, EnvironmentAuthorizationError]),
+});
+
+/** The voices of the account whose key this environment holds. */
+const WsVoiceElevenLabsVoicesRpc = Rpc.make(WS_METHODS.voiceElevenLabsVoices, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(ElevenLabsVoice),
+  error: Schema.Union([ElevenLabsError, EnvironmentAuthorizationError]),
 });
 
 /** Resolves once the session accepted the message, not when the engine answered. */
@@ -2747,6 +2765,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsVoiceSessionOpenRpc,
   WsVoiceSessionSendRpc,
   WsVoiceFrontModelsRpc,
+  WsVoiceElevenLabsUsageRpc,
+  WsVoiceElevenLabsVoicesRpc,
   WsOrchestrationV2DispatchCommandRpc,
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2GetNativeChildWorkRpc,

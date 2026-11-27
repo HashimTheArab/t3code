@@ -747,5 +747,78 @@ export class VoiceSessionError extends Schema.TaggedError<VoiceSessionError>()(
   }
 }
 
+export const ELEVENLABS_STREAM_PATH = "/ws/voice/session";
+/** In code points, as `splitReadAloudText` cuts. */
+const ELEVENLABS_SEGMENT_MAX_CHARS = 3_500;
 export const DEFAULT_ELEVENLABS_MONTHLY_CHARACTER_CAP = 100_000;
 export const ELEVENLABS_MAX_MONTHLY_CHARACTER_CAP = 100_000_000;
+
+export const ElevenLabsVoiceId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9]{1,64}$/));
+export const ElevenLabsVoice = Schema.Struct({
+  id: ElevenLabsVoiceId,
+  name: Schema.String,
+  language: Schema.optionalKey(Schema.String),
+});
+export type ElevenLabsVoice = typeof ElevenLabsVoice.Type;
+/** Characters sent to ElevenLabs in this UTC month. */
+export const ElevenLabsUsage = Schema.Struct({
+  month: Schema.String.check(Schema.isPattern(/^\d{4}-(0[1-9]|1[0-2])$/)),
+  characters: NonNegativeInt,
+});
+export type ElevenLabsUsage = typeof ElevenLabsUsage.Type;
+
+export const ElevenLabsErrorReason = Schema.Literals([
+  "missing-key",
+  "unreadable-key",
+  "rejected-key",
+  "key-changed",
+  // The ElevenLabs account's own quota.
+  "quota",
+  // This environment's monthly cap.
+  "cap-reached",
+  // The usage count cannot be read or written, or the clock is behind its month.
+  "usage-unavailable",
+  // Every relay slot is in use; nothing was cut off.
+  "busy",
+  // ElevenLabs or the client stopped making progress mid-segment.
+  "stalled",
+  "network",
+]);
+export type ElevenLabsErrorReason = typeof ElevenLabsErrorReason.Type;
+
+export class ElevenLabsError extends Schema.TaggedError<ElevenLabsError>()("ElevenLabsError", {
+  reason: ElevenLabsErrorReason,
+}) {
+  override get message() {
+    return `ElevenLabs request refused: ${this.reason}.`;
+  }
+}
+
+/** One socket carries one reply: `start`, then one `segment` at a time, each after the last one's end. */
+export const ElevenLabsStreamCommand = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("start"), voiceId: ElevenLabsVoiceId }),
+  Schema.Struct({
+    type: Schema.Literal("segment"),
+    id: NonNegativeInt,
+    text: TrimmedNonEmptyString.check(
+      Schema.makeFilter((text) => Array.from(text).length <= ELEVENLABS_SEGMENT_MAX_CHARS, {
+        expected: `at most ${ELEVENLABS_SEGMENT_MAX_CHARS} code points`,
+      }),
+    ),
+  }),
+]);
+export type ElevenLabsStreamCommand = typeof ElevenLabsStreamCommand.Type;
+
+/** Binary frames between `ready` and the last `segment-end` are the codec's bytes. */
+export const ElevenLabsStreamEvent = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("ready"),
+    codec: Schema.Literal("mp3"),
+    sampleRate: Schema.Literal(44_100),
+    channels: Schema.Literal(1),
+  }),
+  Schema.Struct({ type: Schema.Literal("segment-end"), id: NonNegativeInt }),
+  // Terminal; the socket then closes. A clean close without one is the idle timeout.
+  Schema.Struct({ type: Schema.Literal("error"), reason: ElevenLabsErrorReason }),
+]);
+export type ElevenLabsStreamEvent = typeof ElevenLabsStreamEvent.Type;
