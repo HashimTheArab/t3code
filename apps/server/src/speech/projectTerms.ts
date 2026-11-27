@@ -26,7 +26,6 @@ function isProjectTerm(token: string): boolean {
     return false;
   }
   if (token.split(/[_-]/u).some((part) => /\d/u.test(part) && HEX.test(part))) return false;
-  if (redact(token) !== token) return false;
   if (/[a-z][A-Z]/u.test(token) || /[_-]/u.test(token)) return true;
   return token.length >= 5 && token !== token.toUpperCase() && !isCommonWord(token);
 }
@@ -118,12 +117,6 @@ const GIT_CONFIG = [
   "submodule.recurse=false",
 ];
 
-/** What a front-model turn may name from the thread's project. */
-export interface ProjectTermsSnapshot {
-  readonly workspace: string | null; // the thread's cwd, which the derived terms come from
-  readonly terms: ReadonlyArray<string>;
-}
-
 export class ProjectTerms extends Context.Service<
   ProjectTerms,
   {
@@ -131,7 +124,7 @@ export class ProjectTerms extends Context.Service<
      * The typed project words, the live branch and the derived terms already at hand; never
      * waits. A missing or expired derivation starts in the background for a later turn.
      */
-    readonly terms: (threadId: ThreadId) => Effect.Effect<ProjectTermsSnapshot>;
+    readonly terms: (threadId: ThreadId) => Effect.Effect<ReadonlyArray<string>>;
     /** Waits for a derivation already started for the thread's workspace, starting none. */
     readonly settled: (threadId: ThreadId) => Effect.Effect<void>;
   }
@@ -224,7 +217,7 @@ const make = Effect.gen(function* () {
 
   const terms = Effect.fn("ProjectTerms.terms")(function* (threadId: ThreadId) {
     const located = yield* locate(threadId);
-    if (located === null) return { workspace: null, terms: [] };
+    if (located === null) return [];
     const typed = yield* settingsService.getSettings.pipe(
       Effect.map((settings) =>
         resolveProjectSettings(settings, located.projectId).settings.speechProjectCustomWords.map(
@@ -244,7 +237,7 @@ const make = Effect.gen(function* () {
       ...(located.branch === null ? [] : [located.branch]),
       ...Option.getOrElse(ready, (): ReadonlyArray<string> => []),
     ];
-    return { workspace: located.cwd, terms: [...new Set(all)] };
+    return [...new Set(all)];
   });
 
   const settled = Effect.fn("ProjectTerms.settled")(function* (threadId: ThreadId) {

@@ -504,7 +504,7 @@ export function CloudVoiceConfiguration({
                 />
                 <span>
                   {gt(
-                    "Also send this project's dictionary words and its name to {company}, to help it recognize them",
+                    "Also send the dictionary words and name of any project you dictate in to {company}, to help it recognize them",
                     { company },
                   )}
                 </span>

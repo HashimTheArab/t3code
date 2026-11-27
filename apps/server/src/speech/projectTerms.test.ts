@@ -157,12 +157,9 @@ describe("ProjectTerms", () => {
         const terms = yield* build(
           layerTerms(root, { worktreePath: null, branch: "feature/voice-d1" }),
         );
-        assert.deepStrictEqual(yield* terms.terms(THREAD), {
-          workspace: root,
-          terms: ["Phonon", "feature/voice-d1"],
-        });
+        assert.deepStrictEqual(yield* terms.terms(THREAD), ["Phonon", "feature/voice-d1"]);
         yield* terms.settled(THREAD);
-        const ready = (yield* terms.terms(THREAD)).terms;
+        const ready = yield* terms.terms(THREAD);
         assert.deepStrictEqual(ready.slice(0, 2), ["Phonon", "feature/voice-d1"]);
         for (const term of [
           "TrackedRunner",
@@ -186,7 +183,7 @@ describe("ProjectTerms", () => {
       const terms = yield* build(layerTerms(root, { worktreePath: null, branch: null }));
       yield* terms.terms(THREAD);
       yield* terms.settled(THREAD);
-      assert.deepStrictEqual((yield* terms.terms(THREAD)).terms, ["Phonon"]);
+      assert.deepStrictEqual(yield* terms.terms(THREAD), ["Phonon"]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -217,7 +214,7 @@ describe("ProjectTerms", () => {
       );
       yield* terms.terms(THREAD);
       yield* terms.settled(THREAD);
-      const ready = (yield* terms.terms(THREAD)).terms;
+      const ready = yield* terms.terms(THREAD);
       assert.deepStrictEqual([...ready].sort(), ["Phonon", "wholeModule", "wholeSymbol"]);
       assert.strictEqual(seen.length, 2);
       for (const input of seen) {

@@ -160,12 +160,7 @@ it("shows the pipeline in four rows, where each runs, and what leaves as the fro
     .toBeVisible();
   await page.getByRole("button", { name: "Allow" }).click();
   await vi.waitFor(() =>
-    expect(settings.patches).toEqual([
-      {
-        voiceFrontModelConsent: { "https://chatgpt.com": true },
-        voiceFrontModelProjectTerms: { "https://chatgpt.com": true },
-      },
-    ]),
+    expect(settings.patches).toEqual([{ voiceFrontModelConsent: { "https://chatgpt.com": true } }]),
   );
 
   // ElevenLabs is offered only by a server that relays it.
@@ -194,37 +189,18 @@ it("revokes a destination's consent by its full origin, whether or not a front m
   await page.getByRole("button", { name: "Revoke http://api.example.test", exact: true }).click();
   await vi.waitFor(() =>
     expect(settings.patches).toEqual([
-      {
-        voiceFrontModelConsent: { "http://api.example.test": false },
-        voiceFrontModelProjectTerms: { "http://api.example.test": false },
-      },
+      { voiceFrontModelConsent: { "http://api.example.test": false } },
     ]),
   );
   settings.patches.length = 0;
 
   await page.getByRole("combobox", { name: "Front model" }).click();
   await page.getByRole("option", { name: /Codex \(your plan\)/ }).click();
-  // Allowed before project names were disclosed: renewing it is one more Allow.
-  await expect
-    .element(page.getByText("You allowed https://chatgpt.com without project names."))
-    .toBeVisible();
-  await page.getByRole("button", { name: "Allow" }).click();
-  await vi.waitFor(() =>
-    expect(settings.patches).toEqual([
-      {
-        voiceFrontModelConsent: { "https://chatgpt.com": true },
-        voiceFrontModelProjectTerms: { "https://chatgpt.com": true },
-      },
-    ]),
-  );
-  settings.patches.length = 0;
+  await expect.element(page.getByText("You allowed https://chatgpt.com.")).toBeVisible();
   await page.getByRole("button", { name: "Revoke https://chatgpt.com" }).click();
   await vi.waitFor(() =>
     expect(settings.patches).toEqual([
-      {
-        voiceFrontModelConsent: { "https://chatgpt.com": false },
-        voiceFrontModelProjectTerms: { "https://chatgpt.com": false },
-      },
+      { voiceFrontModelConsent: { "https://chatgpt.com": false } },
     ]),
   );
 });
@@ -307,10 +283,7 @@ it("offers Claude on a custom endpoint by its host, asks consent for that origin
   await page.getByRole("button", { name: "Allow" }).click();
   await vi.waitFor(() =>
     expect(settings.patches).toEqual([
-      {
-        voiceFrontModelConsent: { "http://127.0.0.1:8317": true },
-        voiceFrontModelProjectTerms: { "http://127.0.0.1:8317": true },
-      },
+      { voiceFrontModelConsent: { "http://127.0.0.1:8317": true } },
     ]),
   );
 });

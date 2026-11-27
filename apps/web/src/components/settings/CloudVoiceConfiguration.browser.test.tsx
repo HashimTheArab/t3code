@@ -275,7 +275,8 @@ it("sharing project words is a new grant, off until checked and again for anothe
     async (screen) => {
       const destination = screen.getByRole("combobox", { name: "Transcribe with" });
       const share = page.getByRole("checkbox", {
-        name: /Also send this project's dictionary words and its name to/,
+        // One device-wide grant, so the box names every project, not just this one.
+        name: /Also send the dictionary words and name of any project you dictate in to/,
       });
       await destination.click();
       await page.getByRole("option", { name: "Grok Voice Transcribe via Laptop" }).click();

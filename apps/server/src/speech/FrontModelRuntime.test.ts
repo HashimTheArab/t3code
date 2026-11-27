@@ -114,7 +114,8 @@ interface Workspace {
 
 /**
  * Instances, threads and projects are data the engine reads; `instances` holds what the registry
- * has. `onThreadRead(n)` runs at the nth thread read, which each eligibility check makes once.
+ * has. `onThreadRead(n)` runs at the nth thread read, which each eligibility check and each
+ * project-terms lookup makes once.
  * Without a `workspace` the thread's project is gone, so it has no project terms.
  */
 const layerData = (
@@ -1401,9 +1402,10 @@ describe("warm Claude front model", () => {
           assert.strictEqual(yield* h.cli.pendingTurns, 0);
         }),
       {
-        // Read 2 is the turn's own check; the guard before the hand-off is read 3.
+        // Open reads 1 and 2. The turn's own check is read 3, its project terms read 4, and the
+        // guard before the hand-off read 5.
         onThreadRead: (read, settings) =>
-          read === 2
+          read === 4
             ? settings
                 .updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } })
                 .pipe(Effect.orDie, Effect.asVoid)
@@ -1452,7 +1454,7 @@ describe("warm Claude front model", () => {
         }),
       {
         onThreadRead: (read) =>
-          read === 3 && holding !== undefined
+          read === 5 && holding !== undefined
             ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(holding)))
             : Effect.void,
       },
@@ -1475,9 +1477,9 @@ describe("warm Claude front model", () => {
           assert.strictEqual(yield* h.cli.pendingTurns, 0);
         }),
       {
-        // Read 2 is the pre-warm's own check.
+        // Read 3 is the pre-warm's own check, after open's check and project terms.
         onThreadRead: (read, settings) =>
-          read === 2
+          read === 3
             ? settings
                 .updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } })
                 .pipe(Effect.orDie, Effect.asVoid)
@@ -1677,10 +1679,9 @@ const workspaces = Effect.gen(function* () {
   return { alpha, beta, workspace: { root: alpha, shell } satisfies Workspace };
 }).pipe(Effect.provide(VcsProcess.layer));
 
-/** `approved` over a thread in `workspace`, with the project's names allowed by `patch`. */
+/** `approved` over a thread in `workspace`, whose consent also covers the project's names. */
 const withProject = <A, E>(
   workspace: Workspace,
-  patch: ServerSettingsPatch,
   test: (
     h: Harness & { readonly terms: ProjectTerms.ProjectTerms["Service"] },
   ) => Effect.Effect<A, E, Scope.Scope | FileSystem.FileSystem>,
@@ -1689,7 +1690,7 @@ const withProject = <A, E>(
     const api = yield* makeFakeModelApi();
     const context = yield* Layer.build(
       layerVoice(
-        ServerSettings.layerTest({ ...configured, ...typedWords, ...patch } as never),
+        ServerSettings.layerTest({ ...configured, ...typedWords } as never),
         undefined,
         layerData(Ref.makeUnsafe<ProviderInstance | undefined>(undefined), undefined, workspace),
       ),
@@ -1717,15 +1718,13 @@ const turnMessage = Effect.fn("test.turnMessage")(function* (
   return userMessage(call.json);
 });
 
-const ALLOWED = { voiceFrontModelProjectTerms: { [HOST]: true } } satisfies ServerSettingsPatch;
-
 describe("project terms in the front model's turn", () => {
   it.effect(
     "each turn starts a missing derivation and reads only finished ones, across a move and an expiry",
     () =>
       Effect.gen(function* () {
         const { alpha, beta, workspace } = yield* workspaces;
-        yield* withProject(workspace, ALLOWED, (h) =>
+        yield* withProject(workspace, (h) =>
           Effect.gen(function* () {
             const session = yield* open(h);
             // Opening started the derivation; the first turn does not wait for it.
@@ -1762,26 +1761,10 @@ describe("project terms in the front model's turn", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("consent without the project-terms grant sends no names and derives none", () =>
-    Effect.gen(function* () {
-      const { workspace } = yield* workspaces;
-      yield* withProject(workspace, {}, (h) =>
-        Effect.gen(function* () {
-          const session = yield* open(h);
-          const message = yield* turnMessage(h, session, "u1");
-          assert.notInclude(message, TERMS_HEADING);
-          assert.notInclude(message, "Phonon");
-          yield* h.terms.settled(THREAD);
-          assert.notInclude(yield* turnMessage(h, session, "u2"), "alphaHelper");
-        }),
-      );
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
-
   it.effect("the terms fit beside the pushed block, which keeps the state within its cap", () =>
     Effect.gen(function* () {
       const { workspace } = yield* workspaces;
-      yield* withProject(workspace, ALLOWED, (h) =>
+      yield* withProject(workspace, (h) =>
         Effect.gen(function* () {
           const session = yield* open(h);
           const state = (message: string) =>
@@ -1800,7 +1783,8 @@ describe("project terms in the front model's turn", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("a warm Claude CLI closes before a turn in another workspace", () =>
+  // Its conversation is cleared after every turn, so it holds no workspace's names to carry over.
+  it.effect("a warm Claude CLI stays warm across a workspace move and names only the new one", () =>
     Effect.gen(function* () {
       const { beta, workspace } = yield* workspaces;
       yield* subscription(
@@ -1816,18 +1800,17 @@ describe("project terms in the front model's turn", () => {
             yield* session.next;
             yield* session.next;
 
-            // The CLI kept its process, so it would hold the first workspace's names.
             yield* Ref.set(workspace.shell, { worktreePath: beta, branch: branch("trunk-two") });
             yield* session.send(say("u2", "status"));
             const second = yield* h.cli.nextTurn;
-            assert.isTrue(warm.exited, "the old CLI exited before the new turn");
-            assert.notStrictEqual(second.child, warm);
+            assert.strictEqual(second.child, warm);
+            assert.isFalse(warm.exited);
             assert.notInclude(second.content, "trunk-one");
             assert.include(second.content, "trunk-two");
-            assert.strictEqual(h.cli.children.length, 2);
+            assert.strictEqual(h.cli.children.length, 1);
           }),
         {
-          settings: { ...typedWords, voiceFrontModelProjectTerms: { [ANTHROPIC]: true } },
+          settings: typedWords,
           workspace,
         },
       );

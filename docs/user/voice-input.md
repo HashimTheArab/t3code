@@ -40,8 +40,8 @@ If a key is already saved, just confirm the provider. After
 you stop, the environment forwards your recording and your personal dictionary terms
 to the selected provider, which bills its API account. The project's dictionary and
 name stay on the environment, which applies their spellings after transcription,
-unless you check **Also send this project's dictionary words and its name** in the
-same dialog. Changing that box is a new choice: a recording or conversation in
+unless you check **Also send the dictionary words and name of any project you dictate in** in
+the same dialog; that covers every project you dictate in on this device. Changing that box is a new choice: a recording or conversation in
 progress stops, and the next one follows it. No local model download or chat
 subscription is needed. Switch back to **This device** on mobile or **Off** on
 web and desktop to stop sharing. Removing the key stops that provider for everyone
@@ -219,9 +219,7 @@ provider. A conversation stays with the address it started on; if that address c
 stops and **Retry front model** starts a new one there.
 
 Nothing is sent to a front model's destination until you **Allow** it in the same row; until
-then a conversation says so and offers **Switch to direct relay**. A destination you allowed
-before project names were added reads "without project names": conversations there work
-without them until you choose **Allow** again. Each allowed destination
+then a conversation says so and offers **Switch to direct relay**. Each allowed destination
 stays listed in the row, even with the front model off, and **Revoke** beside it withdraws that
 permission for every device on that server; an open conversation stops using the front model at
 its next turn. If the front model stops working,
