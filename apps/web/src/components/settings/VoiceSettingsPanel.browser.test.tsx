@@ -1342,6 +1342,62 @@ describe("Phonon", () => {
     });
   });
 
+  it("Test voice that falls back from Phonon says why under the Voice row", async () => {
+    using resources = new DisposableStack();
+    using _source = source({ voices: false });
+    const previous = getClientSettings();
+    resources.defer(() => __setClientSettingsForTests(previous));
+    __setClientSettingsForTests({ ...previous, speechLanguage: "en" });
+    const spoken: string[] = [];
+    resources.use(
+      stubGlobal(
+        "SpeechSynthesisUtterance",
+        class {
+          voice: unknown = null;
+          lang = "";
+          rate = 1;
+          onend: (() => void) | null = null;
+          constructor(readonly text: string) {}
+        },
+      ),
+    );
+    resources.use(
+      stubGlobal(
+        "speechSynthesis",
+        Object.assign(new EventTarget(), {
+          paused: false,
+          getVoices: () => [
+            { localService: true, lang: "en-GB", name: "Daniel", voiceURI: "daniel" },
+          ],
+          cancel() {},
+          resume() {},
+          speak(utterance: { text: string; onend: () => void }) {
+            spoken.push(utterance.text);
+            utterance.onend();
+          },
+        }),
+      ),
+    );
+    // Stand-in files fail their hashes, so loading the engine fails before any worker starts.
+    const cache = await caches.open("t3code-voice-files-v1");
+    for (const file of PHONON_VOICE.files) {
+      await cache.put(`https://t3code-voice.invalid/${file.sha256}`, new Response("stand-in"));
+    }
+    await using screen = await renderPanel(resources);
+    await expect
+      .element(screen.getByRole("combobox", { name: "Reply voice" }))
+      .toHaveTextContent("Automatic (Phonon)");
+    await userEvent.click(screen.getByRole("button", { name: "Test voice" }));
+    await vi.waitFor(() => expect(spoken).toEqual(["This is how replies will sound."]));
+    await expect
+      .element(
+        screen.getByText(
+          "The Phonon copy on this device is damaged, so replies use a device voice. Download it again in Settings.",
+        ),
+      )
+      .toBeVisible();
+  });
+
   it("keeps a device copy removable when the source lists no voices", async () => {
     using resources = new DisposableStack();
     using _source = source({ voices: false });

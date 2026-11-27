@@ -753,7 +753,8 @@ export function useVoiceConversation(input: {
   const destination = useVoiceTranscriptionDestination();
   const config = useEnvironment(threadRef.environmentId)?.serverConfig;
   const spokenMessages = config?.environment.capabilities.spokenMessages === true;
-  const voiceSessions = config?.environment.capabilities.voiceSessions === true;
+  // A server that cannot keep a conversation on one host gets direct relay.
+  const voiceSessions = config?.environment.capabilities.voiceFrontModels === true;
   const currentSession = useAtomValue(connectionAtom(threadRef.environmentId), connectedSession);
   const transcriptionHost = useAtomValue(
     connectionAtom(destination.device ? null : destination.environmentId),

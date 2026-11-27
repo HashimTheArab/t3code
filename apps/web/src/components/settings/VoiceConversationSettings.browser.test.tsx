@@ -1,6 +1,11 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-import { DEFAULT_SERVER_SETTINGS, WS_METHODS } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  type FrontModelEligibility,
+  ProviderInstanceId,
+  WS_METHODS,
+} from "@t3tools/contracts";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { expect, it, vi } from "vite-plus/test";
@@ -14,6 +19,8 @@ import { getRouter } from "~/router";
 import { chooseAudioDestination } from "~/speech/voiceConsent";
 import {
   answerRpc,
+  CLAUDE_PROVIDER,
+  CODEX_PROVIDER,
   ENVIRONMENT_ID,
   installFakeEnvironment,
   threadWithHistory,
@@ -36,11 +43,30 @@ vi.mock(
 
 const THREAD = threadWithHistory("settings", 1);
 
-/** Voice Settings against a server with a signed-in Codex, recording settings saves. */
+const CODEX_ROW: FrontModelEligibility = {
+  kind: "providerInstance",
+  instanceId: ProviderInstanceId.make(String(CODEX_PROVIDER.instanceId)),
+  status: {
+    eligible: true,
+    selection: {
+      kind: "providerInstance",
+      instanceId: ProviderInstanceId.make(String(CODEX_PROVIDER.instanceId)),
+    },
+    route: "subscription",
+    destination: "https://chatgpt.com",
+  },
+};
+
+/**
+ * Voice Settings against a server with a signed-in Codex, recording settings saves. `rows` is what
+ * the server's eligibility answers.
+ */
 async function openVoiceSettings(
   settings: Record<string, unknown> = {},
   clientSettings: Partial<typeof DEFAULT_CLIENT_SETTINGS> = {},
   capabilities: Record<string, unknown> = {},
+  rows: ReadonlyArray<FrontModelEligibility> = [CODEX_ROW],
+  providers: ReadonlyArray<unknown> = [CODEX_PROVIDER],
 ) {
   const resources = new AsyncDisposableStack();
   resources.use(
@@ -49,11 +75,14 @@ async function openVoiceSettings(
         voiceTranscription: true,
         spokenMessages: true,
         voiceSessions: true,
+        voiceFrontModels: true,
         ...capabilities,
       },
       settings,
+      providers,
     }),
   );
+  resources.use(answerRpc(WS_METHODS.voiceFrontModels, () => Effect.succeed(rows)));
   // A host with no native speech: the catalog loads empty instead of failing.
   const served = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
@@ -100,7 +129,8 @@ it("shows the pipeline in four rows, where each runs, and what leaves as the fro
   }
   // Its own server on this machine: hearing, transcription and the voice stay here.
   await expect.element(page.getByText("Runs on: this device").nth(2)).toBeVisible();
-  await expect.element(page.getByText("Runs on: nowhere: it is off")).toBeVisible();
+  // Off runs nowhere, so its row names no place at all.
+  await expect.element(page.getByText(/Runs on: (nowhere|off)/)).not.toBeInTheDocument();
   await expect
     .element(page.getByRole("combobox", { name: "Front model" }))
     .toHaveTextContent("Off: send my words directly");
@@ -115,10 +145,14 @@ it("shows the pipeline in four rows, where each runs, and what leaves as the fro
     .toBeVisible();
   await page.getByRole("option", { name: /Codex \(your plan\)/ }).click();
   await expect
-    .element(leaves().getByText("What you say and a short summary of this thread, to chatgpt.com."))
+    .element(
+      leaves().getByText(
+        "What you say and a short summary of this thread go to https://chatgpt.com.",
+      ),
+    )
     .toBeVisible();
   await expect
-    .element(page.getByText("Nothing goes to chatgpt.com until you allow it here."))
+    .element(page.getByText("Nothing goes to https://chatgpt.com until you allow it here."))
     .toBeVisible();
   await page.getByRole("button", { name: "Allow" }).click();
   await vi.waitFor(() =>
@@ -132,26 +166,31 @@ it("shows the pipeline in four rows, where each runs, and what leaves as the fro
     .toHaveAttribute("aria-disabled", "true");
 });
 
-it("revokes a destination's consent whether or not a front model is chosen", async () => {
+it("revokes a destination's consent by its full origin, whether or not a front model is chosen", async () => {
   await using settings = await openVoiceSettings({
-    voiceFrontModelConsent: { "https://chatgpt.com": true, "https://api.example.test": true },
+    voiceFrontModelConsent: {
+      "https://chatgpt.com": true,
+      "https://api.example.test": true,
+      "http://api.example.test": true,
+    },
   });
   // Off: grants stay on the server, so each stays listed and revocable.
   await expect
     .element(page.getByRole("combobox", { name: "Front model" }))
     .toHaveTextContent("Off: send my words directly");
-  await page.getByRole("button", { name: "Revoke api.example.test" }).click();
+  // Two schemes on one host are two grants, each revoked alone.
+  await page.getByRole("button", { name: "Revoke http://api.example.test", exact: true }).click();
   await vi.waitFor(() =>
     expect(settings.patches).toEqual([
-      { voiceFrontModelConsent: { "https://api.example.test": false } },
+      { voiceFrontModelConsent: { "http://api.example.test": false } },
     ]),
   );
   settings.patches.length = 0;
 
   await page.getByRole("combobox", { name: "Front model" }).click();
   await page.getByRole("option", { name: /Codex \(your plan\)/ }).click();
-  await expect.element(page.getByText("You allowed chatgpt.com.")).toBeVisible();
-  await page.getByRole("button", { name: "Revoke chatgpt.com" }).click();
+  await expect.element(page.getByText("You allowed https://chatgpt.com.")).toBeVisible();
+  await page.getByRole("button", { name: "Revoke https://chatgpt.com" }).click();
   await vi.waitFor(() =>
     expect(settings.patches).toEqual([
       { voiceFrontModelConsent: { "https://chatgpt.com": false } },
@@ -167,9 +206,12 @@ it("keeps a saved front model that is no longer offered visible, and Off clears 
   );
   const picker = page.getByRole("combobox", { name: "Front model" });
   await expect.element(picker).toHaveTextContent("claude-work (unavailable)");
+  // It sends nowhere now, so nothing claims a destination and nothing asks to allow one.
   await expect
-    .element(leaves().getByText("What you say and a short summary of this thread, to claude-work."))
+    .element(page.getByText("Not offered here now. Choose Off to stop using it."))
     .toBeVisible();
+  await expect.element(leaves().getByText(/claude-work/)).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "Allow" })).not.toBeInTheDocument();
 
   await picker.click();
   await page.getByRole("option", { name: /Off: send my words directly/ }).click();
@@ -177,8 +219,8 @@ it("keeps a saved front model that is no longer offered visible, and Off clears 
   expect(getClientSettings().voiceFrontModels).toEqual({});
 });
 
-it("offers no front model on a server that takes spoken messages but opens no voice sessions", async () => {
-  await using _settings = await openVoiceSettings({}, {}, { voiceSessions: false });
+it("offers no front model on a server that cannot list where front models would send", async () => {
+  await using _settings = await openVoiceSettings({}, {}, { voiceFrontModels: false });
   await page.getByRole("combobox", { name: "Front model" }).click();
   await expect
     .element(page.getByRole("option", { name: /Off: send my words directly/ }))
@@ -186,4 +228,55 @@ it("offers no front model on a server that takes spoken messages but opens no vo
   await expect
     .element(page.getByRole("option", { name: /Codex \(your plan\)/ }))
     .not.toBeInTheDocument();
+});
+
+it("offers Claude on a custom endpoint by its host, asks consent for that origin, and lists Codex as refused with why", async () => {
+  const claude = ProviderInstanceId.make(String(CLAUDE_PROVIDER.instanceId));
+  await using settings = await openVoiceSettings(
+    {},
+    {},
+    {},
+    [
+      {
+        kind: "providerInstance",
+        instanceId: claude,
+        status: {
+          eligible: true,
+          selection: { kind: "providerInstance", instanceId: claude },
+          route: "endpoint",
+          destination: "http://127.0.0.1:8317",
+        },
+      },
+      {
+        kind: "providerInstance",
+        instanceId: CODEX_ROW.instanceId,
+        status: { eligible: false, unavailable: "codex-custom-provider" },
+      },
+    ],
+    [CODEX_PROVIDER, CLAUDE_PROVIDER],
+  );
+  await page.getByRole("combobox", { name: "Front model" }).click();
+  const codex = page.getByRole("option", { name: /Codex/ });
+  await expect.element(codex).toHaveAttribute("aria-disabled", "true");
+  await expect
+    .element(
+      codex.getByText("Codex uses a custom model provider; voice replies need a ChatGPT sign-in."),
+    )
+    .toBeVisible();
+  await page.getByRole("option", { name: /Claude via 127\.0\.0\.1:8317/ }).click();
+  await expect
+    .element(
+      leaves().getByText(
+        "What you say and a short summary of this thread go to http://127.0.0.1:8317.",
+      ),
+    )
+    .toBeVisible();
+  // A proxy is neither the user's plan nor billed per token here, so neither is claimed.
+  await expect.element(page.getByText(/your plan's limits|per token/)).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Allow" }).click();
+  await vi.waitFor(() =>
+    expect(settings.patches).toEqual([
+      { voiceFrontModelConsent: { "http://127.0.0.1:8317": true } },
+    ]),
+  );
 });

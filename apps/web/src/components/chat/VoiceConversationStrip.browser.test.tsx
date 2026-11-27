@@ -599,6 +599,15 @@ it("a stopped or fallen-back front model says why and offers both ways back", as
     .not.toBeInTheDocument();
   await expect.element(screen.getByRole("button", { name: "Retry front model" })).toBeVisible();
 
+  // After Switch to direct relay nothing failed is left: only direct relay shows.
+  await screen.rerender(withFrontModel(frontModel({ mode: "direct", link: null, reason: null })));
+  await expect
+    .element(screen.getByText("Direct relay: your words go straight to the agent."))
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Retry front model" }))
+    .not.toBeInTheDocument();
+
   await screen.rerender(withFrontModel(frontModel({ link: "connecting" })));
   await expect.element(screen.getByText("Connecting voice replies…")).toBeVisible();
 });
