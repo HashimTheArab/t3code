@@ -2614,6 +2614,30 @@ describe("front model", () => {
     expect(await h.drain()).toEqual(["Let me pass that on."]);
   });
 
+  it("a correction for a send that fails during talk-over waits until the utterance ends", async () => {
+    const { h, link } = await engaged({ output: "rendered" });
+    h.controller.headphones(true);
+    link.emit(verbatim());
+    link.emit(replyEnd());
+    expect(h.texts()).toEqual(["run the tests"]);
+    h.controller.threadEvents([answer("run-1", "Done. Tests pass.")]);
+    await h.sounds[0]!.audible;
+    h.pass(100);
+    const onset = h.onset()!;
+    onset.streams[0]!.resolve("ok");
+    onset.events.speechStart("server");
+
+    await h.settle(0, { kind: "unsent", reason: { kind: "failed" } });
+    await h.played();
+    await h.played(); // the ducked reply goes on to its end
+    expect(h.heard()).toEqual(["Done.", "Tests pass."]);
+
+    onset.events.endpoint({ endSample: h.pass(500), voicedMs: 420, source: "server" });
+    expect(h.heard()).toEqual(["Done.", "Tests pass."]);
+    await h.finish(onset, "mm-hm");
+    expect(await h.drain()).toEqual(["Done.", "Tests pass.", UNSENT]);
+  });
+
   it("on a rendered voice, talk-over that restores the volume lets the held delegate send", async () => {
     const { h, link } = await engaged({ output: "rendered" });
     h.controller.headphones(true);
