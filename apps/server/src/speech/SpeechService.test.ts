@@ -18,7 +18,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
-import { resolveSpeechVocabulary } from "@t3tools/shared/speech";
+import { resolveSpeechVocabulary, SMART_TURN } from "@t3tools/shared/speech";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { SPEECH_VOICES } from "./model.ts";
@@ -33,7 +33,6 @@ import * as SpeechModelStore from "./SpeechModelStore.ts";
 import { fixtureBytes, makeFakeHub } from "./SpeechModelStore.testkit.ts";
 import * as SpeechService from "./SpeechService.ts";
 import { SILERO_VAD } from "./silero.ts";
-import { SMART_TURN } from "./smartTurn.ts";
 
 const native = vi.hoisted(() => ({
   backend: "Vulkan0",

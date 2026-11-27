@@ -318,3 +318,13 @@ export const PHONON_VOICE: SpeechVoice = {
     ),
   ],
 };
+
+// Smart Turn v3.2 by Daily (pipecat-ai/smart-turn), BSD-2-Clause; acquired and verified by the model
+// store, and run by the release checks on packaged builds.
+export const SMART_TURN = {
+  id: "pipecat-ai/smart-turn-v3",
+  revision: "f766f81d3cfdf7737ac64aad813d91bbfd56bf93",
+  filename: "smart-turn-v3.2-cpu.onnx",
+  size: 8_679_182,
+  sha256: "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+};

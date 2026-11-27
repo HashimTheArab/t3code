@@ -41,12 +41,12 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 import * as SpeechService from "./SpeechService.ts";
-import { SMART_TURN } from "./smartTurn.ts";
 import { runSpeechSocket, speechStreamRouteLayer } from "./stream.ts";
 import { layerEngines, makeFakeVoiceEngine } from "./VoiceEngine.testkit.ts";
 import * as VoiceSession from "./VoiceSession.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import type * as NetAddress from "effect/net/NetAddress";
+import { SMART_TURN } from "@t3tools/shared/speech";
 
 type SpeechStream = SpeechService.SpeechStream;
 

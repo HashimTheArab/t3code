@@ -12,7 +12,7 @@ import {
   type SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { type SpeechVoice, speechRecognitionWords } from "@t3tools/shared/speech";
+import { SMART_TURN, type SpeechVoice, speechRecognitionWords } from "@t3tools/shared/speech";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -56,12 +56,7 @@ import {
 } from "./native.ts";
 import { nativeSpeechLanguage } from "./nativeLanguage.ts";
 import { SILERO_VAD } from "./silero.ts";
-import {
-  SMART_TURN,
-  SMART_TURN_FINISHED,
-  SMART_TURN_SAMPLES,
-  SMART_TURN_UNFINISHED,
-} from "./smartTurn.ts";
+import { SMART_TURN_FINISHED, SMART_TURN_SAMPLES, SMART_TURN_UNFINISHED } from "./smartTurn.ts";
 import { isSpeechPlatformSupported } from "./platform.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 
