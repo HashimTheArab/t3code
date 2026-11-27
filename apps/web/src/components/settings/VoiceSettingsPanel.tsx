@@ -1706,6 +1706,8 @@ function FrontModelRow(props: {
   readonly runtimes: ReadonlyArray<FrontModelRuntime>;
   readonly chosen: FrontModelRuntime | null;
   readonly consent: Readonly<Record<string, boolean>>;
+  /** Destinations that may also get the project's names; an older grant lacks this. */
+  readonly projectTerms: Readonly<Record<string, boolean>>;
   readonly turns: ReturnType<typeof useVoiceTurns>;
 }) {
   const gt = useGT();
@@ -1713,7 +1715,13 @@ function FrontModelRow(props: {
   const setting = useSearchableSetting();
   const settings = useClientSettings();
   const updateSettings = useUpdateEnvironmentSettings(props.environmentId);
-  const { chosen, runtimes, consent, turns, environmentId } = props;
+  const { chosen, runtimes, consent, projectTerms, turns, environmentId } = props;
+  // One grant covers both, so Allow and Revoke always write the two together.
+  const grant = (origin: string, allowed: boolean) =>
+    updateSettings({
+      voiceFrontModelConsent: { [origin]: allowed },
+      voiceFrontModelProjectTerms: { [origin]: allowed },
+    });
   const measured = (runtime: FrontModelRuntime) => typicalTime(turns[runtime.key], "model");
   const recommended =
     runtimes.find((runtime) => {
@@ -1769,6 +1777,8 @@ function FrontModelRow(props: {
   );
   const destination = chosen?.destination ?? null;
   const allowed = destination !== null && consent[destination] === true;
+  // Allowed before project names were disclosed: the conversation runs without them until renewed.
+  const renewed = allowed && projectTerms[destination] === true;
   // Grants live on the server for every device, so each stays revocable whatever is chosen here.
   // Named by full origin: http and https on one host are two grants.
   const granted = Object.keys(consent).filter((origin) => consent[origin] === true);
@@ -1783,7 +1793,7 @@ function FrontModelRow(props: {
               variant="ghost"
               size="xs"
               aria-label={gt("Revoke {origin}", { origin })}
-              onClick={() => updateSettings({ voiceFrontModelConsent: { [origin]: false } })}
+              onClick={() => grant(origin, false)}
             >
               {gt("Revoke", { $context: "withdraw consent for voice replies" })}
             </Button>
@@ -1812,9 +1822,10 @@ function FrontModelRow(props: {
           <span className="flex flex-col gap-0.5">
             <PipelineFacts
               runs={destinationHost(destination)}
-              leaves={gt("What you say and a short summary of this thread go to {destination}.", {
-                destination,
-              })}
+              leaves={gt(
+                "What you say, a short summary of this thread, and names from this project (file, folder and exported code names, the branch, the project dictionary) go to {destination}.",
+                { destination },
+              )}
             />
             {chosen.route === "subscription" ? (
               <span>{gt("Uses your plan's limits; no per-token charge.")}</span>
@@ -1822,9 +1833,11 @@ function FrontModelRow(props: {
               <span>{gt("Billed per token to this API key.")}</span>
             ) : null}
             <span data-voice-front-model-consent="true">
-              {allowed
+              {renewed
                 ? gt("You allowed {destination}.", { destination })
-                : gt("Nothing goes to {destination} until you allow it here.", { destination })}
+                : allowed
+                  ? gt("You allowed {destination} without project names.", { destination })
+                  : gt("Nothing goes to {destination} until you allow it here.", { destination })}
             </span>
             {grants}
           </span>
@@ -1878,12 +1891,12 @@ function FrontModelRow(props: {
               ))}
             </SelectPopup>
           </Select>
-          {destination === null || allowed ? null : (
+          {destination === null || renewed ? null : (
             <Button
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => updateSettings({ voiceFrontModelConsent: { [destination]: true } })}
+              onClick={() => grant(destination, true)}
             >
               {gt("Allow", { $context: "consent to voice replies" })}
             </Button>
@@ -2243,6 +2256,7 @@ function ConversationSettings(props: {
         runtimes={runtimes}
         chosen={chosenRuntime}
         consent={serverSettings.voiceFrontModelConsent}
+        projectTerms={serverSettings.voiceFrontModelProjectTerms}
         turns={turns}
       />
       <SettingsRow
@@ -2404,9 +2418,15 @@ function ConversationSettings(props: {
           {elevenLabsLeaves === null ? null : <li>{elevenLabsLeaves}</li>}
           {chosenRuntime?.destination == null ? null : (
             <li>
-              {gt("What you say and a short summary of this thread go to {destination}.", {
-                destination: chosenRuntime.destination,
-              })}
+              {serverSettings.voiceFrontModelConsent[chosenRuntime.destination] === true &&
+              serverSettings.voiceFrontModelProjectTerms[chosenRuntime.destination] !== true
+                ? gt("What you say and a short summary of this thread go to {destination}.", {
+                    destination: chosenRuntime.destination,
+                  })
+                : gt(
+                    "What you say, a short summary of this thread, and names from this project (file, folder and exported code names, the branch, the project dictionary) go to {destination}.",
+                    { destination: chosenRuntime.destination },
+                  )}
             </li>
           )}
         </ul>

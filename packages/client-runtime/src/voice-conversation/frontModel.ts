@@ -123,8 +123,7 @@ const sameInput = (a: ThreadStateInput | null, b: ThreadStateInput) =>
   a.projection === b.projection &&
   a.pendingRequest === b.pendingRequest &&
   a.requests.onScreen === b.requests.onScreen &&
-  a.requests.secret === b.requests.secret &&
-  a.projectTerms === b.projectTerms;
+  a.requests.secret === b.requests.secret;
 
 const isVoiceSessionError = Schema.is(VoiceSessionError);
 const isUnavailable = Schema.is(FrontModelUnavailable);

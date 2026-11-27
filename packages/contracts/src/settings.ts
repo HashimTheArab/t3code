@@ -1684,6 +1684,10 @@ export const ServerSettings = Schema.Struct({
   voiceFrontModelConsent: Schema.Record(Schema.String, Schema.Boolean).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Hosts that may also get the project's names (paths, exported symbols, branch, dictionary). */
+  voiceFrontModelProjectTerms: Schema.Record(Schema.String, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   secretProviders: Schema.Record(SecretProviderId, SecretProviderConfig).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
@@ -2084,6 +2088,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   // Merges per destination, so revoking one never restores another.
   voiceFrontModelConsent: Schema.optionalKey(Schema.Record(Schema.String, Schema.Boolean)),
+  voiceFrontModelProjectTerms: Schema.optionalKey(Schema.Record(Schema.String, Schema.Boolean)),
   secretProviders: Schema.optionalKey(
     Schema.Record(SecretProviderId, Schema.NullOr(SecretProviderConfigWrite)),
   ),

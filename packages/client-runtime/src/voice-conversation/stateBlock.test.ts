@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2PendingRuntimeRequestSummary,
+  PROJECT_TERMS_MAX_CHARS,
   RuntimeRequestId,
   STATE_BLOCK_MAX_CHARS,
   ThreadId,
@@ -28,7 +29,6 @@ function block(
   options: {
     readonly requests?: PendingRequestKinds;
     readonly now?: number;
-    readonly projectTerms?: ReadonlyArray<string>;
   } = {},
 ) {
   return buildThreadStateBlock({
@@ -36,7 +36,6 @@ function block(
     requests: options.requests ?? NONE,
     now: options.now ?? start + 3_600_000,
     pendingRequest: null,
-    projectTerms: options.projectTerms,
   });
 }
 
@@ -60,9 +59,8 @@ describe("thread state block", () => {
           .slice(0, 20)
           .map((n) => t.tool("run-2", `sent-${n}`, SEND_TO_USER, sent(`shown-${n}`))),
       ].flat(),
-      { projectTerms: Array.from({ length: 40 }, (_, n) => `🦊term${n}🦊`.repeat(4)) },
     );
-    expect(text.length).toBeLessThanOrEqual(STATE_BLOCK_MAX_CHARS);
+    expect(text.length).toBeLessThanOrEqual(STATE_BLOCK_MAX_CHARS - PROJECT_TERMS_MAX_CHARS);
     expect(text).not.toMatch(LONE_SURROGATE);
     expect(text).toContain("🦊🦊🦊 🦊🦊🦊");
     expect(text).toContain("Last answer shortened; the full text is on screen.");
@@ -117,14 +115,12 @@ describe("thread state block", () => {
         t.run("run-2", "running"),
         ...order.map(fact),
       ].flat(),
-      { projectTerms: Array.from({ length: 50 }, (_, n) => `projectTerm${n}`) },
     );
-    expect(text.length).toBeLessThanOrEqual(STATE_BLOCK_MAX_CHARS);
+    expect(text.length).toBeLessThanOrEqual(STATE_BLOCK_MAX_CHARS - PROJECT_TERMS_MAX_CHARS);
     const kept = order.map((name) => text.includes(name));
     const firstKept = kept.indexOf(true);
     expect(firstKept).toBeGreaterThan(order.indexOf("s01")); // an old send went before newer files
     expect(kept.slice(firstKept).every(Boolean)).toBe(true);
-    expect(text).toContain("projectTerm0");
   });
 
   it("lists every path of a completed multi-file edit, none of a failed one, the newest 20", () => {

@@ -56,6 +56,7 @@ import * as PullRequestHttp from "./pullRequest/http.ts";
 import * as SpeechModelStore from "./speech/SpeechModelStore.ts";
 import * as SpeechService from "./speech/SpeechService.ts";
 import * as FrontModelRuntime from "./speech/FrontModelRuntime.ts";
+import * as ProjectTerms from "./speech/projectTerms.ts";
 import * as VoiceSession from "./speech/VoiceSession.ts";
 import * as CloudSpeech from "./speech/CloudSpeech.ts";
 import { speechHttpApiLayer } from "./speech/http.ts";
@@ -979,7 +980,12 @@ const layerMakeRoutes = Layer.mergeAll(
     VoiceSession.layer.pipe(
       Layer.provide(
         FrontModelRuntime.layer.pipe(
-          Layer.provide(Layer.merge(TextGenerators.layer, ProjectionStoreV2.layer)),
+          Layer.provide(
+            Layer.merge(
+              TextGenerators.layer,
+              ProjectTerms.layer.pipe(Layer.provide(ProjectStore.layer)),
+            ).pipe(Layer.provideMerge(ProjectionStoreV2.layer)),
+          ),
         ),
       ),
     ),

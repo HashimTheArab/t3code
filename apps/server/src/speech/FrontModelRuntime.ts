@@ -35,6 +35,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { withDeadline } from "../textGeneration/textGeneratorDrivers.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import { createReplyParser, FRONT_MODEL_PROMPT, frontModelTurn } from "./frontModel.ts";
+import * as ProjectTerms from "./projectTerms.ts";
 import * as VoiceEngine from "./VoiceEngine.ts";
 
 /** What one settings snapshot lets a runtime dispatch to. */
@@ -269,6 +270,7 @@ const eligibility = (runtime: FrontModelRuntime, settings: Settings) =>
 const makeCascadeEngine = (
   runtimes: ReadonlyArray<FrontModelRuntime>,
   settings: ServerSettings.ServerSettingsService["Service"],
+  projectTerms: ProjectTerms.ProjectTerms["Service"],
 ): VoiceEngine.VoiceEngine => ({
   id: VOICE_ENGINE_CASCADE,
   capabilities: { input: "transcript", output: "text", bargeIn: "client" },
@@ -324,14 +326,23 @@ const makeCascadeEngine = (
                   : grant,
           ),
         );
-    const fresh = (operation: "open" | "turn") =>
-      settings.getSettings.pipe(
+    // The project's names go only where their own grant, read in the same snapshot, allows.
+    const fresh = Effect.fnUntraced(function* (operation: "open" | "turn") {
+      const snapshot = yield* settings.getSettings.pipe(
         Effect.mapError(() => error(operation, { failure: "failed" })),
-        Effect.flatMap((snapshot) => check(snapshot, operation === "open")),
       );
+      const grant = yield* check(snapshot, operation === "open");
+      if (typeof grant === "string") return grant;
+      const vocabulary =
+        snapshot.voiceFrontModelProjectTerms[grant.destination] === true
+          ? yield* projectTerms.terms(threadId)
+          : null;
+      return { grant, vocabulary };
+    });
 
-    const opened = yield* fresh("open");
-    if (typeof opened === "string") return yield* error("open", { unavailable: opened });
+    const start = yield* fresh("open");
+    if (typeof start === "string") return yield* error("open", { unavailable: start });
+    const opened = start.grant;
     // One conversation, its history included, only ever reaches one destination.
     origin = opened.destination;
     if (history.length > 0 && historyDestination !== origin) {
@@ -368,6 +379,8 @@ const makeCascadeEngine = (
       readonly session: FrontModelRuntimeSession;
       readonly scope: Scope.Closeable;
       readonly launch: string | undefined;
+      // The project its turns named; a runtime never carries one workspace's names into another.
+      readonly workspace: string | null;
       turns: number;
     } | null = null;
     const close = (closing: NonNullable<typeof live>) =>
@@ -375,13 +388,14 @@ const makeCascadeEngine = (
         if (live === closing) live = null;
         return Scope.close(closing.scope, Exit.void);
       });
-    const ensure = (grant: FrontModelGrant) =>
+    const ensure = (grant: FrontModelGrant, workspace: string | null) =>
       Effect.suspend(() => {
         const current = live;
         // A session its instance retired is no longer reusable, though its launch is unchanged.
         if (
           current !== null &&
           current.launch === grant.launch &&
+          current.workspace === workspace &&
           current.session.reusable?.() !== false
         )
           return Effect.succeed(current);
@@ -397,7 +411,7 @@ const makeCascadeEngine = (
                     Exit.isSuccess(exit) ? Effect.void : Scope.close(scope, Exit.void),
                   ),
                 );
-                live = { session, scope, launch: grant.launch, turns: 0 };
+                live = { session, scope, launch: grant.launch, workspace, turns: 0 };
                 return live;
               }),
             ),
@@ -412,10 +426,12 @@ const makeCascadeEngine = (
         current.turns >= FRONT_MODEL_TURNS_PER_RUNTIME || current.session.reusable?.() === false;
       return spent ? close(current) : Effect.void;
     });
-    yield* ensure(opened).pipe(Effect.mapError(({ reason }) => failed("open", reason)));
+    yield* ensure(opened, start.vocabulary?.workspace ?? null).pipe(
+      Effect.mapError(({ reason }) => failed("open", reason)),
+    );
     // Null once the instance can no longer run it; the session then closes with why.
-    const ensureLive = (grant: FrontModelGrant) =>
-      ensure(grant).pipe(
+    const ensureLive = (grant: FrontModelGrant, workspace: string | null) =>
+      ensure(grant, workspace).pipe(
         Effect.catchTags({
           FrontModelError: ({ reason }) =>
             isAccountLoss(reason)
@@ -433,36 +449,41 @@ const makeCascadeEngine = (
       if (last !== null) committed = appendFrontModelExchange(committed, last);
       const exchange: Exchange = { user: transcript, speech: "" };
       last = exchange;
-      const grant = yield* fresh("turn");
-      if (typeof grant === "string") return yield* lose(grant).pipe(Effect.as(null));
-      const runner = yield* ensureLive(grant);
+      const current = yield* fresh("turn");
+      if (typeof current === "string") return yield* lose(current).pipe(Effect.as(null));
+      const { grant, vocabulary } = current;
+      const runner = yield* ensureLive(grant, vocabulary?.workspace ?? null);
       if (runner === null) return null;
       runner.turns++;
       const parser = createReplyParser();
-      const finish = yield* runner.session
-        .turn(grant, frontModelTurn({ history: committed, stateBlock, transcript }))
-        .pipe(
-          Stream.runForEach((delta) => {
-            const text = parser.push(delta);
-            if (text === "") return Effect.void;
-            exchange.speech += text;
-            return Queue.offer(events, {
-              type: "reply.delta",
-              replyId: utteranceId,
-              utteranceId,
-              text,
-            });
-          }),
-          Effect.as("complete" as const),
-          Effect.catchTags({
-            FrontModelError: ({ reason }) => {
-              if (isAccountLoss(reason)) return lose(reason).pipe(Effect.as("lost" as const));
-              return reason === "incomplete"
-                ? Effect.succeed("incomplete" as const)
-                : Effect.fail(failed("turn", reason));
-            },
-          }),
-        );
+      const message = frontModelTurn({
+        history: committed,
+        stateBlock,
+        transcript,
+        projectTerms: vocabulary?.terms ?? [],
+      });
+      const finish = yield* runner.session.turn(grant, message).pipe(
+        Stream.runForEach((delta) => {
+          const text = parser.push(delta);
+          if (text === "") return Effect.void;
+          exchange.speech += text;
+          return Queue.offer(events, {
+            type: "reply.delta",
+            replyId: utteranceId,
+            utteranceId,
+            text,
+          });
+        }),
+        Effect.as("complete" as const),
+        Effect.catchTags({
+          FrontModelError: ({ reason }) => {
+            if (isAccountLoss(reason)) return lose(reason).pipe(Effect.as("lost" as const));
+            return reason === "incomplete"
+              ? Effect.succeed("incomplete" as const)
+              : Effect.fail(failed("turn", reason));
+          },
+        }),
+      );
       if (finish === "lost") return null;
       const settled = parser.end(finish);
       const send =
@@ -504,10 +525,10 @@ const makeCascadeEngine = (
           if (last !== null) last.heardChars = heardChars;
         }),
       prewarm: Effect.gen(function* () {
-        const grant = yield* fresh("turn");
-        if (typeof grant === "string") return yield* lose(grant);
-        const runner = yield* ensureLive(grant);
-        if (runner !== null) yield* runner.session.prewarm(grant);
+        const current = yield* fresh("turn");
+        if (typeof current === "string") return yield* lose(current);
+        const runner = yield* ensureLive(current.grant, current.vocabulary?.workspace ?? null);
+        if (runner !== null) yield* runner.session.prewarm(current.grant);
       }).pipe(
         Effect.catch((cause) =>
           Effect.logInfo("front model prewarm failed", {
@@ -536,6 +557,7 @@ export const layer = Layer.effect(
         providerInstanceRuntime(registry, projections, settings.managedPolicy),
       ],
       settings,
+      yield* ProjectTerms.ProjectTerms,
     );
     return new Map([[cascade.id, cascade]]);
   }),
