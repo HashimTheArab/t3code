@@ -311,7 +311,7 @@ import {
 } from "./chat/ChatOverlayHosts";
 import type { AssistantCitationRequest } from "./chat/AssistantCitationSource";
 import { useCitedHistory } from "./chat/citationProcedure";
-import { type MessagesTimelineHistoryControls, revealTimelineEntry } from "./chat/MessagesTimeline";
+import type { MessagesTimelineHistoryControls } from "./chat/MessagesTimeline";
 import { ThreadTimeline } from "./chat/ThreadTimeline";
 import { NativeChildWorkDialog } from "./chat/NativeChildWorkDialog";
 import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
@@ -2011,15 +2011,7 @@ export default function ChatView(props: ChatViewProps) {
     editing: queuedRunEdit.isEditing,
     readEditing: () => hasOpenQueuedRunEdit(routeThreadRef),
     acknowledged: serverAcknowledgedUserMessageIds,
-    focusTarget: (target) => {
-      const root = workspaceLayoutElement;
-      if (root === null) return;
-      const selector = `[data-voice-target="${CSS.escape(target)}"]`;
-      const shown = root.querySelector<HTMLElement>(selector);
-      if (shown !== null) return shown.focus();
-      // A secret or link card names its row; an unrendered composer card is only revealed.
-      revealTimelineEntry(routeThreadKey, target.slice(target.indexOf(":") + 1), selector);
-    },
+    focusTarget: (target) => focusVoiceTarget(target),
   });
   const canInterruptRunningThread =
     canOperateThread && deriveCanInterruptRunningThread(activeThread !== undefined, activeRuntime);
@@ -2331,6 +2323,14 @@ export default function ChatView(props: ChatViewProps) {
     timelineEntries,
     timelineAnchorMessageId,
     setTimelineAnchor,
+  });
+  const focusVoiceTarget = useStableCallback((target: string) => {
+    const shown = workspaceLayoutElement?.querySelector<HTMLElement>(
+      `[data-voice-target="${CSS.escape(target)}"]`,
+    );
+    // A pending request sits at the live end, where the list virtualizes rows away when scrolled up.
+    if (shown) shown.focus();
+    else scrollToEnd();
   });
 
   useFocusComposerOnThreadOpen(

@@ -225,31 +225,6 @@ const TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH = {
 
 const CITED_HISTORY_LOADING: CitedHistory = { _tag: "loading" };
 
-const entryRevealers = new Map<string, (entryId: string, selector: string) => boolean>();
-
-/** Scrolls `entryId`'s row into the thread's list and focuses `selector` once it renders. */
-export function revealTimelineEntry(threadKey: string, entryId: string, selector: string): boolean {
-  return entryRevealers.get(threadKey)?.(entryId, selector) ?? false;
-}
-
-function focusOnceRendered(root: Element, selector: string) {
-  const focus = () => {
-    const target = root.querySelector<HTMLElement>(selector);
-    target?.focus();
-    return target !== null;
-  };
-  if (focus()) return;
-  const observer = new MutationObserver(() => {
-    if (focus()) stop();
-  });
-  const timer = setTimeout(() => stop(), 5_000); // a row that never renders ends the wait
-  const stop = () => {
-    observer.disconnect();
-    clearTimeout(timer);
-  };
-  observer.observe(root, { childList: true, subtree: true });
-}
-
 export interface MessagesTimelineHistoryControls {
   readonly hasMoreHistory: boolean;
   readonly loading: boolean;
@@ -807,22 +782,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
     revealedMessageId,
   });
   const rows = useStableRows(rawRows, listIdentityKey);
-  const revealEntry = useStableCallback((entryId: string, selector: string) => {
-    const index = rows.findIndex((row) => row.id === entryId);
-    const list = listRef.current;
-    const scroller = list?.getScrollableNode();
-    if (index < 0 || !list || !(scroller instanceof Element)) return false;
-    focusOnceRendered(scroller, selector);
-    void list.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
-    return true;
-  });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this thread's list so the voice Talk shortcut can scroll an off-screen request row in
-  useEffect(() => {
-    entryRevealers.set(routeThreadKey, revealEntry);
-    return () => {
-      if (entryRevealers.get(routeThreadKey) === revealEntry) entryRevealers.delete(routeThreadKey);
-    };
-  }, [routeThreadKey, revealEntry]);
   const matchedApprovalRequestIds = new Set<string>();
   for (const row of pendingApprovalRequestIds.size > 0 ? rows : []) {
     const entries =

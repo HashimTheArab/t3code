@@ -141,9 +141,7 @@ export type ConversationHeldPause = "connection-lost" | "transcription-lost";
 export type ConversationEndReason = "user" | "replaced" | "left" | "consent";
 
 export type ConversationStatus =
-  | {
-      readonly kind: "listening" | "muted" | "capturing" | "transcribing" | "sending";
-    }
+  | { readonly kind: "listening" | "muted" | "capturing" | "transcribing" | "sending" }
   // A Talk press waits for the microphone and its start cue before the hold opens.
   | { readonly kind: "opening" }
   | { readonly kind: "standby"; readonly reason: ConversationStandbyReason }

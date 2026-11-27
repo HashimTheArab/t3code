@@ -95,6 +95,7 @@ import {
 } from "../../speech/voiceConsent";
 import {
   updateClientSettings,
+  getClientSettings,
   useClientSettings,
   useUpdateEnvironmentSettings,
 } from "../../hooks/useSettings";
@@ -116,7 +117,6 @@ import {
   agentVoice,
   desktopVoiceShortcuts,
   useVoiceConversationActive,
-  useVoiceShortcutsStatus,
 } from "../../speech/useVoiceConversation";
 import { useSnapShotShortcutRecorder } from "./useSnapShotShortcutRecorder";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
@@ -1891,7 +1891,6 @@ function FrontModelRow(props: {
   );
 }
 
-/** Listening mode and the voice and rate replies are read with. */
 const sameChord = (left: SnapShotKeyChord | null, right: SnapShotKeyChord | null) =>
   JSON.stringify(left) === JSON.stringify(right);
 
@@ -1901,40 +1900,36 @@ function VoiceShortcutRecorder(props: {
 }) {
   const gt = useGT();
   const shortcuts = useClientSettings((settings) => settings.voiceConversationShortcuts);
-  const status = useVoiceShortcutsStatus();
   const [error, setError] = useState<string | null>(null);
   const chord = shortcuts[props.action];
   const save = (next: SnapShotKeyChord | null) =>
     void updateClientSettings({
       voiceConversationShortcuts: { ...shortcuts, [props.action]: next },
     });
+  const check = async (next: SnapShotKeyChord) => {
+    const free = await desktopVoiceShortcuts()
+      ?.checkVoiceShortcut(next)
+      .catch(() => false);
+    const still = sameChord(getClientSettings().voiceConversationShortcuts[props.action], next);
+    if (free === false && still) setError(gt("Taken by another app or shortcut."));
+  };
   const recorder = useSnapShotShortcutRecorder({
     shortcut: chord,
     label: gt("{action} shortcut", { action: props.label }),
-    // Registered chords fire before the page sees the key, so recording waits for the clear.
-    disabled: status.held,
     allowModifierPairs: false,
     onStart: () => setError(null),
     onError: setError,
     onRecord: (next) => {
-      if (isModifierPairShortcut(next)) return;
+      if (isModifierPairShortcut(next)) return; // narrows the type; the recorder refuses pairs
       const other = Object.entries(shortcuts).find(
         ([action, used]) => action !== props.action && sameChord(used, next),
       );
-      if (other) setError(gt("Another voice shortcut already uses this."));
-      else save(next);
+      if (other) return setError(gt("Another voice shortcut already uses this."));
+      save(next);
+      void check(next);
     },
   });
-  const result = status.results[props.action];
-  const outcome =
-    result === undefined || !sameChord(result.chord, chord)
-      ? null
-      : result.status === "taken"
-        ? gt("Taken by another app or shortcut.")
-        : result.status === "unsupported"
-          ? gt("Global shortcuts are not available in this Wayland session.")
-          : null;
-  const message = recorder.recording ? gt("Press your shortcut. Esc cancels.") : (error ?? outcome);
+  const message = recorder.recording ? gt("Press your shortcut. Esc cancels.") : error;
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between gap-2">
@@ -1946,7 +1941,6 @@ function VoiceShortcutRecorder(props: {
               type="button"
               size="xs"
               variant="ghost"
-              disabled={status.held}
               aria-label={gt("Clear {action} shortcut", { action: props.label })}
               onClick={() => save(null)}
             >
@@ -1991,6 +1985,7 @@ function VoiceShortcutSettings() {
   );
 }
 
+/** Listening mode and the voice and rate replies are read with. */
 function ConversationSettings(props: {
   readonly phononSource: EnvironmentId | null;
   readonly catalog: VoiceModels;

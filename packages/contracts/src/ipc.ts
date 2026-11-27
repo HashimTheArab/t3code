@@ -16,9 +16,10 @@ import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import {
   type ClientSettings,
   type QuitConfirmationMode,
+  type SnapShotKeyChord,
   SnapShotShortcut,
-  VoiceConversationShortcuts,
-  VoiceShortcutAction,
+  type VoiceConversationShortcuts,
+  type VoiceShortcutAction,
 } from "./settings.ts";
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
@@ -223,28 +224,6 @@ export const DesktopSnapShotShortcutAvailability = Schema.Struct({
   message: Schema.NullOr(Schema.String),
 });
 export type DesktopSnapShotShortcutAvailability = typeof DesktopSnapShotShortcutAvailability.Type;
-
-/** `owner` is one conversation's id; null `shortcuts` clears only that owner's registration. */
-export const DesktopVoiceShortcutsRequest = Schema.Struct({
-  owner: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
-  shortcuts: Schema.NullOr(VoiceConversationShortcuts),
-});
-export type DesktopVoiceShortcutsRequest = typeof DesktopVoiceShortcutsRequest.Type;
-// "unsupported": native Wayland, where Electron cannot register a global accelerator.
-const DesktopVoiceShortcutStatus = Schema.NullOr(
-  Schema.Literals(["registered", "taken", "unsupported"]),
-);
-export const DesktopVoiceShortcutsResult = Schema.Struct({
-  talk: DesktopVoiceShortcutStatus,
-  stopAudio: DesktopVoiceShortcutStatus,
-  stopAgent: DesktopVoiceShortcutStatus,
-});
-export type DesktopVoiceShortcutsResult = typeof DesktopVoiceShortcutsResult.Type;
-export const DesktopVoiceShortcutPress = Schema.Struct({
-  owner: Schema.String,
-  action: VoiceShortcutAction,
-});
-export type DesktopVoiceShortcutPress = typeof DesktopVoiceShortcutPress.Type;
 
 export const DesktopSnapShotId = TrimmedNonEmptyString.check(
   Schema.isMaxLength(64),
@@ -1188,11 +1167,11 @@ export interface DesktopBridge {
     shortcut: SnapShotShortcut,
   ) => Promise<DesktopSnapShotShortcutAvailability>;
   setSnapShotShortcutSuppressed: (suppressed: boolean) => Promise<void>;
-  /** Replaces the global voice shortcuts; settles once main has registered or cleared them. */
-  setVoiceShortcuts: (
-    request: DesktopVoiceShortcutsRequest,
-  ) => Promise<DesktopVoiceShortcutsResult>;
-  onVoiceShortcut: (listener: (press: DesktopVoiceShortcutPress) => void) => () => void;
+  /** Replaces the global voice shortcuts; null clears them. */
+  setVoiceShortcuts: (shortcuts: VoiceConversationShortcuts | null) => Promise<void>;
+  /** Whether the system would register `shortcut` for this app now. */
+  checkVoiceShortcut: (shortcut: SnapShotKeyChord) => Promise<boolean>;
+  onVoiceShortcut: (listener: (action: VoiceShortcutAction) => void) => () => void;
   listPendingSnapShots: () => Promise<readonly DesktopPendingSnapShot[]>;
   readSnapShot: (id: string) => Promise<DesktopSnapShot>;
   setSnapShotAnimationDestination: (

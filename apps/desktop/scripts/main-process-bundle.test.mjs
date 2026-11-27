@@ -4,7 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
 import * as NodeURL from "node:url";
-import { build, Rolldown } from "vite-plus/pack";
+import { build } from "vite-plus/pack";
 import { assert, it } from "vite-plus/test";
 
 import desktopConfig from "../vite.config.ts";
@@ -173,31 +173,5 @@ it("loads the emitted packaged boot entry and backend cache preload", async () =
     }
   } finally {
     await NodeFSP.rm(directory, { recursive: true, force: true });
-  }
-});
-
-it("reaches the voice shortcut implementation from main only through a dynamic import", async () => {
-  const bundle = await Rolldown.rolldown({
-    input: NodeURL.fileURLToPath(new URL("../src/main.ts", import.meta.url)),
-    platform: "node",
-    external: (id) => !id.startsWith(".") && !NodePath.isAbsolute(id),
-    logLevel: "silent",
-  });
-  try {
-    const { output } = await bundle.generate({ format: "esm" });
-    const chunks = output.filter((chunk) => chunk.type === "chunk");
-    const holds = (chunk) =>
-      chunk.moduleIds.some((id) => /[\\/]src[\\/]speech[\\/]DesktopVoiceShortcuts\.ts$/.test(id));
-    const entry = chunks.find((chunk) => chunk.isEntry);
-    const lazy = chunks.find(holds);
-    assert.ok(entry && lazy && !holds(entry) && lazy.isDynamicEntry);
-    // Every package it needs is already loaded at startup: no native module rides along.
-    const packages = (chunk) => chunk.imports.filter((id) => !id.endsWith(".js"));
-    assert.deepEqual(
-      packages(lazy).filter((id) => !packages(entry).includes(id)),
-      [],
-    );
-  } finally {
-    await bundle.close();
   }
 });

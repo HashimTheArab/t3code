@@ -399,11 +399,10 @@ export const VoiceConversationRate = Schema.Number.check(
 export const VoiceShortcutAction = Schema.Literals(["talk", "stopAudio", "stopAgent"]);
 export type VoiceShortcutAction = typeof VoiceShortcutAction.Type;
 /** Desktop global shortcuts, registered only while a conversation is active; each is opt-in. */
-export const VoiceConversationShortcuts = Schema.Struct({
-  talk: Schema.NullOr(SnapShotKeyChord),
-  stopAudio: Schema.NullOr(SnapShotKeyChord),
-  stopAgent: Schema.NullOr(SnapShotKeyChord),
-});
+export const VoiceConversationShortcuts = Schema.Record(
+  VoiceShortcutAction,
+  Schema.NullOr(SnapShotKeyChord),
+);
 export type VoiceConversationShortcuts = typeof VoiceConversationShortcuts.Type;
 
 export const VoiceMicrophoneEntry = Schema.Union([

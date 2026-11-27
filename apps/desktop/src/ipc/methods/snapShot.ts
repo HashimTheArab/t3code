@@ -10,21 +10,20 @@ import {
   DesktopCaptureConfigRequest,
   DesktopCaptureConfigPreview,
   DesktopCaptureConfigApplied,
-  DesktopVoiceShortcutsRequest,
-  DesktopVoiceShortcutsResult,
+  SnapShotKeyChord,
+  VoiceConversationShortcuts,
 } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 import { msg } from "gt-i18n";
 import type * as Electron from "electron";
 
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
 import * as DesktopSnapShot from "../../snapShot/DesktopSnapShot.ts";
-import type { VoiceShortcuts } from "../../speech/DesktopVoiceShortcuts.ts";
+import { toElectronAccelerator } from "../../snapShot/snapShot.ts";
+import { makeVoiceShortcuts } from "../../speech/DesktopVoiceShortcuts.ts";
 import { m } from "../../i18n/messages.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
@@ -245,45 +244,31 @@ export const acknowledgeSnapShot = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const NO_VOICE_SHORTCUTS: DesktopVoiceShortcutsResult = {
-  talk: null,
-  stopAudio: null,
-  stopAgent: null,
-};
-
-/**
- * Global voice shortcuts for the main window's open conversation, released on quit. The
- * implementation loads on the first chord, and sets and clears apply in the order they arrive.
- */
+/** Global voice shortcuts for the main window's open conversation, released on quit. */
 export const installVoiceShortcuts = Effect.fn("desktop.ipc.installVoiceShortcuts")(function* () {
   const ipc = yield* DesktopIpc.DesktopIpc;
-  const platform = yield* HostProcess.Platform;
-  const serial = yield* Semaphore.make(1);
-  let shortcuts: VoiceShortcuts | null = null;
+  const shortcuts = makeVoiceShortcuts();
   yield* ipc.handle(
     DesktopIpc.makeIpcMethod({
       channel: IpcChannels.SET_VOICE_SHORTCUTS_CHANNEL,
-      payload: DesktopVoiceShortcutsRequest,
-      result: DesktopVoiceShortcutsResult,
-      handler: Effect.fn("desktop.ipc.setVoiceShortcuts")(function* (
-        { owner, shortcuts: chosen },
-        event,
-      ) {
+      payload: Schema.NullOr(VoiceConversationShortcuts),
+      result: Schema.Void,
+      handler: Effect.fn("desktop.ipc.setVoiceShortcuts")(function* (chosen, event) {
         const window = yield* ensureTrustedSnapShotSender(event);
-        return yield* serial.withPermits(1)(
-          Effect.gen(function* () {
-            if (chosen === null || Object.values(chosen).every((chord) => chord === null)) {
-              shortcuts?.clear(owner);
-              return NO_VOICE_SHORTCUTS;
-            }
-            shortcuts ??= yield* Effect.promise(
-              () => import("../../speech/DesktopVoiceShortcuts.ts"),
-            ).pipe(Effect.map((module) => module.createVoiceShortcuts(platform)));
-            return shortcuts.set(owner, chosen, window.webContents);
-          }),
-        );
+        shortcuts.set(chosen, window.webContents);
       }),
     }),
   );
-  yield* Effect.addFinalizer(() => Effect.sync(() => shortcuts?.release()));
+  yield* ipc.handle(
+    DesktopIpc.makeIpcMethod({
+      channel: IpcChannels.CHECK_VOICE_SHORTCUT_CHANNEL,
+      payload: SnapShotKeyChord,
+      result: Schema.Boolean,
+      handler: Effect.fn("desktop.ipc.checkVoiceShortcut")(function* (chord, event) {
+        yield* ensureTrustedSnapShotSender(event);
+        return DesktopSnapShot.probeGlobalShortcut(toElectronAccelerator(chord)).available;
+      }),
+    }),
+  );
+  yield* Effect.addFinalizer(() => Effect.sync(shortcuts.release));
 });

@@ -57,6 +57,7 @@ export const CHECK_SNAP_SHOT_SHORTCUT_CHANNEL = "desktop:check-snap-shot-shortcu
 export const SET_SNAP_SHOT_SHORTCUT_SUPPRESSED_CHANNEL =
   "desktop:set-snap-shot-shortcut-suppressed";
 export const SET_VOICE_SHORTCUTS_CHANNEL = "desktop:set-voice-shortcuts";
+export const CHECK_VOICE_SHORTCUT_CHANNEL = "desktop:check-voice-shortcut";
 export const VOICE_SHORTCUT_CHANNEL = "desktop:voice-shortcut";
 export const LIST_PENDING_SNAP_SHOTS_CHANNEL = "desktop:list-pending-snap-shots";
 export const READ_SNAP_SHOT_CHANNEL = "desktop:read-snap-shot";

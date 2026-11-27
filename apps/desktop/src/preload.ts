@@ -7,7 +7,7 @@ import type {
   DesktopPreviewRecordingInputEvent,
   DesktopPreviewTabState,
   DesktopSnapShotEvent,
-  DesktopVoiceShortcutPress,
+  VoiceShortcutAction,
 } from "@t3tools/contracts";
 import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
@@ -32,14 +32,11 @@ function isSnapShotEvent(value: unknown): value is DesktopSnapShotEvent {
   );
 }
 
-const VOICE_SHORTCUT_ACTIONS = new Set(["talk", "stopAudio", "stopAgent"]);
-function isVoiceShortcutPress(value: unknown): value is DesktopVoiceShortcutPress {
-  if (typeof value !== "object" || value === null) return false;
-  const { owner, action } = value as { owner?: unknown; action?: unknown };
-  return (
-    typeof owner === "string" && typeof action === "string" && VOICE_SHORTCUT_ACTIONS.has(action)
-  );
-}
+const VOICE_SHORTCUT_ACTIONS: ReadonlySet<unknown> = new Set<VoiceShortcutAction>([
+  "talk",
+  "stopAudio",
+  "stopAgent",
+]);
 
 exposeClerkBridge({ passkeys: true });
 
@@ -187,12 +184,13 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.CHECK_SNAP_SHOT_SHORTCUT_CHANNEL, shortcut),
   setSnapShotShortcutSuppressed: (suppressed) =>
     ipcRenderer.invoke(IpcChannels.SET_SNAP_SHOT_SHORTCUT_SUPPRESSED_CHANNEL, suppressed),
-  setVoiceShortcuts: (request) =>
-    ipcRenderer.invoke(IpcChannels.SET_VOICE_SHORTCUTS_CHANNEL, request),
+  setVoiceShortcuts: (shortcuts) =>
+    ipcRenderer.invoke(IpcChannels.SET_VOICE_SHORTCUTS_CHANNEL, shortcuts),
+  checkVoiceShortcut: (shortcut) =>
+    ipcRenderer.invoke(IpcChannels.CHECK_VOICE_SHORTCUT_CHANNEL, shortcut),
   onVoiceShortcut: (listener) => {
-    const wrappedListener = (_event: Electron.IpcRendererEvent, press: unknown) => {
-      if (!isVoiceShortcutPress(press)) return;
-      listener(press);
+    const wrappedListener = (_event: Electron.IpcRendererEvent, action: unknown) => {
+      if (VOICE_SHORTCUT_ACTIONS.has(action)) listener(action as VoiceShortcutAction);
     };
     ipcRenderer.on(IpcChannels.VOICE_SHORTCUT_CHANNEL, wrappedListener);
     return () => {

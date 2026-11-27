@@ -34,7 +34,6 @@ import {
   AuthOrchestrationOperateScope,
   CLOUD_SPEECH_LABELS,
   CommandId,
-  type DesktopVoiceShortcutsResult,
   type EnvironmentId,
   type FrontModelRuntimeSelection,
   type ScopedThreadRef,
@@ -43,7 +42,6 @@ import {
   VOICE_CONVERSATION_CAPTIONS_ONLY,
   VOICE_ENGINE_CASCADE,
   type VoiceConversationListen,
-  type VoiceConversationShortcuts,
   type VoiceShortcutAction,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -160,43 +158,11 @@ const subscribeLevel = (listener: (rms: number) => void) => {
   };
 };
 
-export interface VoiceShortcutsStatus {
-  /** Each chosen chord's result from the last registration, keyed to the chord it was for. */
-  readonly results: Partial<
-    Record<
-      VoiceShortcutAction,
-      {
-        readonly chord: NonNullable<VoiceConversationShortcuts[VoiceShortcutAction]>;
-        readonly status: NonNullable<DesktopVoiceShortcutsResult[VoiceShortcutAction]>;
-      }
-    >
-  >;
-  /** Accelerators are registered or a clear has not landed: recording a chord would fire them. */
-  readonly held: boolean;
-}
-let shortcutsStatus: VoiceShortcutsStatus = { results: {}, held: false };
-const shortcutsListeners = new Set<() => void>();
-function publishShortcuts(next: Partial<VoiceShortcutsStatus>) {
-  shortcutsStatus = { ...shortcutsStatus, ...next };
-  for (const listener of shortcutsListeners) listener();
-}
-const subscribeShortcuts = (listener: () => void) => {
-  shortcutsListeners.add(listener);
-  return () => {
-    shortcutsListeners.delete(listener);
-  };
-};
-
 /** The desktop shell's global shortcut bridge; undefined in a browser. */
 export const desktopVoiceShortcuts = () => {
   const bridge = typeof window === "undefined" ? undefined : window.desktopBridge;
   return bridge?.setVoiceShortcuts === undefined ? undefined : bridge;
 };
-
-/** What the desktop shell made of the open conversation's global shortcuts. */
-export function useVoiceShortcutsStatus(): VoiceShortcutsStatus {
-  return useSyncExternalStore(subscribeShortcuts, () => shortcutsStatus);
-}
 
 type Capture = ReturnType<typeof createBrowserConversationCapture>;
 
@@ -562,8 +528,7 @@ function openSession(input: SessionInput) {
 
   // Desktop only: global shortcuts live while this conversation runs outside Settings.
   const desktop = desktopVoiceShortcuts();
-  const owner = randomUUID();
-  let registered = "null"; // what main holds for this owner
+  let registered = "null"; // what main holds
   const syncShortcuts = () => {
     if (desktop === undefined) return;
     const chosen = getClientSettings().voiceConversationShortcuts;
@@ -577,23 +542,7 @@ function openSession(input: SessionInput) {
     const key = JSON.stringify(wanted);
     if (key === registered) return;
     registered = key;
-    if (wanted !== null) publishShortcuts({ held: true });
-    const current = () => registered === key;
-    void desktop.setVoiceShortcuts({ owner, shortcuts: wanted }).then(
-      (result) => {
-        if (!current()) return;
-        const results: VoiceShortcutsStatus["results"] = {};
-        for (const action of ["talk", "stopAudio", "stopAgent"] as const) {
-          const chord = wanted?.[action] ?? null;
-          const status = result[action];
-          if (chord !== null && status !== null) results[action] = { chord, status };
-        }
-        publishShortcuts(wanted === null ? { held: false } : { results });
-      },
-      () => {
-        if (current()) publishShortcuts({ held: false }); // main registered nothing
-      },
-    );
+    void desktop.setVoiceShortcuts(wanted).catch(() => undefined);
   };
   // A link card waits on the user only, so the request gate omits it; Talk reveals it instead.
   const pendingLink = () => {
@@ -618,9 +567,7 @@ function openSession(input: SessionInput) {
     });
   };
   unsubscribers.push(
-    desktop?.onVoiceShortcut((press) => {
-      if (press.owner === owner) onPress(press.action);
-    }) ?? (() => undefined),
+    desktop?.onVoiceShortcut(onPress) ?? (() => undefined),
     subscribeClientSettings(syncShortcuts),
   );
 
