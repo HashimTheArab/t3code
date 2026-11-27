@@ -35,6 +35,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { withDeadline } from "../textGeneration/textGeneratorDrivers.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import { createReplyParser, FRONT_MODEL_PROMPT, frontModelTurn } from "./frontModel.ts";
+import * as ProjectTerms from "./projectTerms.ts";
 import * as VoiceEngine from "./VoiceEngine.ts";
 
 /** What one settings snapshot lets a runtime dispatch to. */
@@ -269,6 +270,7 @@ const eligibility = (runtime: FrontModelRuntime, settings: Settings) =>
 const makeCascadeEngine = (
   runtimes: ReadonlyArray<FrontModelRuntime>,
   settings: ServerSettings.ServerSettingsService["Service"],
+  projectTerms: ProjectTerms.ProjectTerms["Service"],
 ): VoiceEngine.VoiceEngine => ({
   id: VOICE_ENGINE_CASCADE,
   capabilities: { input: "transcript", output: "text", bargeIn: "client" },
@@ -332,6 +334,8 @@ const makeCascadeEngine = (
 
     const opened = yield* fresh("open");
     if (typeof opened === "string") return yield* error("open", { unavailable: opened });
+    // Consent covers the project's names too, so only an allowed host starts their derivation.
+    yield* projectTerms.terms(threadId);
     // One conversation, its history included, only ever reaches one destination.
     origin = opened.destination;
     if (history.length > 0 && historyDestination !== origin) {
@@ -439,30 +443,34 @@ const makeCascadeEngine = (
       if (runner === null) return null;
       runner.turns++;
       const parser = createReplyParser();
-      const finish = yield* runner.session
-        .turn(grant, frontModelTurn({ history: committed, stateBlock, transcript }))
-        .pipe(
-          Stream.runForEach((delta) => {
-            const text = parser.push(delta);
-            if (text === "") return Effect.void;
-            exchange.speech += text;
-            return Queue.offer(events, {
-              type: "reply.delta",
-              replyId: utteranceId,
-              utteranceId,
-              text,
-            });
-          }),
-          Effect.as("complete" as const),
-          Effect.catchTags({
-            FrontModelError: ({ reason }) => {
-              if (isAccountLoss(reason)) return lose(reason).pipe(Effect.as("lost" as const));
-              return reason === "incomplete"
-                ? Effect.succeed("incomplete" as const)
-                : Effect.fail(failed("turn", reason));
-            },
-          }),
-        );
+      const message = frontModelTurn({
+        history: committed,
+        stateBlock,
+        transcript,
+        projectTerms: yield* projectTerms.terms(threadId),
+      });
+      const finish = yield* runner.session.turn(grant, message).pipe(
+        Stream.runForEach((delta) => {
+          const text = parser.push(delta);
+          if (text === "") return Effect.void;
+          exchange.speech += text;
+          return Queue.offer(events, {
+            type: "reply.delta",
+            replyId: utteranceId,
+            utteranceId,
+            text,
+          });
+        }),
+        Effect.as("complete" as const),
+        Effect.catchTags({
+          FrontModelError: ({ reason }) => {
+            if (isAccountLoss(reason)) return lose(reason).pipe(Effect.as("lost" as const));
+            return reason === "incomplete"
+              ? Effect.succeed("incomplete" as const)
+              : Effect.fail(failed("turn", reason));
+          },
+        }),
+      );
       if (finish === "lost") return null;
       const settled = parser.end(finish);
       const send =
@@ -536,6 +544,7 @@ export const layer = Layer.effect(
         providerInstanceRuntime(registry, projections, settings.managedPolicy),
       ],
       settings,
+      yield* ProjectTerms.ProjectTerms,
     );
     return new Map([[cascade.id, cascade]]);
   }),

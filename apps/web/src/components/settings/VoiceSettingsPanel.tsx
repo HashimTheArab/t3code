@@ -1812,9 +1812,10 @@ function FrontModelRow(props: {
           <span className="flex flex-col gap-0.5">
             <PipelineFacts
               runs={destinationHost(destination)}
-              leaves={gt("What you say and a short summary of this thread go to {destination}.", {
-                destination,
-              })}
+              leaves={gt(
+                "What you say, a short summary of this thread, and names from this project (file, folder and exported code names, the branch, the project dictionary) go to {destination}.",
+                { destination },
+              )}
             />
             {chosen.route === "subscription" ? (
               <span>{gt("Uses your plan's limits; no per-token charge.")}</span>
@@ -2404,9 +2405,10 @@ function ConversationSettings(props: {
           {elevenLabsLeaves === null ? null : <li>{elevenLabsLeaves}</li>}
           {chosenRuntime?.destination == null ? null : (
             <li>
-              {gt("What you say and a short summary of this thread go to {destination}.", {
-                destination: chosenRuntime.destination,
-              })}
+              {gt(
+                "What you say, a short summary of this thread, and names from this project (file, folder and exported code names, the branch, the project dictionary) go to {destination}.",
+                { destination: chosenRuntime.destination },
+              )}
             </li>
           )}
         </ul>

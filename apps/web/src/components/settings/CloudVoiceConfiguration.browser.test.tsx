@@ -259,3 +259,50 @@ it("OpenRouter needs an exact model, and changing it writes no credential", asyn
     },
   );
 });
+
+it("sharing project words is a new grant, off until checked and again for another provider", async () => {
+  chooseAudioDestination({ kind: "environment", environmentId: id });
+  const grant = () =>
+    JSON.parse(window.localStorage.getItem(grantKey) ?? "null") as {
+      readonly id: string;
+      readonly destination: { readonly provider?: string; readonly projectWords?: true };
+    };
+  await withVoicePanel(
+    (url) =>
+      url.pathname === "/api/voice/cloud/keys"
+        ? Promise.resolve(Response.json({ openai: true, xai: true }))
+        : null,
+    async (screen) => {
+      const destination = screen.getByRole("combobox", { name: "Transcribe with" });
+      const share = page.getByRole("checkbox", {
+        // One device-wide grant, so the box names every project, not just this one.
+        name: /Also send the dictionary words and name of any project you dictate in to/,
+      });
+      await destination.click();
+      await page.getByRole("option", { name: "Grok Voice Transcribe via Laptop" }).click();
+      await expect.element(share).not.toBeChecked();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: "Use Grok Voice Transcribe" })
+        .click();
+      await expect.element(destination).toHaveTextContent("Grok Voice Transcribe via Laptop");
+      const first = grant();
+      expect(first.destination).toEqual({ kind: "cloud", provider: "xai", environmentId: id });
+
+      await screen.getByRole("button", { name: "Manage key" }).click();
+      await share.click();
+      await page.getByRole("dialog").getByRole("button", { name: "Save", exact: true }).click();
+      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+      const shared = grant();
+      expect(shared.id).not.toBe(first.id);
+      expect(shared.destination.projectWords).toBe(true);
+
+      await destination.click();
+      await page.getByRole("option", { name: "OpenAI via Laptop" }).click();
+      await expect.element(share).not.toBeChecked();
+      await page.getByRole("dialog").getByRole("button", { name: "Use OpenAI" }).click();
+      await expect.element(destination).toHaveTextContent("OpenAI via Laptop");
+      expect(grant().destination).toEqual({ kind: "cloud", provider: "openai", environmentId: id });
+    },
+  );
+});

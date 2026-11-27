@@ -183,6 +183,7 @@ it.each([{ cpu: null, accelerated: 2.1 }, { cpu: 5, accelerated: null }, { accel
         environmentId: prepared.environmentId,
         label: prepared.label,
         grantId: "test",
+        projectSharing: "private",
         prepared,
       }),
       async () => {
@@ -317,7 +318,13 @@ it("tests the selected model after download and preserves its transcript across 
   const transcript = "Keep this transcript.";
   using _scope = vi.mocked(useEnvironmentScope).mockReturnValue(true);
   await vi.mocked(useVoiceTranscriptionDestination).withImplementation(
-    () => ({ environmentId: target.environmentId, label: target.label, grantId: "test", prepared }),
+    () => ({
+      environmentId: target.environmentId,
+      label: target.label,
+      grantId: "test",
+      projectSharing: "private",
+      prepared,
+    }),
     async () => {
       await vi.mocked(useEnvironmentSpeechInput).withImplementation(
         (input) => ({
@@ -504,6 +511,7 @@ it.each([
       environmentId: target.environmentId,
       label: target.label,
       grantId: "test",
+      projectSharing: "private",
       prepared,
     }));
     await using screen = await render(
@@ -581,7 +589,13 @@ it("recovers from a failed download progress poll without notifying, but reports
   });
   using notify = vi.spyOn(toastManager, "add").mockReturnValue("test");
   await vi.mocked(useVoiceTranscriptionDestination).withImplementation(
-    () => ({ environmentId: target.environmentId, label: target.label, grantId: "test", prepared }),
+    () => ({
+      environmentId: target.environmentId,
+      label: target.label,
+      grantId: "test",
+      projectSharing: "private",
+      prepared,
+    }),
     async () => {
       const panel = (key: string) => (
         <SettingsScopeProvider search={{}} onChange={() => {}}>
@@ -801,7 +815,13 @@ it("clears the transcription model search on Esc without closing Settings", asyn
     return fetch(input, init);
   });
   await vi.mocked(useVoiceTranscriptionDestination).withImplementation(
-    () => ({ environmentId: target.environmentId, label: target.label, grantId: "test", prepared }),
+    () => ({
+      environmentId: target.environmentId,
+      label: target.label,
+      grantId: "test",
+      projectSharing: "private",
+      prepared,
+    }),
     async () => {
       await using screen = await render(
         <AppRouteModal label="Settings">
@@ -1126,7 +1146,13 @@ describe("Phonon", () => {
     const destinations = new Map(
       connections.map((c) => [
         c,
-        { environmentId: c.environmentId, label: c.label, grantId: "test", prepared: c },
+        {
+          environmentId: c.environmentId,
+          label: c.label,
+          grantId: "test",
+          projectSharing: "private" as const,
+          prepared: c,
+        },
       ]),
     );
     resources.use(

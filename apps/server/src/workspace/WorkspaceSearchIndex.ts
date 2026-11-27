@@ -343,7 +343,7 @@ function locateRegexMatches(
 }
 
 // `git grep -z` records: NUL-separated fields, one record per line; a truncated last line is dropped.
-function parseGitGrepRecords(
+export function parseGitGrepRecords(
   stdout: string,
   fieldCount: number,
   truncated: boolean,

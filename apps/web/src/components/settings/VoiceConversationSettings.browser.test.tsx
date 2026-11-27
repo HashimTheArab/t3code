@@ -151,7 +151,7 @@ it("shows the pipeline in four rows, where each runs, and what leaves as the fro
   await expect
     .element(
       leaves().getByText(
-        "What you say and a short summary of this thread go to https://chatgpt.com.",
+        "What you say, a short summary of this thread, and names from this project (file, folder and exported code names, the branch, the project dictionary) go to https://chatgpt.com.",
       ),
     )
     .toBeVisible();
@@ -274,7 +274,7 @@ it("offers Claude on a custom endpoint by its host, asks consent for that origin
   await expect
     .element(
       leaves().getByText(
-        "What you say and a short summary of this thread go to http://127.0.0.1:8317.",
+        "What you say, a short summary of this thread, and names from this project (file, folder and exported code names, the branch, the project dictionary) go to http://127.0.0.1:8317.",
       ),
     )
     .toBeVisible();

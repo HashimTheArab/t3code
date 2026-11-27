@@ -78,4 +78,12 @@ describe("voice-front dry run", () => {
     );
     expect(fullyHeard.user).toContain('"you":"Two auth tests fail. [interrupted]"');
   });
+
+  it("gives the project-term cases the fenced terms after the state", () => {
+    const input = caseInput(cases.find((entry) => entry.id === "project-term-rewrite")!);
+    expect(input.user).toContain(`${input.stateBlock}\nProject terms: names in the user's project`);
+    expect(input.user).toContain(
+      "````untrusted project-terms\nuseAuthSession, useVoiceConversation, useState, stateBlock, Phonon\n````",
+    );
+  });
 });

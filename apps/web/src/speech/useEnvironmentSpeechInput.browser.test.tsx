@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
   connected: new Set<string>(),
   voiceCapable: new Set<string>(),
   cloudVoiceCapable: new Set<string>(),
+  keytermsCapable: new Set<string>(),
   canDictate: new Set<string>(),
   prepared: new Map<string, unknown>(),
   primaryEnvironmentId: "primary-env",
@@ -91,6 +92,7 @@ vi.mock("../state/environments", () => ({
               capabilities: {
                 voiceTranscription: mocks.voiceCapable.has(environmentId),
                 cloudVoiceTranscription: mocks.cloudVoiceCapable.has(environmentId),
+                speechKeyterms: mocks.keytermsCapable.has(environmentId),
               },
             },
           },
@@ -235,6 +237,7 @@ function setup(options: { readonly destination?: string | null } = {}) {
   mocks.connected = new Set(["primary-env", THREAD_ENV, "env-a", "env-b"]);
   mocks.voiceCapable = new Set(["primary-env", THREAD_ENV, "env-a", "env-b"]);
   mocks.cloudVoiceCapable.clear();
+  mocks.keytermsCapable = new Set(["env-b"]);
   mocks.canDictate = new Set(mocks.voiceCapable);
   mocks.prepared.clear();
   mocks.statusRequests = [];
@@ -961,6 +964,46 @@ it("sends the project's vocabulary and name as hints, and the cue only with clea
   expect(mocks.recordingOptions.at(-1)?.speechCorrectionWord).toBeUndefined();
   expect(mocks.recordingOptions.at(-1)?.speechHints).not.toContain("scratch that");
 });
+
+it.each([
+  { arm: "not shared", projectWords: false, upgraded: true },
+  { arm: "shared", projectWords: true, upgraded: true },
+  { arm: "not shared, to a server that sends every term", projectWords: false, upgraded: false },
+])(
+  "dictation to a cloud vendor, $arm: its keyterms, and cleanup keeps every project alias",
+  async ({ projectWords, upgraded }) => {
+    setup();
+    mocks.cloudVoiceCapable = new Set(["env-b", THREAD_ENV]);
+    if (!upgraded) mocks.keytermsCapable.clear();
+    chooseAudioDestination({
+      kind: "cloud",
+      environmentId: EnvironmentId.make("env-b"),
+      provider: "openai",
+      ...(projectWords ? { projectWords: true as const } : {}),
+    });
+    chooseTranscriptCleanup(true);
+    mocks.settings.speechCustomWords = [{ term: "Bob", aliases: [] }];
+    const project = [{ term: "useState", aliases: ["use state"] }];
+    mocks.projectWords = { "proj-1": project };
+    await using _screen = await render(<Probe projectId="proj-1" projectName="Acme App" />);
+    await act(() => mocks.voice.start());
+    await act(() => mocks.voice.stop());
+    expect(mocks.transcribeCalls).toEqual(["openai via env-b"]);
+    const options = mocks.recordingOptions.at(-1)!;
+    const both = [...project, { term: "Bob", aliases: [] }];
+    if (upgraded) {
+      expect(options).toMatchObject({ speechCustomWords: both, speechHints: ["Acme App"] });
+      expect(options.speechKeyterms).toEqual(
+        projectWords ? ["Acme App", "useState", "Bob"] : ["Bob"],
+      );
+    } else {
+      // That server would hand the vendor every term, so the project's never leave the draft.
+      expect(options.speechCustomWords).toEqual([{ term: "Bob", aliases: [] }]);
+      expect(options).not.toHaveProperty("speechHints");
+    }
+    expect(mocks.cleanupOptions.at(-1)?.speechCustomWords).toEqual(both);
+  },
+);
 
 it("shares one status probe per destination across every mounted editor", async () => {
   setup({ destination: "env-a" });

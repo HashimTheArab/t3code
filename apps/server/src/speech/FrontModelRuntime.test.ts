@@ -17,6 +17,7 @@ import {
   SecretProviderId,
   type ServerProvider,
   type ServerSettingsPatch,
+  STATE_BLOCK_MAX_CHARS,
   ThreadId,
   type VoiceSessionClientMessage,
   type VoiceSessionEvent,
@@ -45,6 +46,7 @@ import { ChildProcessSpawner } from "effect/process";
 
 import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import {
   CLAUDE_INSTANCE,
   claudeFrames,
@@ -67,8 +69,10 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as ServerSettings from "../serverSettings.ts";
 import { anthropicSse, makeFakeModelApi } from "../textGeneration/FakeModelApi.testkit.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { FRONT_MODEL_PROMPT, frontModelTurn } from "./frontModel.ts";
 import * as FrontModelRuntime from "./FrontModelRuntime.ts";
+import * as ProjectTerms from "./projectTerms.ts";
 import * as VoiceEngine from "./VoiceEngine.ts";
 import * as VoiceSession from "./VoiceSession.ts";
 
@@ -102,13 +106,22 @@ const THREAD = ThreadId.make("thread-a");
 const encodeEligibility = Schema.encodeSync(Schema.Array(FrontModelEligibility));
 const PROJECT = ProjectId.make("project-a");
 
+/** Where a test thread works: its project's root, and the shell's worktree and branch. */
+interface Workspace {
+  readonly root: string;
+  readonly shell: Ref.Ref<Pick<OrchestrationV2ThreadShell, "worktreePath" | "branch">>;
+}
+
 /**
- * Instances and threads are data the engine reads; `instances` holds what the registry has.
- * `onThreadRead(n)` runs at the nth thread read, which each eligibility check makes once.
+ * Instances, threads and projects are data the engine reads; `instances` holds what the registry
+ * has. `onThreadRead(n)` runs at the nth thread read, which each eligibility check and each
+ * project-terms lookup makes once.
+ * Without a `workspace` the thread's project is gone, so it has no project terms.
  */
 const layerData = (
   instances: Ref.Ref<ProviderInstance | undefined>,
   onThreadRead: (read: number) => Effect.Effect<void> = () => Effect.void,
+  workspace?: Workspace,
 ) => {
   let reads = 0;
   return Layer.mergeAll(
@@ -124,11 +137,20 @@ const layerData = (
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
       getThreadShell: (threadId) =>
         Effect.suspend(() => onThreadRead(++reads)).pipe(
-          Effect.as(
+          Effect.andThen(workspace === undefined ? Effect.succeed({}) : Ref.get(workspace.shell)),
+          Effect.map((place) =>
             threadId === THREAD || threadId === ThreadId.make("thread-b")
-              ? ({ projectId: PROJECT } as OrchestrationV2ThreadShell)
+              ? ({ projectId: PROJECT, worktreePath: null, branch: null, ...place } as never)
               : null,
           ),
+        ),
+    }),
+    Layer.mock(ProjectStore.ProjectStoreV2)({
+      get: () =>
+        Effect.succeed(
+          workspace === undefined
+            ? Option.none()
+            : Option.some({ projectId: PROJECT, workspaceRoot: workspace.root } as never),
         ),
     }),
   );
@@ -138,7 +160,9 @@ const layerVoice = <E>(
   settings: Layer.Layer<ServerSettings.ServerSettingsService, E>,
   engines?: Layer.Layer<VoiceEngine.VoiceEngines, never, ServerSettings.ServerSettingsService>,
   data: Layer.Layer<
-    ProviderInstanceRegistry.ProviderInstanceRegistry | ProjectionStore.ProjectionStoreV2
+    | ProviderInstanceRegistry.ProviderInstanceRegistry
+    | ProjectionStore.ProjectionStoreV2
+    | ProjectStore.ProjectStoreV2
   > = layerData(Ref.makeUnsafe<ProviderInstance | undefined>(undefined)),
   resolver: Partial<SecretResolver.SecretResolver["Service"]> = {},
 ) =>
@@ -151,6 +175,14 @@ const layerVoice = <E>(
           Layer.provide(FetchHttpClient.layer),
           Layer.provide(Layer.mock(SecretResolver.SecretResolver)(resolver)),
         ),
+    ),
+    // Merged out, so a test can wait for a derivation the engine started.
+    Layer.provideMerge(
+      ProjectTerms.layer.pipe(
+        Layer.provide(data),
+        Layer.provide(VcsProcess.layer),
+        Layer.provide(NodeServices.layer),
+      ),
     ),
     Layer.provideMerge(settings),
     Layer.provide(NodeCrypto.layer),
@@ -820,6 +852,7 @@ const subscription = <A, E>(
     readonly managedMcp?: boolean;
     /** Runs as the front model checks for managed MCP config, inside its authorization. */
     readonly duringAuthorize?: (snapshot: Ref.Ref<ServerProvider>) => Effect.Effect<void>;
+    readonly workspace?: Workspace;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -865,8 +898,11 @@ const subscription = <A, E>(
           options.policy,
         ),
         undefined,
-        layerData(instances, (read) =>
-          options.onThreadRead && settings ? options.onThreadRead(read, settings) : Effect.void,
+        layerData(
+          instances,
+          (read) =>
+            options.onThreadRead && settings ? options.onThreadRead(read, settings) : Effect.void,
+          options.workspace,
         ),
       ),
     );
@@ -1366,9 +1402,10 @@ describe("warm Claude front model", () => {
           assert.strictEqual(yield* h.cli.pendingTurns, 0);
         }),
       {
-        // Read 2 is the turn's own check; the guard before the hand-off is read 3.
+        // Open reads 1 and 2. The turn's own check is read 3, its project terms read 4, and the
+        // guard before the hand-off read 5.
         onThreadRead: (read, settings) =>
-          read === 2
+          read === 4
             ? settings
                 .updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } })
                 .pipe(Effect.orDie, Effect.asVoid)
@@ -1417,7 +1454,7 @@ describe("warm Claude front model", () => {
         }),
       {
         onThreadRead: (read) =>
-          read === 3 && holding !== undefined
+          read === 5 && holding !== undefined
             ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(holding)))
             : Effect.void,
       },
@@ -1440,9 +1477,9 @@ describe("warm Claude front model", () => {
           assert.strictEqual(yield* h.cli.pendingTurns, 0);
         }),
       {
-        // Read 2 is the pre-warm's own check.
+        // Read 3 is the pre-warm's own check, after open's check and project terms.
         onThreadRead: (read, settings) =>
-          read === 2
+          read === 3
             ? settings
                 .updateSettings({ voiceFrontModelConsent: { [ANTHROPIC]: false } })
                 .pipe(Effect.orDie, Effect.asVoid)
@@ -1609,5 +1646,174 @@ describe("warm Codex front model", () => {
         }),
       { otherDriver: true },
     ),
+  );
+});
+
+const TERMS_HEADING = "Project terms:";
+const branch = (name: string) => name as OrchestrationV2ThreadShell["branch"];
+const typedWords = {
+  projectSettingsOverrides: {
+    [PROJECT]: { speechProjectCustomWords: [{ term: "Phonon", aliases: [] }] },
+  },
+} satisfies ServerSettingsPatch;
+
+/** Two git workspaces the thread can work in; `alpha` is the project root. */
+const workspaces = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const vcs = yield* VcsProcess.VcsProcess;
+  const make = Effect.fnUntraced(function* (name: string) {
+    const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: `t3-voice-${name}-` });
+    yield* vcs.run({ operation: "test.git", command: "git", cwd: root, args: ["init", "--quiet"] });
+    yield* fileSystem.writeFileString(
+      `${root}/${name}Module.ts`,
+      `export const ${name}Helper = 1;\n`,
+    );
+    return root;
+  });
+  const alpha = yield* make("alpha");
+  const beta = yield* make("beta");
+  const shell = yield* Ref.make<Pick<OrchestrationV2ThreadShell, "worktreePath" | "branch">>({
+    worktreePath: null,
+    branch: branch("trunk-one"),
+  });
+  return { alpha, beta, workspace: { root: alpha, shell } satisfies Workspace };
+}).pipe(Effect.provide(VcsProcess.layer));
+
+/** `approved` over a thread in `workspace`, whose consent also covers the project's names. */
+const withProject = <A, E>(
+  workspace: Workspace,
+  test: (
+    h: Harness & { readonly terms: ProjectTerms.ProjectTerms["Service"] },
+  ) => Effect.Effect<A, E, Scope.Scope | FileSystem.FileSystem>,
+) =>
+  Effect.gen(function* () {
+    const api = yield* makeFakeModelApi();
+    const context = yield* Layer.build(
+      layerVoice(
+        ServerSettings.layerTest({ ...configured, ...typedWords } as never),
+        undefined,
+        layerData(Ref.makeUnsafe<ProviderInstance | undefined>(undefined), undefined, workspace),
+      ),
+    );
+    return yield* test({
+      api,
+      service: Context.get(context, VoiceSession.VoiceSessionService),
+      settings: Context.get(context, ServerSettings.ServerSettingsService),
+      terms: Context.get(context, ProjectTerms.ProjectTerms),
+    }).pipe(Effect.provideService(FetchHttpClient.Fetch, api.fetch));
+  });
+
+/** Sends one utterance, answers it, and returns the turn message the model got. */
+const turnMessage = Effect.fn("test.turnMessage")(function* (
+  h: Pick<Harness, "api">,
+  session: Effect.Success<ReturnType<typeof open>>,
+  utteranceId: string,
+) {
+  yield* session.send(say(utteranceId, "how is it going"));
+  const call = yield* h.api.next;
+  call.respond();
+  call.send(anthropicSse.text("Fine."), anthropicSse.stop());
+  assert.deepStrictEqual(yield* session.next, delta(utteranceId, "Fine."));
+  assert.deepStrictEqual(yield* session.next, replyEnd(utteranceId));
+  return userMessage(call.json);
+});
+
+describe("project terms in the front model's turn", () => {
+  it.effect(
+    "each turn starts a missing derivation and reads only finished ones, across a move and an expiry",
+    () =>
+      Effect.gen(function* () {
+        const { alpha, beta, workspace } = yield* workspaces;
+        yield* withProject(workspace, (h) =>
+          Effect.gen(function* () {
+            const session = yield* open(h);
+            // Opening started the derivation; the first turn does not wait for it.
+            const first = yield* turnMessage(h, session, "u1");
+            assert.include(first, TERMS_HEADING);
+            assert.include(first, "Phonon, trunk-one");
+            yield* h.terms.settled(THREAD);
+            assert.include(yield* turnMessage(h, session, "u2"), "alphaHelper");
+
+            // The worktree moves: the next turn names nothing from the old one.
+            yield* Ref.set(workspace.shell, { worktreePath: beta, branch: branch("trunk-two") });
+            const moved = yield* turnMessage(h, session, "u3");
+            assert.notInclude(moved, "alpha");
+            assert.notInclude(moved, "trunk-one");
+            assert.include(moved, "trunk-two");
+            yield* h.terms.settled(THREAD);
+            assert.include(yield* turnMessage(h, session, "u4"), "betaHelper");
+
+            // A new file shows only once the cached list expires and a turn refreshes it.
+            const fileSystem = yield* FileSystem.FileSystem;
+            yield* fileSystem.writeFileString(
+              `${beta}/gammaModule.ts`,
+              "export const gammaHelper = 1;\n",
+            );
+            assert.notInclude(yield* turnMessage(h, session, "u5"), "gammaHelper");
+            yield* TestClock.adjust("6 minutes");
+            assert.notInclude(yield* turnMessage(h, session, "u6"), "gammaHelper");
+            yield* h.terms.settled(THREAD);
+            const refreshed = yield* turnMessage(h, session, "u7");
+            assert.include(refreshed, "gammaHelper");
+            assert.notInclude(refreshed, alpha);
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("the terms fit beside the pushed block, which keeps the state within its cap", () =>
+    Effect.gen(function* () {
+      const { workspace } = yield* workspaces;
+      yield* withProject(workspace, (h) =>
+        Effect.gen(function* () {
+          const session = yield* open(h);
+          const state = (message: string) =>
+            message.slice(message.indexOf("Thread"), message.lastIndexOf("\n\nThe user just said"));
+          // A pre-D1 client's block already at the cap leaves no room.
+          yield* session.send({ type: "context", stateBlock: `Thread ${"x".repeat(7_993)}` });
+          const full = yield* turnMessage(h, session, "u1");
+          assert.notInclude(full, TERMS_HEADING);
+          assert.strictEqual(state(full).length, STATE_BLOCK_MAX_CHARS);
+          yield* session.send({ type: "context", stateBlock: `Thread ${"x".repeat(7_600)}` });
+          const tight = yield* turnMessage(h, session, "u2");
+          assert.include(tight, "Phonon");
+          assert.isAtMost(state(tight).length, STATE_BLOCK_MAX_CHARS);
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  // Its conversation is cleared after every turn, so it holds no workspace's names to carry over.
+  it.effect("a warm Claude CLI stays warm across a workspace move and names only the new one", () =>
+    Effect.gen(function* () {
+      const { beta, workspace } = yield* workspaces;
+      yield* subscription(
+        (h) =>
+          Effect.gen(function* () {
+            const session = yield* openSubscription(h);
+            const warm = yield* h.cli.nextSpawn;
+            yield* session.send(say("u1", "status"));
+            const first = yield* h.cli.nextTurn;
+            assert.strictEqual(first.child, warm);
+            assert.include(first.content, "trunk-one");
+            answer(first, "Fine.");
+            yield* session.next;
+            yield* session.next;
+
+            yield* Ref.set(workspace.shell, { worktreePath: beta, branch: branch("trunk-two") });
+            yield* session.send(say("u2", "status"));
+            const second = yield* h.cli.nextTurn;
+            assert.strictEqual(second.child, warm);
+            assert.isFalse(warm.exited);
+            assert.notInclude(second.content, "trunk-one");
+            assert.include(second.content, "trunk-two");
+            assert.strictEqual(h.cli.children.length, 1);
+          }),
+        {
+          settings: typedWords,
+          workspace,
+        },
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

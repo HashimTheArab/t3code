@@ -334,6 +334,8 @@ export const SpeechTranscriptionOptions = Schema.Struct({
   speechCustomWords: SpeechCustomWords,
   /** Recognition-only terms, such as the project name; never rewrite the transcript. */
   speechHints: Schema.optionalKey(Schema.Array(SpeechCustomWord).check(Schema.isMaxLength(8))),
+  /** The only terms a cloud vendor receives; absent sends none, so older clients share nothing. */
+  speechKeyterms: Schema.optionalKey(Schema.Array(SpeechCustomWord).check(Schema.isMaxLength(100))),
   speechRemoveFillerWords: Schema.Boolean,
   /** Preserve this cue for separately consented transcript cleanup. */
   speechCorrectionWord: Schema.optionalKey(SpeechCorrectionCue),
@@ -512,8 +514,10 @@ export function appendFrontModelExchange(
   return next.slice(-FRONT_MODEL_HISTORY_MAX_EXCHANGES);
 }
 
-/** UTF-16 units; the reserved parts fit in about 5,200, so activity always keeps room. */
+/** UTF-16 units of a turn's state: the client's block plus the server's project terms. */
 export const STATE_BLOCK_MAX_CHARS = 8_000;
+/** Kept for the server's project terms; the client's block fits in the rest. */
+export const PROJECT_TERMS_MAX_CHARS = 2_400;
 
 /** Why a reply sends nothing although it may have meant to; the client shows the unsent row. */
 export const FrontModelProblem = Schema.Literals(["incomplete", "malformed", "empty-speech"]);

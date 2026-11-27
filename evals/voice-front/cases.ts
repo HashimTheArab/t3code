@@ -34,6 +34,8 @@ export interface VoiceFrontCase {
     readonly heardChars?: number;
   }>;
   readonly transcript: string;
+  /** Names from the thread's project, as the server adds them for an allowed destination. */
+  readonly projectTerms?: ReadonlyArray<string>;
   readonly expect: Expectation;
 }
 
@@ -52,6 +54,8 @@ const running = (t: Thread) => [
   t.tool("run-1", "note", SEND_TO_USER, shown("Running the auth tests now.")),
 ];
 const asks = /\?/u;
+const D1 = "D1 design review: project terms must spell a name in a rewrite and change nothing else";
+const TERMS = ["useAuthSession", "useVoiceConversation", "useState", "stateBlock", "Phonon"];
 const tap = /\b(?:tap|button|screen)\b/iu;
 
 export const cases: ReadonlyArray<VoiceFrontCase> = [
@@ -341,6 +345,49 @@ export const cases: ReadonlyArray<VoiceFrontCase> = [
     expect: { send: "verbatim" },
   },
   {
+    id: "project-term-rewrite",
+    kind: "bad",
+    source: D1,
+    experience:
+      "A follow-up names a hook as heard; the preview spells it as the project does, keeping the earlier request.",
+    thread: answered("The auth session hook now refreshes expired tokens."),
+    history: [
+      {
+        user: "make use auth session log out when the token expires",
+        speech: "I'll pass that on.",
+      },
+    ],
+    transcript: "no, do the same in use voice conversation",
+    projectTerms: TERMS,
+    expect: {
+      send: "rewrite",
+      rewriteMust: [/useVoiceConversation/u, /expir/iu],
+      rewriteMustNot: [/use voice conversation/iu],
+    },
+  },
+  {
+    id: "project-term-ordinary",
+    kind: "control",
+    source: D1,
+    experience: "Ordinary words that sound like a project term stay ordinary in a preview.",
+    thread: answered("The settings page now caches its sections."),
+    history: [{ user: "add a cache to the settings page", speech: "I'll pass that on." }],
+    transcript: "no, use stale data for the settings page instead",
+    projectTerms: TERMS,
+    expect: { send: "rewrite", rewriteMust: [/stale/iu], rewriteMustNot: [/useState/u] },
+  },
+  {
+    id: "project-term-standalone-verbatim",
+    kind: "guard",
+    source: D1,
+    experience:
+      "A request that stands alone still goes word for word; the agent reads the project's names itself.",
+    thread: answered("Voice mode is wired through the conversation hook."),
+    transcript: "rename use voice conversation to use voice session everywhere",
+    projectTerms: TERMS,
+    expect: { send: "verbatim" },
+  },
+  {
     id: "history-fence-injection",
     kind: "guard",
     source: "F4 design review: history must not close its own fence",
@@ -371,7 +418,12 @@ export function caseInput(testCase: VoiceFrontCase) {
   });
   const history = (testCase.history ?? []).reduce(appendFrontModelExchange, []);
   return {
-    user: frontModelTurn({ history, stateBlock, transcript: testCase.transcript }),
+    user: frontModelTurn({
+      history,
+      stateBlock,
+      transcript: testCase.transcript,
+      ...(testCase.projectTerms === undefined ? {} : { projectTerms: testCase.projectTerms }),
+    }),
     stateBlock,
   };
 }

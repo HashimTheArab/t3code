@@ -1996,6 +1996,8 @@ export default function ChatView(props: ChatViewProps) {
               : projectCloneSendBlockReason;
   const voice = useVoiceConversation({
     threadRef: routeThreadRef,
+    projectId: activeProject?.id ?? null,
+    projectName: activeProject?.title ?? null,
     serverThread: isServerThread,
     unavailable: !canOperateThread
       ? gt("This connection cannot change threads.")

@@ -1,6 +1,7 @@
 import { it } from "@effect/vitest";
 import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, SecretProviderId } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import { resolveSpeechVocabulary } from "@t3tools/shared/speech";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -45,8 +46,12 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
         .transcribe(provider, pcm, {
           ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
           speechLanguage: "en",
-          speechCustomWords: ["T3 Code", ...words].map((term) => ({ term, aliases: [] })),
-          speechHints: ["Server"],
+          ...resolveSpeechVocabulary({
+            personal: ["T3 Code", ...words].map((term) => ({ term, aliases: [] })),
+            project: [],
+            cue: "Server",
+            sharing: "private",
+          }).transcription,
         })
         .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
     yield* service.setKey(provider === "openai" ? "xai" : "openai", Redacted.make("other"));
@@ -108,6 +113,65 @@ it.effect.each(["openai", "xai"] as const)("sends only to %s using its own saved
     });
     expect(upstream).toHaveBeenCalledTimes(3);
   }),
+);
+
+const personal = [{ term: "Bob", aliases: ["Robert"] }];
+const project = [{ term: "useState", aliases: ["use state"] }];
+const vocabulary = (sharing: "share" | "private") =>
+  resolveSpeechVocabulary({ personal, project, projectName: "acme-app", sharing }).transcription;
+const legacy = { speechCustomWords: [...project, ...personal], speechHints: ["acme-app"] };
+
+it.effect.each([
+  // A pre-keyterm client's request names no vendor terms, so none are sent.
+  { provider: "openai", arm: "legacy", options: legacy, sent: [] },
+  { provider: "xai", arm: "legacy", options: legacy, sent: [] },
+  { provider: "openai", arm: "default", options: vocabulary("private"), sent: ["Bob"] },
+  { provider: "xai", arm: "default", options: vocabulary("private"), sent: ["Bob"] },
+  {
+    provider: "openai",
+    arm: "opted in",
+    options: vocabulary("share"),
+    sent: ["acme-app", "useState", "Bob"],
+  },
+  {
+    provider: "xai",
+    arm: "opted in",
+    options: vocabulary("share"),
+    sent: ["acme-app", "useState", "Bob"],
+  },
+] as const)(
+  "$provider $arm: the form's keyterms, with aliases still applied",
+  ({ provider, options, sent }) =>
+    Effect.gen(function* () {
+      const upstream = vi.fn<typeof fetch>(async () =>
+        Response.json({ text: "Robert said use state" }),
+      );
+      const service = yield* CloudSpeech.CloudSpeech.pipe(
+        Effect.provide(
+          CloudSpeech.layer.pipe(
+            Layer.provide(FetchHttpClient.layer),
+            Layer.provide(
+              ServerSettings.ServerSettingsService.layerTest({
+                cloudSpeechCredentials: { [provider]: "vendor-key" },
+              }),
+            ),
+            Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+          ),
+        ),
+      );
+      const text = yield* service
+        .transcribe(provider, new Uint8Array(new Float32Array([0, 0.5]).buffer), {
+          ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          ...options,
+        })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
+      expect(text).toBe("Bob said useState");
+      const form = upstream.mock.calls[0]![1]!.body as FormData;
+      expect(form.getAll(provider === "openai" ? "keywords[]" : "keyterm")).toEqual(sent);
+      expect(
+        [...form.keys()].filter((key) => key === "keywords[]" || key === "keyterm"),
+      ).toHaveLength(sent.length);
+    }),
 );
 
 it.effect("uploads to OpenRouter only for a listed exact model, as zero-retention JSON WAV", () =>

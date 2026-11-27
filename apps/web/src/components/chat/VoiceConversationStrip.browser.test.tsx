@@ -278,12 +278,23 @@ it("push-to-talk holds from its button, and a cloud notice opens nothing until S
       ...voice,
       state: null,
       listen: null,
-      cloudNotice: { provider: "OpenAI", listen: "push-to-talk" },
+      cloudNotice: { provider: "OpenAI", listen: "push-to-talk", projectWords: false },
     }),
   );
   await expect
     .element(screen.getByText("Each utterance you hold to talk is sent to OpenAI, which bills it."))
     .toBeVisible();
+  const projectWords = screen.getByText("This project's dictionary words and its name go with it.");
+  await expect.element(projectWords).not.toBeInTheDocument();
+  await screen.rerender(
+    strip({
+      ...voice,
+      state: null,
+      listen: null,
+      cloudNotice: { provider: "OpenAI", listen: "push-to-talk", projectWords: true },
+    }),
+  );
+  await expect.element(projectWords).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(voice.dismissCloudNotice).toHaveBeenCalledOnce();
   await userEvent.click(screen.getByRole("button", { name: "Start" }));

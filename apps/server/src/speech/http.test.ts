@@ -33,6 +33,8 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type * as NetAddress from "effect/net/NetAddress";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as SpeechService from "./SpeechService.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 import { fixtureBytes, makeFakeHub } from "./SpeechModelStore.testkit.ts";
@@ -626,4 +628,74 @@ describe("voice files", () => {
       expect(yield* listing).toMatchObject({ voices: [{ state: "downloadable" }] });
     }).pipe(Effect.provide(NodeServices.layer));
   });
+});
+
+describe("held cloud upload", () => {
+  effectIt.effect.each([
+    // A pre-keyterm client's project words and name reach no vendor.
+    { arm: "legacy", keyterms: undefined, sent: [] },
+    { arm: "default", keyterms: [], sent: [] },
+    { arm: "opted in", keyterms: ["acme-app", "useState"], sent: ["acme-app", "useState"] },
+  ])("an OpenAI upload, $arm, carries only the listed keyterms", ({ keyterms, sent }) =>
+    Effect.gen(function* () {
+      const vendor = vi.fn<typeof fetch>(async () => Response.json({ text: "use state works" }));
+      const cloud = Layer.effect(
+        CloudSpeech.CloudSpeech,
+        Effect.gen(function* () {
+          const real = yield* CloudSpeech.CloudSpeech;
+          return CloudSpeech.CloudSpeech.of({
+            ...real,
+            transcribe: (...args) =>
+              real.transcribe(...args).pipe(Effect.provideService(FetchHttpClient.Fetch, vendor)),
+          });
+        }),
+      ).pipe(
+        Layer.provide(CloudSpeech.layer),
+        Layer.provide(FetchHttpClient.layer),
+        Layer.provide(
+          ServerSettings.layerTest({ cloudSpeechCredentials: { openai: "openai-key" } }),
+        ),
+        Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+      );
+      const { handler, dispose } = HttpRouter.toWebHandler(
+        HttpApiBuilder.layer(HttpApi.make("environment").add(EnvironmentVoiceHttpApi)).pipe(
+          Layer.provide(speechHttpApiLayer),
+          Layer.provide(principal(AuthOrchestrationOperateScope)),
+          Layer.provide(Layer.mock(SpeechService.SpeechService)({})),
+          Layer.provide(cloud),
+          Layer.provide(dependencies),
+          Layer.provide(HttpServer.layerServices),
+          Layer.provide(NodeServices.layer),
+        ),
+        { disableLogger: true },
+      );
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const context = yield* Layer.build(NodeServices.layer);
+      const options = {
+        ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+        speechCustomWords: [{ term: "useState", aliases: ["use state"] }],
+        speechHints: ["acme-app"],
+        ...(keyterms === undefined ? {} : { speechKeyterms: keyterms }),
+      };
+      const response = yield* Effect.promise(() =>
+        handler(
+          new Request("http://localhost/api/voice/cloud/openai/transcribe", {
+            method: "POST",
+            headers: { "content-type": "application/octet-stream" },
+            body: encodeSpeechPcmRequest(
+              new Uint8Array(new Float32Array([0, 0.5]).buffer),
+              options,
+            ),
+          }),
+          context,
+        ),
+      );
+      expect(response.status).toBe(200);
+      // The host still applies the project's alias, though the vendor never saw the term.
+      expect(yield* Effect.promise(() => response.json())).toEqual({ text: "useState works" });
+      const [[url, init]] = vendor.mock.calls as [[string, RequestInit]];
+      expect(String(url)).toBe("https://api.openai.com/v1/audio/transcriptions");
+      expect((init.body as FormData).getAll("keywords[]")).toEqual(sent);
+    }).pipe(Effect.scoped),
+  );
 });

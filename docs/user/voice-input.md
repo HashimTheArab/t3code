@@ -29,7 +29,7 @@ under **On this Mac**. Audio stays on the Mac and macOS transcribes it. The firs
 recording in a language can take longer while macOS downloads its speech model.
 **Language** set to automatic uses your Mac's language. Silence filtering and
 filler-word removal are not available; the dictionary applies only when transcript
-cleanup is on.
+cleanup is on, so voice conversations on Apple Speech do not use it.
 
 For cloud dictation, choose **OpenAI** or **Grok Voice Transcribe** via the environment
 you want to use. If it needs a key, enter one and choose **Save and enable**.
@@ -37,8 +37,12 @@ You can also choose a [secret provider](secrets.md) instead of **Value** and ent
 reference. Unlock the vault on that environment before dictating. Anyone with
 dictation access to the environment can use the key, but only this device opts in.
 If a key is already saved, just confirm the provider. After
-you stop, the environment forwards your recording and any vocabulary hints to
-the selected provider, which bills its API account. No local model download or chat
+you stop, the environment forwards your recording and your personal dictionary terms
+to the selected provider, which bills its API account. The project's dictionary and
+name stay on the environment, which applies their spellings after transcription,
+unless you check **Also send the dictionary words and name of any project you dictate in** in
+the same dialog; that covers every project you dictate in on this device. Changing that box is a new choice: a recording or conversation in
+progress stops, and the next one follows it. No local model download or chat
 subscription is needed. Switch back to **This device** on mobile or **Off** on
 web and desktop to stop sharing. Removing the key stops that provider for everyone
 on the environment.
@@ -197,8 +201,10 @@ Phonon included, unless you set up ElevenLabs, which receives the text it reads.
   **Send**. It never stops the agent or answers a request for you. The strip shows each send
   as it went, with what you said when the two differ.
   - **Claude** or **Codex (your plan)** runs on a provider you are signed in to and uses that
-    plan's limits, with no per-token charge. Your words and a short summary of the thread go
-    to Anthropic (`api.anthropic.com`) or OpenAI (`chatgpt.com`).
+    plan's limits, with no per-token charge. Your words, a short summary of the thread and
+    names from the project (file, folder and exported code names, the branch, the project
+    dictionary) go to Anthropic (`api.anthropic.com`) or OpenAI (`chatgpt.com`), so it can
+    spell a name you say unclearly.
   - **Claude via** a host runs on a Claude Code set up with `ANTHROPIC_BASE_URL` and
     `ANTHROPIC_AUTH_TOKEN`, such as a local proxy. Your words and the summary go to that
     address, which may pass them on (a proxy forwards them, or it may redirect), as it does
@@ -234,13 +240,13 @@ ElevenLabs account per character.
 - **Dictionary** holds names and terms the model should get right. Add an alias
   under a term when transcription keeps producing a particular misspelling.
   Your dictionary is saved on this device. The name of the project you dictate
-  in is sent along as a hint.
+  in is a recognition hint too, kept off cloud providers unless you share project words.
 - **Project dictionary** is vocabulary saved with a project on its environment,
   so everyone who dictates in that project gets the same spellings. Pick the
   project at the top of Settings to edit it; with an environment selected, the
   entries apply to every project there. Project spellings win when they overlap
   your personal dictionary. Each recording carries up to 100 entries from the
-  two combined.
+  two combined, in dictation and in voice conversations alike.
 - **Silence filtering** is on by default. Your chosen environment skips non-speech
   audio before transcription. Turn it off to keep those sections. Filtering happens
   after upload: it does not grant permission to send audio or reduce how much is sent.

@@ -20,7 +20,7 @@ import type {
   SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS, EnvironmentInternalError } from "@t3tools/contracts";
-import { resolveSpeechVocabulary } from "@t3tools/shared/speech";
+import { type ProjectVocabularySharing, resolveSpeechVocabulary } from "@t3tools/shared/speech";
 import * as Schema from "effect/Schema";
 import { useEffect, useSyncExternalStore } from "react";
 
@@ -49,6 +49,7 @@ export type VoiceRecordingContext = {
   readonly environmentId: EnvironmentId;
   readonly projectName: string | null;
   readonly projectWords: SpeechCustomWords;
+  readonly projectSharing: ProjectVocabularySharing;
   readonly clientSettings: ClientSettings;
   readonly cleanup: boolean;
   readonly cleanupPrepared: PreparedConnection | null;
@@ -147,17 +148,20 @@ export class VoiceInputSession {
         const cleanupGrant = context.cleanup ? readCleanupGrant() : null;
         const cleanupEnabled = cleanupGrant !== null;
         const cue = cleanupEnabled && context.cleanupPrepared ? settings.speechCorrectionWord : "";
-        const { speechCustomWords, speechHints } = resolveSpeechVocabulary({
+        const vocabulary = resolveSpeechVocabulary({
           personal: settings.speechCustomWords,
           project: context.projectWords,
-          hints: [cue, context.projectName ?? ""],
+          cue,
+          projectName: context.projectName,
+          sharing: context.projectSharing,
         });
         recordingPreferences = {
           cleanupGrant,
           cleanupPrepared: context.cleanupPrepared,
+          // Cleanup runs on the host, so it keeps every project alias whatever the vendor got.
           cleanup: cleanupEnabled
             ? {
-                speechCustomWords,
+                speechCustomWords: vocabulary.dictionary,
                 speechPostProcessingPrompt: settings.speechPostProcessingPrompt,
                 ...(cue.trim() ? { speechCorrectionWord: cue } : {}),
               }
@@ -166,8 +170,7 @@ export class VoiceInputSession {
         return {
           speechLanguage: settings.speechLanguage,
           speechTranslateToEnglish: settings.speechTranslateToEnglish,
-          speechCustomWords,
-          ...(speechHints.length > 0 ? { speechHints } : {}),
+          ...vocabulary.transcription,
           speechRemoveFillerWords: settings.speechRemoveFillerWords,
           ...(cue.trim() ? { speechCorrectionWord: cue } : {}),
           speechSilenceFiltering: settings.speechSilenceFiltering,

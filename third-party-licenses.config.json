@@ -16,6 +16,14 @@
       ]
     },
     {
+      "bundles": ["server"],
+      "license": "SCOWL",
+      "name": "SCOWL common English word list",
+      "version": "2020.12.07",
+      "sourceUrl": "https://wordlist.aspell.net/",
+      "noticeFile": "apps/server/src/speech/commonWords.NOTICE"
+    },
+    {
       "bundles": ["desktop", "server", "web"],
       "license": "Apache-2.0",
       "name": "Phonon 31m English text-to-speech model by Gradium",

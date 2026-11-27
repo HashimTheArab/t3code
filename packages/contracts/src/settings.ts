@@ -427,6 +427,8 @@ export const VoiceTranscriptionDestination = Schema.Union([
     kind: Schema.Literal("cloud"),
     environmentId: EnvironmentId,
     provider: Schema.Literals(["openai", "xai"]),
+    // The project's dictionary words and name also go to the vendor as keyterms.
+    projectWords: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     kind: Schema.Literal("cloud"),

@@ -61,15 +61,68 @@ describe("resolveSpeechVocabulary", () => {
     const resolved = resolveSpeechVocabulary({
       personal,
       project: [{ term: "effect", aliases: ["a fact"] }],
-      hints: ["  T3   Code ", "word1", "", "x".repeat(51), "t3 code"],
+      cue: "word1",
+      projectName: "  T3   Code ",
+      sharing: "share",
     });
-    expect(resolved.speechHints).toEqual(["T3 Code"]);
-    expect(resolved.speechCustomWords).toHaveLength(100);
-    expect(resolved.speechCustomWords.slice(0, 2)).toEqual([
+    expect(resolved.transcription.speechHints).toEqual(["T3 Code"]);
+    expect(resolved.transcription.speechCustomWords).toHaveLength(100);
+    expect(resolved.transcription.speechCustomWords.slice(0, 2)).toEqual([
       { term: "effect", aliases: ["a fact"] },
       { term: "word0", aliases: [] },
     ]);
-    expect(resolved.speechCustomWords.at(-1)?.term).toBe("word98");
+    expect(resolved.transcription.speechCustomWords.at(-1)?.term).toBe("word98");
+    expect(resolved.dictionary).toEqual(resolved.transcription.speechCustomWords);
+  });
+
+  const personal = [{ term: "Bob", aliases: ["Robert"] }];
+  const project = [
+    { term: "useState", aliases: ["use state"] },
+    { term: "bob", aliases: [] },
+  ];
+  const resolve = (sharing: "share" | "private" | "withhold") =>
+    resolveSpeechVocabulary({ personal, project, cue: "scratch", projectName: "acme", sharing });
+
+  it("sends project words and the name to a vendor only when shared", () => {
+    expect(resolve("share").transcription.speechKeyterms).toEqual([
+      "scratch",
+      "acme",
+      "useState",
+      "bob",
+    ]);
+    // A personal term the project spells too stays the project's, so it stays local.
+    expect(resolve("private").transcription.speechKeyterms).toEqual(["scratch"]);
+    expect(resolve("withhold").transcription.speechKeyterms).toEqual(["scratch", "Bob"]);
+  });
+
+  it("keeps project words for host-side aliases unless withheld, and in cleanup's dictionary", () => {
+    const merged = [
+      { term: "useState", aliases: ["use state"] },
+      { term: "bob", aliases: [] },
+    ];
+    expect(resolve("private").transcription).toMatchObject({
+      speechCustomWords: merged,
+      speechHints: ["scratch", "acme"],
+    });
+    expect(resolve("withhold").transcription).toMatchObject({
+      speechCustomWords: personal,
+      speechHints: ["scratch"],
+    });
+    for (const sharing of ["share", "private", "withhold"] as const) {
+      expect(resolve(sharing).dictionary).toEqual(merged);
+    }
+  });
+
+  it("caps the vendor list at 100, hints first", () => {
+    const many = Array.from({ length: 120 }, (_, index) => ({ term: `term${index}`, aliases: [] }));
+    const keyterms = resolveSpeechVocabulary({
+      personal: [],
+      project: many,
+      projectName: "acme",
+      sharing: "share",
+    }).transcription.speechKeyterms;
+    expect(keyterms).toHaveLength(100);
+    expect(keyterms.slice(0, 2)).toEqual(["acme", "term0"]);
   });
 });
 

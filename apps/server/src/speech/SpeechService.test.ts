@@ -18,10 +18,17 @@ import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
+import { resolveSpeechVocabulary } from "@t3tools/shared/speech";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { SPEECH_VOICES } from "./model.ts";
 import { listNativeSpeechGpuDevices } from "./native.ts";
+import {
+  ACCURACY_PERSONAL_WORDS,
+  ACCURACY_PROJECT_WORDS,
+  MISHEARD_IDENTIFIERS,
+  ORDINARY_SENTENCES,
+} from "./identifierAccuracy.testFixtures.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 import { fixtureBytes, makeFakeHub } from "./SpeechModelStore.testkit.ts";
 import * as SpeechService from "./SpeechService.ts";
@@ -683,6 +690,60 @@ it.effect("uses vocabulary only for supported transcription and always applies a
       }
     }
   }),
+);
+
+// The identifier-accuracy gate: a project dictionary must never rewrite ordinary English.
+it.effect.each([
+  {
+    engine: "without vocabulary (the fuzzy corrector)",
+    supportsVocabulary: false,
+    recall: { personal: 1, project: 11 },
+  },
+  { engine: "with vocabulary", supportsVocabulary: true, recall: { personal: 0, project: 2 } },
+])(
+  "conversation transcription $engine: exact identifier recall, no false corrections",
+  ({ supportsVocabulary, recall }) =>
+    Effect.gen(function* () {
+      native.supportsVocabulary = supportsVocabulary;
+      const speech = yield* SpeechService.SpeechService;
+      // Options the conversation builds for a local engine, with and without the project's words.
+      const arms = {
+        personal: [],
+        project: ACCURACY_PROJECT_WORDS,
+      };
+      const measured: Record<string, number> = {};
+      for (const [arm, project] of Object.entries(arms)) {
+        const options = {
+          ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+          speechLanguage: "en" as const,
+          ...resolveSpeechVocabulary({
+            personal: ACCURACY_PERSONAL_WORDS,
+            project,
+            projectName: "acme-app",
+            sharing: "private",
+          }).transcription,
+        };
+        const heard = (text: string) =>
+          Effect.suspend(() => {
+            native.transcribe.mockResolvedValueOnce({ text });
+            return speech.transcribe(pcm(), options);
+          });
+        const changed: string[] = [];
+        for (const sentence of ORDINARY_SENTENCES) {
+          const text = yield* heard(sentence);
+          if (text !== sentence) changed.push(`${sentence} → ${text}`);
+        }
+        expect(changed, arm).toEqual([]);
+        let hits = 0;
+        for (const { heard: said, meant } of MISHEARD_IDENTIFIERS) {
+          if ((yield* heard(said)).split(/[\s.,]+/u).includes(meant)) hits += 1;
+        }
+        measured[arm] = hits;
+      }
+      // Out of MISHEARD_IDENTIFIERS.length (13). A vocabulary engine spells terms itself, so the
+      // host only restores their case; this fake engine returns the heard text unchanged.
+      expect(measured).toEqual(recall);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
 it.effect("unloads after the chosen idle period and reloads on the next recording", () =>

@@ -497,4 +497,20 @@ describe("third-party license generation", () => {
       noticeText: "Tool license\n\n---\n\nVendor notice",
     });
   });
+
+  it("ships the SCOWL notice with the server's bundled common-word list", async () => {
+    const fixture = await createFixture();
+    const manifest = await generateThirdPartyLicenseManifest({
+      configFile: NodePath.join(REPOSITORY_ROOT, "third-party-licenses.config.json"),
+      packageManifests: [{ bundle: "server", path: fixture.appManifest }],
+    });
+    const notice = await NodeFSP.readFile(
+      NodePath.join(REPOSITORY_ROOT, "apps/server/src/speech/commonWords.NOTICE"),
+      "utf8",
+    );
+
+    expect(
+      manifest.entries.find((entry) => entry.name === "SCOWL common English word list"),
+    ).toMatchObject({ bundles: ["server"], noticeText: notice.trim() });
+  });
 });
