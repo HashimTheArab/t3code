@@ -180,8 +180,10 @@ Phonon included; no text goes to a speech service.
     a small model costs about $0.02–0.05 an hour of talking (an estimate).
 
 Nothing is sent to a front model's destination until you **Allow** it in the same row; until
-then a conversation says so and offers **Switch to direct relay**. **Revoke** withdraws that
-permission, and an open conversation stops using the front model at its next turn. If the front model stops working,
+then a conversation says so and offers **Switch to direct relay**. Each allowed destination
+stays listed in the row, even with the front model off, and **Revoke** beside it withdraws that
+permission for every device on that server; an open conversation stops using the front model at
+its next turn. If the front model stops working,
 hits a usage limit or loses its sign-in, the strip says why and offers **Switch to direct
 relay** and **Retry front model**; nothing is sent on its own. **Use direct relay** and
 **Front model on** in the command palette switch the open conversation either way. Each

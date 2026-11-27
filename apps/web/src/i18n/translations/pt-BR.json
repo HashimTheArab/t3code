@@ -13182,5 +13182,10 @@
   "40b8a62fcc6d336a": "conversa por voz ouvir detecção de turno fim turn detection falar mãos livres push-to-talk segurar",
   "062b3ddfa2504e4c": "conversa por voz transcrição stt fala para texto para onde vai o áudio",
   "0e8b2a931805dfe1": "conversa por voz respostas modelo frontal envio direto consentimento claude codex chave de api privacidade latência",
-  "ab4a250d46ca71ec": "conversa por voz tempo de resposta latência privacidade dados o que sai da máquina"
+  "ab4a250d46ca71ec": "conversa por voz tempo de resposta latência privacidade dados o que sai da máquina",
+  "f79a7b63689d62c2": "{name} (indisponível)",
+  "83c5ee79ac57bf12": "Não é oferecido aqui agora. Escolha Desativado para parar de usá-lo.",
+  "e703c79c208f6c6d": "Destinos permitidos do modelo frontal",
+  "7983860d5333d645": "Permitido: {host}",
+  "bc7ac97b3cbad140": "Revogar {host}"
 }

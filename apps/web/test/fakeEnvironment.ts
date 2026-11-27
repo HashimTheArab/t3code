@@ -251,6 +251,7 @@ export interface FakeThread {
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly runtimeRequests?: OrchestrationV2ThreadProjection["runtimeRequests"];
+  readonly pendingRuntimeRequest?: OrchestrationV2ThreadShell["pendingRuntimeRequest"];
 }
 
 /** A thread of `turns` user prompts, each answered in markdown with a list and inline code. */
@@ -352,7 +353,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     activeRunId: null,
     // Idle reads as waiting on the user, which shows a per-second duration in the sidebar.
     status: latest ? "completed" : "idle",
-    pendingRuntimeRequest: null,
+    pendingRuntimeRequest: thread.pendingRuntimeRequest ?? null,
     latestVisibleMessage: null,
     latestUserMessageAt: AT,
     hasActionableProposedPlan: false,
@@ -595,15 +596,23 @@ const handlers: Record<string, (input: never) => unknown> = {
   [WS_METHODS.subscribeServerConfig]: subscribeConfig,
 };
 
-// Unanswered calls stay pending, like a server that has not replied yet.
-const client = new Proxy(handlers, {
-  get: (target, method: string) =>
-    target[method] ??
-    (() => {
-      const rpc = WsRpcGroup.requests.get(method);
-      return rpc && RpcSchema.isStreamSchema(rpc.successSchema) ? Stream.never : Effect.never;
-    }),
-});
+const isStreamRpc = (method: string) => {
+  const rpc = WsRpcGroup.requests.get(method);
+  return rpc !== undefined && RpcSchema.isStreamSchema(rpc.successSchema);
+};
+
+// Unanswered calls stay pending, like a server that has not replied yet. A dropped session's
+// client fails every later call, as a closed socket does.
+const sessionClient = (closed: () => boolean) =>
+  new Proxy(handlers, {
+    get: (target, method: string) => {
+      if (closed()) {
+        return () =>
+          isStreamRpc(method) ? Stream.die("socket closed") : Effect.die("socket closed");
+      }
+      return target[method] ?? (() => (isStreamRpc(method) ? Stream.never : Effect.never));
+    },
+  });
 
 // Each connection gets its own session, so a reconnect is a new session to everything above.
 let closeSession: Deferred.Deferred<never, ConnectionAttemptError> | null = null;
@@ -612,7 +621,7 @@ function openSession(): EnvironmentConnectionLease["session"] {
   closeSession = closed;
   const hold = syncHold;
   return {
-    client: client as unknown as WsRpcProtocolClient,
+    client: sessionClient(() => closeSession !== closed) as unknown as WsRpcProtocolClient,
     initialConfig: hold
       ? Deferred.await(hold.start).pipe(Effect.andThen(Effect.sync(serverConfig)))
       : Effect.sync(serverConfig),
@@ -870,6 +879,21 @@ export async function emitThreadEvent(
   const queue = threadSubscribers.get(threadId);
   if (!queue) throw new Error(`No live subscription for ${threadId}`);
   await Effect.runPromise(Queue.offer(queue, threadEventItem(threadId, event)));
+}
+
+/** Replaces `thread` and delivers its new shell to the shell subscription. */
+export async function emitShellUpdate(thread: FakeThread): Promise<void> {
+  if (shellSubscriber === null) throw new Error("No shell subscription");
+  threads = threads.map((candidate) => (candidate.id === thread.id ? thread : candidate));
+  sequence += 1;
+  await Effect.runPromise(
+    Queue.offer(shellSubscriber, {
+      kind: "thread.updated",
+      sequence,
+      location: "active",
+      thread: shellOf(thread),
+    }),
+  );
 }
 
 export function runningRun(threadId: ThreadId, id: string, ordinal: number, userMessageId: string) {

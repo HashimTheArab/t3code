@@ -9,7 +9,7 @@ import { page } from "vite-plus/test/browser";
 import "~/index.css";
 
 import { AppRoot } from "~/AppRoot";
-import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import { chooseAudioDestination } from "~/speech/voiceConsent";
 import {
@@ -37,11 +37,20 @@ vi.mock(
 const THREAD = threadWithHistory("settings", 1);
 
 /** Voice Settings against a server with a signed-in Codex, recording settings saves. */
-async function openVoiceSettings(settings: Record<string, unknown> = {}) {
+async function openVoiceSettings(
+  settings: Record<string, unknown> = {},
+  clientSettings: Partial<typeof DEFAULT_CLIENT_SETTINGS> = {},
+  capabilities: Record<string, unknown> = {},
+) {
   const resources = new AsyncDisposableStack();
   resources.use(
     installFakeEnvironment([THREAD], {
-      capabilities: { voiceTranscription: true, spokenMessages: true },
+      capabilities: {
+        voiceTranscription: true,
+        spokenMessages: true,
+        voiceSessions: true,
+        ...capabilities,
+      },
       settings,
     }),
   );
@@ -70,6 +79,7 @@ async function openVoiceSettings(settings: Record<string, unknown> = {}) {
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    ...clientSettings,
   });
   chooseAudioDestination({ kind: "environment", environmentId: ENVIRONMENT_ID });
   resources.defer(() => localStorage.removeItem("t3code:voice-audio-grant:v1"));
@@ -122,17 +132,58 @@ it("shows the pipeline in four rows, where each runs, and what leaves as the fro
     .toHaveAttribute("aria-disabled", "true");
 });
 
-it("revokes the consent a front model's destination holds", async () => {
+it("revokes a destination's consent whether or not a front model is chosen", async () => {
   await using settings = await openVoiceSettings({
-    voiceFrontModelConsent: { "https://chatgpt.com": true },
+    voiceFrontModelConsent: { "https://chatgpt.com": true, "https://api.example.test": true },
   });
+  // Off: grants stay on the server, so each stays listed and revocable.
+  await expect
+    .element(page.getByRole("combobox", { name: "Front model" }))
+    .toHaveTextContent("Off: send my words directly");
+  await page.getByRole("button", { name: "Revoke api.example.test" }).click();
+  await vi.waitFor(() =>
+    expect(settings.patches).toEqual([
+      { voiceFrontModelConsent: { "https://api.example.test": false } },
+    ]),
+  );
+  settings.patches.length = 0;
+
   await page.getByRole("combobox", { name: "Front model" }).click();
   await page.getByRole("option", { name: /Codex \(your plan\)/ }).click();
   await expect.element(page.getByText("You allowed chatgpt.com.")).toBeVisible();
-  await page.getByRole("button", { name: "Revoke" }).click();
+  await page.getByRole("button", { name: "Revoke chatgpt.com" }).click();
   await vi.waitFor(() =>
     expect(settings.patches).toEqual([
       { voiceFrontModelConsent: { "https://chatgpt.com": false } },
     ]),
   );
+});
+
+it("keeps a saved front model that is no longer offered visible, and Off clears it", async () => {
+  const gone = { kind: "providerInstance", instanceId: "claude-work" } as const;
+  await using _settings = await openVoiceSettings(
+    {},
+    { voiceFrontModels: { [ENVIRONMENT_ID]: gone } as never },
+  );
+  const picker = page.getByRole("combobox", { name: "Front model" });
+  await expect.element(picker).toHaveTextContent("claude-work (unavailable)");
+  await expect
+    .element(leaves().getByText("What you say and a short summary of this thread, to claude-work."))
+    .toBeVisible();
+
+  await picker.click();
+  await page.getByRole("option", { name: /Off: send my words directly/ }).click();
+  await expect.element(picker).toHaveTextContent("Off: send my words directly");
+  expect(getClientSettings().voiceFrontModels).toEqual({});
+});
+
+it("offers no front model on a server that takes spoken messages but opens no voice sessions", async () => {
+  await using _settings = await openVoiceSettings({}, {}, { voiceSessions: false });
+  await page.getByRole("combobox", { name: "Front model" }).click();
+  await expect
+    .element(page.getByRole("option", { name: /Off: send my words directly/ }))
+    .toBeVisible();
+  await expect
+    .element(page.getByRole("option", { name: /Codex \(your plan\)/ }))
+    .not.toBeInTheDocument();
 });

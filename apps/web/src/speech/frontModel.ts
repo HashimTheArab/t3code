@@ -20,6 +20,7 @@ export interface FrontModelRuntime {
   readonly destination: string; // the origin consent is recorded for
   /** `plan`: the user's subscription limits; `key`: billed to an API key. */
   readonly billing: "plan" | "key";
+  readonly unavailable?: true; // the saved choice, no longer offered here
 }
 
 export const frontModelKey = (selection: FrontModelRuntimeSelection) =>
@@ -34,18 +35,21 @@ const subscriptionOrigin = (driver: string): string | undefined =>
     ? FRONT_MODEL_SUBSCRIPTION_ORIGINS[driver as keyof typeof FRONT_MODEL_SUBSCRIPTION_ORIGINS]
     : undefined;
 
-// Fast models answer within a second; the server's own key test picks the same way.
+// Fast models answer within a second; the server's own key test picks the same way. Model lists
+// name no capabilities, so names that cannot chat are skipped.
 const QUICK_MODEL = /haiku|mini|flash|nano/i;
+const NOT_CHAT = /transcribe|whisper|tts|embed|moderation|image|dall-e|realtime/i;
 
 /**
  * The runtimes an environment offers: its signed-in Claude and Codex instances, then its enabled
- * text generators on their quickest listed model. The server still checks policy and the
- * thread's project at every start.
+ * text generators on their quickest listed chat model. A `chosen` selection not among them comes
+ * last, marked unavailable. The server still checks policy and the thread's project at every start.
  */
 export function frontModelRuntimes(input: {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly textGenerators: Readonly<Record<string, TextGeneratorConfig>>;
   readonly generatorModels: ReadonlyMap<string, ReadonlyArray<string>>; // once listed
+  readonly chosen?: FrontModelRuntimeSelection | null; // the saved one
   readonly resolve?: MessageResolver;
 }): ReadonlyArray<FrontModelRuntime> {
   const resolve = input.resolve ?? m;
@@ -73,7 +77,7 @@ export function frontModelRuntimes(input: {
   const generators = Object.entries(input.textGenerators).flatMap(
     ([id, config]): FrontModelRuntime[] => {
       const destination = URL.parse(config.baseUrl)?.origin;
-      const models = input.generatorModels.get(id) ?? [];
+      const models = (input.generatorModels.get(id) ?? []).filter((name) => !NOT_CHAT.test(name));
       const model = models.find((candidate) => QUICK_MODEL.test(candidate)) ?? models[0];
       if (!config.enabled || destination === undefined || model === undefined) return [];
       const selection = {
@@ -92,7 +96,39 @@ export function frontModelRuntimes(input: {
       ];
     },
   );
-  return [...subscriptions, ...generators];
+  const offered = [...subscriptions, ...generators];
+  const { chosen } = input;
+  if (
+    chosen === undefined ||
+    chosen === null ||
+    offered.some(({ key }) => key === frontModelKey(chosen))
+  )
+    return offered;
+  // Still where a conversation sends the user's words, so it stays visible and clearable.
+  const provider = input.providers.find(({ instanceId }) => instanceId === chosen.instanceId);
+  const config =
+    chosen.kind === "textGenerator" ? input.textGenerators[chosen.instanceId] : undefined;
+  const destination =
+    chosen.kind === "textGenerator"
+      ? config === undefined
+        ? undefined
+        : URL.parse(config.baseUrl)?.origin
+      : subscriptionOrigin(provider?.driver ?? chosen.instanceId);
+  const name =
+    chosen.kind === "textGenerator"
+      ? `${config === undefined ? chosen.instanceId : textGeneratorDisplayName(config, resolve)} · ${chosen.model}`
+      : (provider?.displayName ?? chosen.instanceId);
+  return [
+    ...offered,
+    {
+      selection: chosen,
+      key: frontModelKey(chosen),
+      label: name,
+      destination: destination ?? chosen.instanceId,
+      billing: chosen.kind === "textGenerator" ? "key" : "plan",
+      unavailable: true,
+    },
+  ];
 }
 
 export const destinationHost = (origin: string) => URL.parse(origin)?.host ?? origin;

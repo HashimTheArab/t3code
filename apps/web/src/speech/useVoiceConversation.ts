@@ -283,6 +283,7 @@ function openSession(input: SessionInput) {
   const quiet = environmentThreadDetails.quietThreadAtom(ref);
   const connection = connectionAtom(ref.environmentId);
   const children = childThreadApprovalsAtom(ref);
+  const shell = environmentThreadShells.threadShellAtom(ref);
   const abort = new AbortController();
   const suspended = new Set(input.suspended);
   const hasAudioConsent = bindAudioGrant(input.grantId);
@@ -297,10 +298,17 @@ function openSession(input: SessionInput) {
     readonly moment: ThreadMoment | null;
     readonly structure: unknown;
     readonly children: unknown;
+    readonly card: string | null;
   } | null = null;
 
   const projection = () => registry.get(quiet)?.projection ?? null;
   const live = () => registry.get(state).status === "live";
+  const pendingRequest = () => registry.get(shell)?.source.pendingRuntimeRequest ?? null;
+  // The state block reads only a user-only request from the shell: a link card.
+  const linkCard = () => {
+    const pending = pendingRequest();
+    return pending?.userOnly === true ? pending.id : null;
+  };
   const transport = () => connectedSession(registry.get(connection));
   // Only a front model reads the thread's state, rebuilt whenever the thread view changes.
   const view = (): ConversationThreadView => {
@@ -314,9 +322,7 @@ function openSession(input: SessionInput) {
       state: {
         projection: current.data.value,
         requests: reducer.pendingRequestKinds(),
-        pendingRequest:
-          registry.get(environmentThreadShells.threadShellAtom(ref))?.source
-            .pendingRuntimeRequest ?? null,
+        pendingRequest: pendingRequest(),
         now: Date.now(),
       },
     };
@@ -337,6 +343,7 @@ function openSession(input: SessionInput) {
     const current = registry.get(state);
     const structure = registry.get(quiet);
     const approvals = registry.get(children);
+    const card = input.frontModel === null ? null : linkCard();
     const moment =
       current.status === "live" && Option.isSome(current.data)
         ? { projection: current.data.value, sequence: current.sequence }
@@ -346,9 +353,10 @@ function openSession(input: SessionInput) {
       seen !== null &&
       (seen.moment === null) === (moment === null) &&
       seen.structure === structure &&
-      seen.children === approvals;
+      seen.children === approvals &&
+      seen.card === card;
     const previous = seen?.moment ?? null;
-    seen = { moment, structure, children: approvals };
+    seen = { moment, structure, children: approvals, card };
     if (!unchanged) {
       deliver(reducer.update(previous, moment, approvals));
       controller?.updateThread(view());
@@ -500,6 +508,8 @@ function openSession(input: SessionInput) {
     registry.subscribe(state, onThread),
     registry.subscribe(connection, onThread),
     registry.subscribe(children, onThread),
+    // The shell can name a link card after the thread shows it; only a front model reads it.
+    input.frontModel === null ? () => undefined : registry.subscribe(shell, onThread),
     subscribeAudioGrant(() => {
       if (!hasAudioConsent()) end("consent");
     }),
@@ -523,7 +533,7 @@ function openSession(input: SessionInput) {
     frontModel === null
       ? null
       : createSessionEngine({
-          session: input.bound,
+          session: () => bound,
           start: {
             threadId: ref.threadId,
             engine: VOICE_ENGINE_CASCADE,
@@ -743,6 +753,7 @@ export function useVoiceConversation(input: {
   const destination = useVoiceTranscriptionDestination();
   const config = useEnvironment(threadRef.environmentId)?.serverConfig;
   const spokenMessages = config?.environment.capabilities.spokenMessages === true;
+  const voiceSessions = config?.environment.capabilities.voiceSessions === true;
   const currentSession = useAtomValue(connectionAtom(threadRef.environmentId), connectedSession);
   const transcriptionHost = useAtomValue(
     connectionAtom(destination.device ? null : destination.environmentId),
@@ -880,7 +891,7 @@ export function useVoiceConversation(input: {
       editing: latest.current.input.readEditing,
       suspended: new Set<ConversationSuspension>(input.editing ? ["editing"] : []),
       // The server refuses a destination without consent; the strip offers direct relay then.
-      frontModel: frontModelChoice,
+      frontModel: voiceSessions ? frontModelChoice : null,
       onState: (next) => {
         if (current()) setState(next);
       },

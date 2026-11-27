@@ -1664,8 +1664,11 @@ function useSpeechPlace(
   const connection = Option.getOrNull(usePreparedConnection(destination.environmentId));
   const here = gt("this device");
   if (destination.device === true) return { runs: here, leaves: null, endpoints: here };
+  // An SSH tunnel listens on loopback, but its server is the remote machine.
   const local =
-    connection !== null && isLoopbackHostname(URL.parse(connection.httpBaseUrl)?.hostname ?? "");
+    connection !== null &&
+    connection.target._tag !== "SshConnectionTarget" &&
+    isLoopbackHostname(URL.parse(connection.httpBaseUrl)?.hostname ?? "");
   const server = local ? here : (destination.label ?? gt("your server"));
   const serverLeaves = local ? null : gt("Your voice, to {server}.", { server });
   if (destination.cloudProvider !== undefined) {
@@ -1701,6 +1704,7 @@ function FrontModelRow(props: {
     runtimes.find((runtime) => {
       const time = measured(runtime);
       return (
+        runtime.unavailable !== true &&
         consent[runtime.destination] === true &&
         time !== null &&
         time.ms <= FRONT_MODEL_RECOMMENDED_MS
@@ -1718,10 +1722,14 @@ function FrontModelRow(props: {
     });
   };
   const optionLabel = (runtime: FrontModelRuntime) =>
-    runtime.billing === "plan"
-      ? gt("{name} (your plan)", { name: runtime.label })
-      : gt("{name} (API key)", { name: runtime.label });
+    runtime.unavailable === true
+      ? gt("{name} (unavailable)", { name: runtime.label })
+      : runtime.billing === "plan"
+        ? gt("{name} (your plan)", { name: runtime.label })
+        : gt("{name} (API key)", { name: runtime.label });
   const optionHint = (runtime: FrontModelRuntime) => {
+    if (runtime.unavailable === true)
+      return gt("Not offered here now. Choose Off to stop using it.");
     const time = measured(runtime);
     return time === null
       ? gt("Not measured on this device yet")
@@ -1734,6 +1742,27 @@ function FrontModelRow(props: {
   );
   const host = chosen === null ? null : destinationHost(chosen.destination);
   const allowed = chosen !== null && consent[chosen.destination] === true;
+  // Grants live on the server for every device, so each stays revocable whatever is chosen here.
+  const granted = Object.keys(consent).filter((origin) => consent[origin] === true);
+  const grants =
+    granted.length === 0 ? null : (
+      <ul aria-label={gt("Allowed front model destinations")} className="flex flex-col gap-1">
+        {granted.map((origin) => (
+          <li key={origin} className="flex items-center gap-1.5">
+            <span>{gt("Allowed: {host}", { host: destinationHost(origin) })}</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              aria-label={gt("Revoke {host}", { host: destinationHost(origin) })}
+              onClick={() => updateSettings({ voiceFrontModelConsent: { [origin]: false } })}
+            >
+              {gt("Revoke", { $context: "withdraw consent for voice replies" })}
+            </Button>
+          </li>
+        ))}
+      </ul>
+    );
   return (
     <SettingsRow
       {...setting("voice-front-model")}
@@ -1745,13 +1774,19 @@ function FrontModelRow(props: {
       )}
       status={
         chosen === null || host === null ? (
-          <PipelineFacts runs={gt("nowhere: it is off")} leaves={null} />
+          <span className="flex flex-col gap-0.5">
+            <PipelineFacts runs={gt("nowhere: it is off")} leaves={null} />
+            {grants}
+          </span>
         ) : (
           <span className="flex flex-col gap-0.5">
             <PipelineFacts
               runs={host}
               leaves={gt("What you say and a short summary of this thread, to {host}.", { host })}
             />
+            {chosen.unavailable === true ? (
+              <span>{gt("Not offered here now. Choose Off to stop using it.")}</span>
+            ) : null}
             <span>
               {chosen.billing === "plan"
                 ? gt("Uses your plan's limits; no per-token charge.")
@@ -1762,6 +1797,7 @@ function FrontModelRow(props: {
                 ? gt("You allowed {host}.", { host })
                 : gt("Nothing goes to {host} until you allow it here.", { host })}
             </span>
+            {grants}
           </span>
         )
       }
@@ -1809,18 +1845,16 @@ function FrontModelRow(props: {
               ))}
             </SelectPopup>
           </Select>
-          {chosen === null ? null : (
+          {chosen === null || allowed ? null : (
             <Button
               type="button"
               variant="outline"
               size="sm"
               onClick={() =>
-                updateSettings({ voiceFrontModelConsent: { [chosen.destination]: !allowed } })
+                updateSettings({ voiceFrontModelConsent: { [chosen.destination]: true } })
               }
             >
-              {allowed
-                ? gt("Revoke", { $context: "withdraw consent for voice replies" })
-                : gt("Allow", { $context: "consent to voice replies" })}
+              {gt("Allow", { $context: "consent to voice replies" })}
             </Button>
           )}
         </div>
@@ -1855,9 +1889,16 @@ function ConversationSettings(props: {
     projectId: null,
     selections: [],
   });
+  const choice =
+    props.frontModelSource === null
+      ? null
+      : (settings.voiceFrontModels[props.frontModelSource] ?? null);
+  // A server without voice sessions offers none; a saved choice still shows, as unavailable.
+  const sessions = frontModelEnvironment?.serverConfig?.environment.capabilities.voiceSessions;
   const runtimes = frontModelRuntimes({
-    providers: frontModelProviders,
-    textGenerators: serverSettings.textGenerators,
+    chosen: choice,
+    providers: sessions === true ? frontModelProviders : [],
+    textGenerators: sessions === true ? serverSettings.textGenerators : {},
     generatorModels: new Map(
       generatorTargets.providers
         .filter((provider) => Object.hasOwn(serverSettings.textGenerators, provider.instanceId))
@@ -1865,10 +1906,8 @@ function ConversationSettings(props: {
     ),
     resolve: messages,
   });
-  const choice =
-    props.frontModelSource === null ? null : settings.voiceFrontModels[props.frontModelSource];
   const chosenRuntime =
-    choice === undefined || choice === null
+    choice === null
       ? null
       : (runtimes.find((runtime) => runtime.key === frontModelKey(choice)) ?? null);
   const turns = useVoiceTurns();

@@ -3,6 +3,7 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   type OrchestrationV2Command,
   ProviderInstanceId,
+  RuntimeRequestId,
   ThreadId,
   VoiceSessionError,
   type VoiceSessionEvent,
@@ -42,6 +43,7 @@ import {
   assistantItem,
   dispatchedCommands,
   dropSession,
+  emitShellUpdate,
   emitThreadEvent,
   ENVIRONMENT_ID,
   holdThreadSync,
@@ -83,7 +85,7 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   trackRpcRequestSent: () => {},
 }));
 
-const VOICE = { voiceTranscription: true, spokenMessages: true };
+const VOICE = { voiceTranscription: true, spokenMessages: true, voiceSessions: true };
 const voice = () => devVoiceConversation();
 const spokenSends = () =>
   dispatchedCommands().filter(
@@ -139,6 +141,8 @@ const THREADS = {
   phonon: threadWithHistory("phonon", 1),
   french: threadWithHistory("french", 1),
   front: threadWithHistory("front", 1),
+  frontReconnect: threadWithHistory("front-reconnect", 1),
+  frontLink: threadWithHistory("front-link", 1),
   relay: threadWithHistory("relay", 1),
   rewrite: threadWithHistory("rewrite", 1),
   consent: threadWithHistory("consent", 1),
@@ -1003,6 +1007,10 @@ function fakeVoiceSessions(refuse?: VoiceSessionError["code"]) {
   return {
     sessions,
     types: () => sent.map(({ message }) => message.type),
+    lastContext: () =>
+      sent.findLast(({ message }) => message.type === "context")?.message as
+        | { readonly stateBlock: string }
+        | undefined,
     emit: (index: number, event: VoiceSessionEvent) =>
       Queue.offerUnsafe(sessions[index]!.queue, event),
     [Symbol.dispose]: () => {
@@ -1038,6 +1046,74 @@ it("a chosen front model opens one session per conversation and closes it at End
   await startListening(app.devices);
   expect(voice()?.state?.frontModel).toBeNull();
   expect(sessions.sessions).toHaveLength(1);
+});
+
+it("a saved front model on a server without voice sessions talks in direct relay", async () => {
+  using sessions = fakeVoiceSessions();
+  await using app = await openApp(
+    THREADS.front,
+    { ...CONSENTED, capabilities: { voiceSessions: false } },
+    frontModelOn,
+  );
+  await startListening(app.devices);
+  expect(voice()?.state?.frontModel).toBeNull();
+  transcribe(await speak(app.devices), "push main");
+  await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
+  expect(sessions.sessions).toEqual([]);
+});
+
+it("after a reconnect, Resume opens the front model's session on the new connection", async () => {
+  using sessions = fakeVoiceSessions();
+  await using app = await openApp(THREADS.frontReconnect, CONSENTED, frontModelOn);
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(voice()?.state?.frontModel?.link).toBe("ready"));
+
+  await dropSession();
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
+  await vi.waitFor(() =>
+    expect(voice()?.state?.status).toEqual({ kind: "paused", reason: "connection-lost" }),
+  );
+  await vi.waitFor(() => expect(threadStatus(THREADS.frontReconnect.id)).toBe("live"));
+  voice()!.resume();
+  await vi.waitFor(() =>
+    expect(voice()?.state?.frontModel).toMatchObject({ mode: "on", link: "ready" }),
+  );
+  expect(sessions.sessions).toHaveLength(2);
+  transcribe(await speak(app.devices), "after the reconnect");
+  await vi.waitFor(() => expect(sessions.types()).toContain("utterance"));
+});
+
+it("the front model learns of a link card when the shell names it after the thread showed it", async () => {
+  using sessions = fakeVoiceSessions();
+  const user = THREADS.frontLink.items[0]!;
+  const card = {
+    ...user,
+    id: "front-link-card",
+    ordinal: 2,
+    status: "waiting",
+    completedAt: null,
+    type: "link_request",
+    reason: "To run the tests on the vps",
+    linkStatus: "pending",
+  } as unknown as FakeThread["items"][number];
+  const thread = { ...THREADS.frontLink, items: [...THREADS.frontLink.items, card] };
+  await using app = await openApp(thread, CONSENTED, frontModelOn);
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(sessions.lastContext()).toBeDefined());
+  expect(sessions.lastContext()!.stateBlock).not.toContain("Pending:");
+
+  await emitShellUpdate({
+    ...thread,
+    pendingRuntimeRequest: {
+      id: RuntimeRequestId.make("front-link-card"),
+      kind: "user_input",
+      createdAt: user.updatedAt,
+      userOnly: true,
+    } as unknown as NonNullable<FakeThread["pendingRuntimeRequest"]>,
+  });
+  await vi.waitFor(() =>
+    expect(sessions.lastContext()!.stateBlock).toContain("Pending: The agent needs you on screen."),
+  );
 });
 
 it("the palette entry switches the conversation to direct relay and back", async () => {

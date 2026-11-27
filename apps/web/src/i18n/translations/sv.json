@@ -13189,5 +13189,10 @@
   "40b8a62fcc6d336a": "röstsamtal lyssna turdetektering slut turn detection prata handsfree push-to-talk hålla",
   "062b3ddfa2504e4c": "röstsamtal transkribering stt tal till text vart ljudet går",
   "0e8b2a931805dfe1": "röstsamtal svar frontmodell direkt vidarebefordran samtycke claude codex api-nyckel integritet fördröjning",
-  "ab4a250d46ca71ec": "röstsamtal svarstid fördröjning integritet data vad som lämnar datorn"
+  "ab4a250d46ca71ec": "röstsamtal svarstid fördröjning integritet data vad som lämnar datorn",
+  "f79a7b63689d62c2": "{name} (inte tillgänglig)",
+  "83c5ee79ac57bf12": "Erbjuds inte här just nu. Välj Av för att sluta använda den.",
+  "e703c79c208f6c6d": "Tillåtna mål för frontmodellen",
+  "7983860d5333d645": "Tillåten: {host}",
+  "bc7ac97b3cbad140": "Återkalla {host}"
 }

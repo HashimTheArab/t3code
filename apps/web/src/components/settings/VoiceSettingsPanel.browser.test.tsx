@@ -2,6 +2,7 @@ import {
   BearerConnectionTarget,
   PrimaryConnectionTarget,
   RelayConnectionTarget,
+  SshConnectionTarget,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
 import type * as Effect from "effect/Effect";
@@ -1161,6 +1162,23 @@ describe("Phonon", () => {
         await expect.element(screen.getByText("Phonon (local, English)")).not.toBeInTheDocument();
     },
   );
+
+  it("says audio leaves for a server reached over an SSH tunnel on loopback", async () => {
+    using resources = new DisposableStack();
+    using _source = source();
+    const tunnel: PreparedConnection = {
+      ...prepared,
+      label: "Devbox",
+      target: new SshConnectionTarget({
+        environmentId: prepared.environmentId,
+        label: "Devbox",
+        connectionId: "ssh-devbox",
+      }),
+    };
+    await using screen = await renderPanel(resources, [tunnel]);
+    await expect.element(screen.getByText("Runs on: Devbox").first()).toBeVisible();
+    await expect.element(screen.getByText("Your voice, to Devbox.").first()).toBeVisible();
+  });
 
   it("downloads to Studio, then copies to this device, and Cancel stops the copy", async () => {
     using resources = new DisposableStack();

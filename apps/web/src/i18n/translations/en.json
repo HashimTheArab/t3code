@@ -13191,5 +13191,10 @@
   "40b8a62fcc6d336a": "voice conversation listening turn detection endpoint talk speak hands-free push-to-talk hold",
   "062b3ddfa2504e4c": "voice conversation transcription stt where audio goes",
   "0e8b2a931805dfe1": "voice conversation replies direct relay consent claude codex api key privacy latency",
-  "ab4a250d46ca71ec": "voice conversation response time latency privacy data"
+  "ab4a250d46ca71ec": "voice conversation response time latency privacy data",
+  "f79a7b63689d62c2": "{name} (unavailable)",
+  "83c5ee79ac57bf12": "Not offered here now. Choose Off to stop using it.",
+  "e703c79c208f6c6d": "Allowed front model destinations",
+  "7983860d5333d645": "Allowed: {host}",
+  "bc7ac97b3cbad140": "Revoke {host}"
 }

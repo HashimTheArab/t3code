@@ -13182,5 +13182,10 @@
   "40b8a62fcc6d336a": "sprachunterhaltung zuhören sprecherwechsel ende turn detection sprechen freihändig push-to-talk halten",
   "062b3ddfa2504e4c": "sprachunterhaltung transkription stt sprache zu text wohin audio geht",
   "0e8b2a931805dfe1": "sprachunterhaltung antworten front-modell direkt weiterleiten einwilligung claude codex api-schlüssel datenschutz latenz",
-  "ab4a250d46ca71ec": "sprachunterhaltung antwortzeit latenz datenschutz daten was verlässt den rechner"
+  "ab4a250d46ca71ec": "sprachunterhaltung antwortzeit latenz datenschutz daten was verlässt den rechner",
+  "f79a7b63689d62c2": "{name} (nicht verfügbar)",
+  "83c5ee79ac57bf12": "Hier derzeit nicht angeboten. Wähle Aus, um es nicht mehr zu nutzen.",
+  "e703c79c208f6c6d": "Erlaubte Ziele für das Front-Modell",
+  "7983860d5333d645": "Erlaubt: {host}",
+  "bc7ac97b3cbad140": "{host} widerrufen"
 }

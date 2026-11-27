@@ -13182,5 +13182,10 @@
   "40b8a62fcc6d336a": "conversation vocale écoute détection de tour fin turn detection parler mains libres push-to-talk maintenir",
   "062b3ddfa2504e4c": "conversation vocale transcription stt parole en texte où va l’audio",
   "0e8b2a931805dfe1": "conversation vocale réponses modèle frontal relais direct consentement claude codex clé d’api confidentialité latence",
-  "ab4a250d46ca71ec": "conversation vocale temps de réponse latence confidentialité données ce qui quitte la machine"
+  "ab4a250d46ca71ec": "conversation vocale temps de réponse latence confidentialité données ce qui quitte la machine",
+  "f79a7b63689d62c2": "{name} (indisponible)",
+  "83c5ee79ac57bf12": "Plus proposé ici pour l’instant. Choisissez Désactivé pour ne plus l’utiliser.",
+  "e703c79c208f6c6d": "Destinations autorisées du modèle frontal",
+  "7983860d5333d645": "Autorisé : {host}",
+  "bc7ac97b3cbad140": "Révoquer {host}"
 }

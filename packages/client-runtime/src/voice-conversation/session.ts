@@ -24,20 +24,21 @@ export type EnvironmentRunner = <A, E>(
 ) => Promise<A>;
 
 /**
- * The voice session RPC as a conversation's engine, on `session` only, so a reconnect never
- * carries a session over.
+ * The voice session RPC as a conversation's engine. Each open runs on the connection `session`
+ * names then, and stays on it, so a reconnect never carries a voice session over.
  */
 export function createSessionEngine(input: {
-  readonly session: RpcSession;
+  readonly session: () => RpcSession;
   readonly start: Omit<VoiceSessionStart, "history">;
   readonly run: EnvironmentRunner;
   readonly log: (message: string, detail: Readonly<Record<string, unknown>>) => void;
   readonly onSend?: (message: VoiceSessionClientMessage) => void;
 }): ConversationEngine {
-  const { session, run } = input;
+  const { run } = input;
   return {
     log: input.log,
     open(history, on) {
+      const session = input.session();
       const abort = new AbortController();
       let sessionId: string | null = null;
       let ended = false;
