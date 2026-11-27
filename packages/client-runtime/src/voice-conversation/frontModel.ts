@@ -246,13 +246,12 @@ export function createFrontModel(host: FrontModelHost) {
     );
   }
 
-  // `corrected`: none is due, since the same change spoke one or the user cut the turn.
-  function addRow(text: string, reason: SpokenRecoveryReason, corrected = false) {
+  function addRow(text: string, reason: SpokenRecoveryReason, quiet = false) {
     ledger.send(threadId, {
       text,
       messageId: host.ids().messageId,
       withheld: reason,
-      ...(corrected ? {} : { onFailed: correct }),
+      ...(quiet ? {} : { onFailed: correct }),
       submit: () => Promise.resolve({ kind: "unsent", reason }),
     });
   }
@@ -379,7 +378,7 @@ export function createFrontModel(host: FrontModelHost) {
 
   // Stops the awaited turn's audio and drops a delegate not yet admitted; offered back as `row` when
   // one was held, the front model never had it, or (`open`) its reply was open.
-  function cut(entry: Turn, row: SpokenRecoveryReason | null, open: boolean, corrected = false) {
+  function cut(entry: Turn, row: SpokenRecoveryReason | null, open: boolean, quiet = false) {
     if (turn !== entry || entry.cut) return;
     const offered =
       !entry.admitted &&
@@ -392,7 +391,7 @@ export function createFrontModel(host: FrontModelHost) {
     entry.held = null;
     entry.preview = null;
     speech.cut(entry.clauses);
-    if (offered && row !== null) addRow(entry.transcript, row, corrected);
+    if (offered && row !== null) addRow(entry.transcript, row, quiet);
     settle(entry);
   }
 
@@ -609,10 +608,7 @@ export function createFrontModel(host: FrontModelHost) {
         host.changed();
       });
     },
-    /**
-     * Confirmed speech, a hold, Stop audio, Repeat or Read more over the awaited reply: the user cut
-     * it, so a delegate it drops is offered back unspoken.
-     */
+    /** Confirmed speech, a hold, Stop audio, Repeat or Read more over the awaited reply. */
     barge() {
       if (turn !== null) cut(turn, { kind: "front-model" }, false, true);
     },
