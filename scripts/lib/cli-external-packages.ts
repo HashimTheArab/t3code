@@ -46,9 +46,6 @@ const CLI_RUNTIME_EXTERNAL_PACKAGES = [
   "undici-types",
 ] as const;
 
-/** Packages the speech worker requires from disk at runtime, so the bundler never sees them. */
-export const SPEECH_WORKER_DISK_PACKAGES = ["transcribe-cpp", "onnxruntime-web"] as const;
-
 export function isRuntimeExternalCliDependency(id: string): boolean {
   return (
     CLI_RUNTIME_EXTERNAL_PREFIXES.some((prefix) => id.startsWith(prefix)) ||

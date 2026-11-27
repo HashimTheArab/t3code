@@ -587,26 +587,18 @@ const SMART_TURN_PROBE_RANGE = [0.8, 0.83] as const;
  * probability with the onnxruntime-web entry this process resolves. Rejects outside the range.
  */
 export async function probeSmartTurn(modelPath: string) {
-  const timeoutMs = 60_000;
   const entry = NodeModule.createRequire(import.meta.url).resolve("onnxruntime-web");
-  const signal = AbortSignal.timeout(timeoutMs);
-  let step = "loading";
+  // Aborting kills the worker even inside synchronous WASM.
+  const turn = await loadNativeTurn(modelPath, AbortSignal.timeout(60_000));
   try {
-    const turn = await loadNativeTurn(modelPath, signal);
-    try {
-      step = "predicting";
-      const probability = await turn.tryPredict(SMART_TURN_PROBE_PCM);
-      const [low, high] = SMART_TURN_PROBE_RANGE;
-      if (probability === undefined || !(probability >= low && probability <= high))
-        throw new Error(
-          `Smart Turn scored ${probability} on the probe tone, outside [${low}, ${high}].`,
-        );
-      return { probability, entry };
-    } finally {
-      await turn.dispose();
-    }
-  } catch (error) {
-    if (!signal.aborted) throw error;
-    throw new Error(`Smart Turn timed out after ${timeoutMs} ms while ${step}.`, { cause: error });
+    const probability = await turn.tryPredict(SMART_TURN_PROBE_PCM);
+    const [low, high] = SMART_TURN_PROBE_RANGE;
+    if (probability === undefined || !(probability >= low && probability <= high))
+      throw new Error(
+        `Smart Turn scored ${probability} on the probe tone, outside [${low}, ${high}].`,
+      );
+    return { probability, entry };
+  } finally {
+    await turn.dispose();
   }
 }

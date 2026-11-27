@@ -14,7 +14,6 @@ import {
   findInlinedExternalPackages,
   selectCliRuntimeExternalDependencies,
   shouldBundleCliDependency,
-  SPEECH_WORKER_DISK_PACKAGES,
 } from "./cli-external-packages.ts";
 
 // Native bindings live in optionalDependencies; checking dependencies alone misses them.
@@ -137,7 +136,7 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
     }),
   );
 
-  // The speech worker requires these at runtime, so the bundle never pulls them into a stage.
+  // The speech worker requires these from disk at runtime, so the bundle never pulls them into a stage.
   it.effect("stages the packages the speech worker loads from disk", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -151,7 +150,7 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
         ),
       );
       const staged = Object.keys(selectCliRuntimeExternalDependencies(server.dependencies ?? {}));
-      for (const name of SPEECH_WORKER_DISK_PACKAGES) assert.include(staged, name);
+      for (const name of ["transcribe-cpp", "onnxruntime-web"]) assert.include(staged, name);
     }),
   );
 

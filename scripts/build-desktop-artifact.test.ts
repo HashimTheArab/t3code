@@ -139,10 +139,10 @@ function mockProcess(exitCode: number, stdout = "") {
 
 // The Electron boundary is faked in these tests, so the weights are never read.
 const fixtureSmartTurnModel = Effect.succeed("/fixture/smart-turn-v3.2-cpu.onnx");
-const macProbeInput = { targetArch: "arm64", smartTurnModel: fixtureSmartTurnModel } as const;
+const macProbeInput = { smartTurnModel: fixtureSmartTurnModel } as const;
 
-// The least a packaged tree needs to pass the voice runtime checks.
-const writeVoiceRuntimeFixture = Effect.fn("test.writeVoiceRuntimeFixture")(function* (
+// The least a packaged client needs to pass the Phonon asset check.
+const writePhononFixture = Effect.fn("test.writePhononFixture")(function* (
   sourceDir: string,
   omit: ReadonlyArray<string> = [],
 ) {
@@ -150,9 +150,6 @@ const writeVoiceRuntimeFixture = Effect.fn("test.writeVoiceRuntimeFixture")(func
   const path = yield* Path.Path;
   const assets = "apps/server/dist/client/assets";
   const files: Record<string, string> = {
-    "node_modules/transcribe-cpp/package.json": "{}",
-    "node_modules/onnxruntime-web/package.json": JSON.stringify({ dependencies: { long: "5" } }),
-    "node_modules/long/package.json": "{}",
     [`${assets}/phonon.worker-A1.js`]:
       "r?import(`./phonon_tts_bg-C3.js`):import(`./phonon_tts_simd_bg-D4.js`)",
     [`${assets}/phonon_tts_bg-C3.js`]: "export default `/assets/phonon_tts_bg-E5.wasm`",
@@ -176,30 +173,34 @@ type RecordedCommand = {
   };
 };
 
-/** Fakes every process: the Smart Turn probe prints `probeOutput(asarPath)`, or exits `probeExit`. */
+/**
+ * Fakes the packaged executables: the Smart Turn probe prints `probeOutput(asarPath)` or exits
+ * `probeExit`, other packaged probes exit 0, and the self-check's own Node runs for real.
+ */
 const fakeProcesses = (input: {
   readonly probeOutput?: (asarPath: string) => string;
   readonly probeExit?: number;
-  readonly rosetta?: boolean;
 }) => {
   const commands: RecordedCommand[] = [];
-  const layer = Layer.succeed(
+  const layer = Layer.effect(
     ChildProcessSpawner.ChildProcessSpawner,
-    ChildProcessSpawner.make((command) => {
-      const recorded = command as unknown as RecordedCommand;
-      commands.push(recorded);
-      if (recorded.command === "/usr/bin/arch" && recorded.args.at(-1) === "/usr/bin/true")
-        return Effect.succeed(mockProcess(input.rosetta === false ? 1 : 0));
-      const probe = recorded.args.indexOf("__smart-turn-probe");
-      if (probe < 0) return Effect.succeed(mockProcess(0));
-      const asarPath = recorded.args[probe - 1]!.replace(
-        /[\\/]apps[\\/]server[\\/]dist[\\/]bin\.mjs$/,
-        "",
-      );
-      const output =
-        input.probeOutput?.(asarPath) ??
-        `smart-turn-probe 0.8170837 ${NodePath.join(NodeFS.realpathSync(asarPath), "node_modules/onnxruntime-web/dist/ort.node.min.js")}\n`;
-      return Effect.succeed(mockProcess(input.probeExit ?? 0, output));
+    Effect.gen(function* () {
+      const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+      return ChildProcessSpawner.make((command) => {
+        const recorded = command as unknown as RecordedCommand;
+        if (recorded.command === process.execPath) return real.spawn(command);
+        commands.push(recorded);
+        const probe = recorded.args.indexOf("__smart-turn-probe");
+        if (probe < 0) return Effect.succeed(mockProcess(0));
+        const asarPath = recorded.args[probe - 1]!.replace(
+          /[\\/]apps[\\/]server[\\/]dist[\\/]bin\.mjs$/,
+          "",
+        );
+        const output =
+          input.probeOutput?.(asarPath) ??
+          `smart-turn-probe 0.8170837 ${NodePath.join(NodeFS.realpathSync(asarPath), "node_modules/onnxruntime-web/dist/ort.node.min.js")}\n`;
+        return Effect.succeed(mockProcess(input.probeExit ?? 0, output));
+      });
     }),
   );
   return { commands, layer };
@@ -228,7 +229,7 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
   yield* fs.makeDirectory(path.dirname(nativePath), { recursive: true });
   yield* fs.writeFileString(serverEntryPath, input.serverEntrySource ?? "console.log('server');\n");
   yield* fs.writeFileString(nativePath, "MZ native-binary");
-  yield* writeVoiceRuntimeFixture(sourceDir);
+  yield* writePhononFixture(sourceDir);
 
   const generatedAsarPath = path.join(tempDir, WINDOWS_SERVER_ASAR_RESOURCE);
   yield* packWindowsServerAsar({ sourceDir, asarPath: generatedAsarPath, arch: "x64" });
@@ -296,7 +297,7 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
 const makePackagedAppFixture = Effect.fn("test.makePackagedAppFixture")(function* (input: {
   readonly serverEntrySource?: string;
   readonly resourcesPath?: string;
-  readonly omitVoiceFiles?: ReadonlyArray<string>;
+  readonly omitPhononFiles?: ReadonlyArray<string>;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -305,7 +306,7 @@ const makePackagedAppFixture = Effect.fn("test.makePackagedAppFixture")(function
   const serverEntryPath = path.join(sourceDir, "apps/server/dist/bin.mjs");
   yield* fs.makeDirectory(path.dirname(serverEntryPath), { recursive: true });
   yield* fs.writeFileString(serverEntryPath, input.serverEntrySource ?? "console.log('server');\n");
-  yield* writeVoiceRuntimeFixture(sourceDir, input.omitVoiceFiles);
+  yield* writePhononFixture(sourceDir, input.omitPhononFiles);
 
   const stageDistDir = path.join(tempDir, "dist");
   const resourcesDir = path.join(
@@ -1544,31 +1545,23 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         const fixture = yield* makePackagedAppFixture({});
         yield* validateMacPackagedPayload({ stageDistDir: fixture.stageDistDir, ...macProbeInput });
       }),
-    ).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+    ).pipe(Effect.provide(fakeProcesses({}).layer)),
   );
 
-  it.effect(
-    "rejects a packaged tree missing a declared ONNX Runtime dependency or Phonon module",
-    () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          for (const [omitted, reported] of [
-            ["node_modules/long/package.json", "onnxruntime-web -> long"],
-            [
-              "apps/server/dist/client/assets/phonon_tts_simd_bg-F6.wasm",
-              "phonon_tts_simd_bg-F6.wasm",
-            ],
-          ] as const) {
-            const fixture = yield* makePackagedAppFixture({ omitVoiceFiles: [omitted] });
-            const error = yield* validateMacPackagedPayload({
-              stageDistDir: fixture.stageDistDir,
-              ...macProbeInput,
-            }).pipe(Effect.flip);
-            assert.instanceOf(error, BundleNotSelfContainedError);
-            assert.include(error.output, reported);
-          }
-        }),
-      ),
+  it.effect("rejects a packaged tree missing a Phonon module", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* makePackagedAppFixture({
+          omitPhononFiles: ["apps/server/dist/client/assets/phonon_tts_simd_bg-F6.wasm"],
+        });
+        const error = yield* validateMacPackagedPayload({
+          stageDistDir: fixture.stageDistDir,
+          ...macProbeInput,
+        }).pipe(Effect.flip);
+        assert.instanceOf(error, BundleNotSelfContainedError);
+        assert.include(error.output, "phonon_tts_simd_bg-F6.wasm");
+      }),
+    ),
   );
 
   // The probe reports Node's resolved path; reach the stage through a link to prove both sides compare resolved.
@@ -1597,15 +1590,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           );
           assert.equal(probe?.options.env?.ELECTRON_RUN_AS_NODE, "1");
         }),
-      ).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            layer,
-            Layer.succeed(HostProcess.Platform, "darwin"),
-            Layer.succeed(HostProcess.Architecture, "arm64"),
-          ),
-        ),
-      );
+      ).pipe(Effect.provide(layer));
     },
   );
 
@@ -1632,73 +1617,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         assert.instanceOf(error, SmartTurnProbeError);
         assert.include(error.message, expected);
       }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          layer,
-          Layer.succeed(HostProcess.Platform, "darwin"),
-          Layer.succeed(HostProcess.Architecture, "arm64"),
-        ),
-      ),
-    );
-  });
-
-  it.effect.each([
-    { hostArch: "arm64", rosetta: true, runs: ["/usr/bin/arch", "-x86_64"] },
-    { hostArch: "arm64", rosetta: false, runs: undefined },
-  ] as const)(
-    "probes an x64 macOS app on an $hostArch host only through Rosetta (available: $rosetta)",
-    ({ hostArch, rosetta, runs }) => {
-      const { commands, layer } = fakeProcesses({ rosetta });
-      return Effect.scoped(
-        Effect.gen(function* () {
-          const path = yield* Path.Path;
-          const fixture = yield* makePackagedAppFixture({
-            resourcesPath: "mac/T3 Code.app/Contents/Resources",
-          });
-          yield* validateMacPackagedPayload({
-            stageDistDir: fixture.stageDistDir,
-            targetArch: "x64",
-            smartTurnModel: fixtureSmartTurnModel,
-          });
-          const probes = probeCommands(commands);
-          if (runs === undefined) return assert.lengthOf(probes, 0);
-          assert.lengthOf(probes, 1);
-          assert.equal(probes[0]?.command, runs[0]);
-          assert.deepStrictEqual(probes[0]?.args.slice(0, 2), [
-            runs[1],
-            path.join(fixture.stageDistDir, "mac/T3 Code.app/Contents/MacOS/T3 Code"),
-          ]);
-        }),
-      ).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            layer,
-            Layer.succeed(HostProcess.Platform, "darwin"),
-            Layer.succeed(HostProcess.Architecture, hostArch),
-          ),
-        ),
-      );
-    },
-  );
-
-  it.effect("skips the probe of an arm64 macOS app on an x64 host without running it", () => {
-    const { commands, layer } = fakeProcesses({});
-    return Effect.scoped(
-      Effect.gen(function* () {
-        const fixture = yield* makePackagedAppFixture({});
-        yield* validateMacPackagedPayload({ stageDistDir: fixture.stageDistDir, ...macProbeInput });
-        assert.lengthOf(probeCommands(commands), 0);
-      }),
-    ).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          layer,
-          Layer.succeed(HostProcess.Platform, "darwin"),
-          Layer.succeed(HostProcess.Architecture, "x64"),
-        ),
-      ),
-    );
+    ).pipe(Effect.provide(layer));
   });
 
   it.effect("keeps only ONNX Runtime's Node entry and single-thread WASM in a staged install", () =>

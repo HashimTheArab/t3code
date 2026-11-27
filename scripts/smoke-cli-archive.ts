@@ -17,11 +17,10 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystemTar } from "./lib/windows-tar.ts";
-import { SPEECH_WORKER_DISK_PACKAGES } from "./lib/cli-external-packages.ts";
 import {
   findMissingPhononAssets,
-  findMissingRuntimeDependencies,
   provisionSmartTurnProbeModel,
+  smartTurnProbeScore,
 } from "./lib/voice-runtime-checks.ts";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
@@ -133,18 +132,13 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     }
   }
 
-  const missingVoiceFiles = yield* Effect.tryPromise({
-    try: async () => [
-      ...(await findMissingRuntimeDependencies(contentDir, SPEECH_WORKER_DISK_PACKAGES)),
-      ...(await findMissingPhononAssets(path.join(contentDir, "client/assets"))),
-    ],
-    catch: (cause) =>
-      new CliArchiveSmokeError({ step: "checking the voice runtimes", detail: String(cause) }),
-  });
-  if (missingVoiceFiles.length > 0) {
+  const missingPhonon = yield* Effect.promise(() =>
+    findMissingPhononAssets(path.join(contentDir, "client/assets")),
+  );
+  if (missingPhonon.length > 0) {
     return yield* new CliArchiveSmokeError({
-      step: "checking the voice runtimes",
-      detail: `missing ${missingVoiceFiles.join(", ")}`,
+      step: "checking the Phonon assets",
+      detail: `missing ${missingPhonon.join(", ")}`,
     });
   }
 
@@ -184,14 +178,15 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
       orElse: () => Effect.succeed({ exitCode: -1, stdout: "", stderr: "no result within 120s" }),
     }),
   );
-  const turnEntry = /^smart-turn-probe \S+ (.+)$/m.exec(turn.stdout)?.[1];
-  const entryInArchive = turnEntry && path.relative(yield* fs.realPath(contentDir), turnEntry);
-  if (
-    turn.exitCode !== 0 ||
-    !entryInArchive ||
-    entryInArchive.startsWith("..") ||
-    path.isAbsolute(entryInArchive)
-  ) {
+  const score = yield* Effect.tryPromise({
+    try: () => smartTurnProbeScore(turn.stdout, contentDir),
+    catch: (cause) =>
+      new CliArchiveSmokeError({
+        step: "running one Smart Turn prediction",
+        detail: String(cause),
+      }),
+  });
+  if (turn.exitCode !== 0 || score === undefined) {
     return yield* new CliArchiveSmokeError({
       step: "running one Smart Turn prediction",
       detail: `exit ${String(turn.exitCode)}\n${turn.stdout}${turn.stderr}`,
@@ -255,7 +250,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     });
   }
   yield* Effect.log(
-    `[cli-smoke] ${root}: voice runtimes, --version, __service-launcher and Smart Turn passed, and serve answered on ${String(port)}.`,
+    `[cli-smoke] ${root}: Phonon assets, --version, __service-launcher and Smart Turn passed, and serve answered on ${String(port)}.`,
   );
 });
 

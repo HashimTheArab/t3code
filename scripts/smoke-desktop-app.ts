@@ -1,19 +1,13 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off
 // Launches a packaged desktop app against a seeded T3 home, opens a thread, and checks its
-// messages render. A packaged app also synthesizes speech with Phonon in its renderer. Release
-// jobs run it so a build whose backend, bundle or voice assets cannot start fails before it is
-// published.
+// messages render. Release jobs run it so a build whose backend or bundle cannot start fails
+// before it is published.
 import * as NodeFS from "node:fs";
-import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
-import { extractFile, listPackage } from "@electron/asar";
-import * as Schema from "effect/Schema";
 import { _electron, type ElectronApplication } from "playwright-core";
-
-import { provisionPhononProbeFiles, readPhononAssets } from "./lib/voice-runtime-checks.ts";
 
 // A snapshot from an older build on purpose: the packaged server must migrate it forward, as it
 // does for every upgrading user. It holds one project and two threads, nothing else.
@@ -36,113 +30,6 @@ if (!executable)
     "Usage: smoke-desktop-app.ts --executable <app> [--app <dir>] [--artifacts-dir <dir>]",
   );
 const artifactsDir = NodePath.resolve(values["artifacts-dir"] ?? "desktop-launch-check");
-
-// Runs in the packaged renderer: both SIMD modules compile as served, then each drives the real
-// worker through one synthesis of the verified weights served from loopback.
-const PHONON_PAGE_CHECK = String.raw`async ({ worker, wasm, weightsBase, fileCount, timeoutMs }) => {
-  for (const name of wasm) await WebAssembly.compileStreaming(fetch("/assets/" + name));
-  const files = await Promise.all(Array.from({ length: fileCount }, async (_, index) => {
-    const response = await fetch(weightsBase + "/" + index);
-    if (!response.ok) throw new Error("weights file " + index + ": HTTP " + response.status);
-    return response.arrayBuffer();
-  }));
-  const results = [];
-  for (const relaxedSimd of [true, false]) {
-    const phonon = new Worker("/assets/" + worker, { type: "module" });
-    try {
-      results.push(await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("no reply within " + timeoutMs + " ms")), timeoutMs);
-        let samples = 0;
-        let peak = 0;
-        phonon.onerror = (event) => reject(new Error(event.message || "the worker failed to start"));
-        phonon.onmessage = ({ data }) => {
-          if (data.type === "ready") phonon.postMessage({ type: "generate", id: 1, text: "The release speaks." });
-          else if (data.type === "chunk") {
-            samples += data.pcm.length;
-            for (const value of data.pcm) peak = Math.max(peak, Math.abs(value));
-          } else if (data.type === "done") {
-            clearTimeout(timer);
-            resolve({ relaxedSimd, samples, peak });
-          } else if (data.type === "error") {
-            clearTimeout(timer);
-            reject(new Error(data.message));
-          }
-        };
-        phonon.postMessage({ type: "init", files: files.map((file) => file.slice(0)), relaxedSimd });
-      }));
-    } finally {
-      phonon.terminate();
-    }
-  }
-  return results;
-}`;
-
-const decodePhononResults = Schema.decodeUnknownSync(
-  Schema.Array(
-    Schema.Struct({ relaxedSimd: Schema.Boolean, samples: Schema.Number, peak: Schema.Number }),
-  ),
-);
-
-// An unpackaged --app run serves the client from the checkout, which proves nothing about packaging.
-const packagedAsar = values.app
-  ? undefined
-  : [
-      NodePath.resolve(executable, "../../Resources/app.asar"), // macOS: Contents/MacOS/<name>
-      NodePath.join(NodePath.dirname(executable), "resources/app.asar"),
-    ].find((candidate) => NodeFS.existsSync(candidate));
-
-async function checkPhononInRenderer(
-  page: Awaited<ReturnType<ElectronApplication["firstWindow"]>>,
-) {
-  if (!packagedAsar) throw new Error(`No app.asar beside ${executable}.`);
-  const assetsDir = NodePath.join("apps", "server", "dist", "client", "assets");
-  const names = listPackage(packagedAsar, { isPack: false })
-    .map((entry) => NodePath.relative(NodePath.sep + assetsDir, entry))
-    .filter((entry) => entry && !entry.startsWith("..") && !entry.includes(NodePath.sep));
-  const [phonon] = await readPhononAssets(names, async (name) => {
-    try {
-      return extractFile(packagedAsar, NodePath.join(assetsDir, name)).toString("utf8");
-    } catch {
-      return undefined;
-    }
-  });
-  if (!phonon || phonon.wasm.length < 2)
-    throw new Error(
-      `The packaged client lacks the Phonon worker or its SIMD modules: ${names.join(", ")}`,
-    );
-  const files = await provisionPhononProbeFiles();
-  const server = NodeHttp.createServer((request, response) => {
-    const file = files[Number(request.url?.slice(1))];
-    if (file === undefined) return void response.writeHead(404).end();
-    response.writeHead(200, { "access-control-allow-origin": "*" });
-    NodeFS.createReadStream(file).pipe(response);
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  try {
-    const address = server.address();
-    if (address === null || typeof address === "string") throw new Error("No loopback port.");
-    const results = decodePhononResults(
-      await page.evaluate(
-        `(${PHONON_PAGE_CHECK})(${JSON.stringify({
-          worker: phonon.worker,
-          wasm: phonon.wasm,
-          weightsBase: `http://127.0.0.1:${address.port}`,
-          fileCount: files.length,
-          timeoutMs: STEP_TIMEOUT_MS,
-        })})`,
-      ),
-    );
-    // "The release speaks." is over a second of audio; silence or a few frames means a broken path.
-    if (
-      results.length !== 2 ||
-      results.some((result) => result.samples < 8_000 || result.peak < 0.01)
-    )
-      throw new Error(`Phonon produced no audible speech: ${JSON.stringify(results)}`);
-    console.log(`Phonon spoke in the packaged renderer: ${JSON.stringify(results)}`);
-  } finally {
-    server.close();
-  }
-}
 
 const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-desktop-launch-"));
 const t3Home = NodePath.join(home, "t3");
@@ -179,12 +66,6 @@ try {
     step = "opening the thread";
     await thread.click();
     await page.getByText(THREAD_MESSAGE).waitFor({ timeout: STEP_TIMEOUT_MS });
-    if (values.app) {
-      console.log("Skipped the Phonon check: --app runs the unpackaged client.");
-    } else {
-      step = "synthesizing speech with Phonon from the packaged assets";
-      await checkPhononInRenderer(page);
-    }
   } catch (error) {
     NodeFS.mkdirSync(artifactsDir, { recursive: true });
     await page

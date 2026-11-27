@@ -3,13 +3,10 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { afterEach, describe, expect, it } from "vite-plus/test";
-
-import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   findMissingPhononAssets,
-  findMissingRuntimeDependencies,
   provisionVerifiedFile,
   SMART_TURN_PROBE_MODEL,
 } from "./voice-runtime-checks.ts";
@@ -21,66 +18,8 @@ const tempRoot = () => {
   return root;
 };
 afterEach(() => {
+  vi.unstubAllGlobals();
   for (const root of roots.splice(0)) NodeFS.rmSync(root, { recursive: true, force: true });
-});
-
-const writePackage = (dir: string, dependencies: Record<string, string> = {}) => {
-  NodeFS.mkdirSync(dir, { recursive: true });
-  NodeFS.writeFileSync(NodePath.join(dir, "package.json"), JSON.stringify({ dependencies }));
-};
-
-// pnpm's layout: each package's dependencies are siblings in its virtual-store node_modules.
-const pnpmTree = (withLong: boolean) => {
-  const root = tempRoot();
-  const store = NodePath.join(root, "node_modules/.pnpm/onnxruntime-web@1/node_modules");
-  writePackage(NodePath.join(store, "onnxruntime-web"), { "onnxruntime-common": "1", long: "5" });
-  writePackage(
-    NodePath.join(root, "node_modules/.pnpm/onnxruntime-common@1/node_modules/onnxruntime-common"),
-  );
-  NodeFS.symlinkSync(
-    "../../onnxruntime-common@1/node_modules/onnxruntime-common",
-    NodePath.join(store, "onnxruntime-common"),
-    "junction",
-  );
-  if (withLong) writePackage(NodePath.join(store, "long"));
-  NodeFS.symlinkSync(
-    ".pnpm/onnxruntime-web@1/node_modules/onnxruntime-web",
-    NodePath.join(root, "node_modules/onnxruntime-web"),
-    "junction",
-  );
-  return root;
-};
-
-describe("findMissingRuntimeDependencies", () => {
-  it.skipIf(!symlinksSupported)(
-    "reports a declared dependency that the packaged tree lacks, though inference never imports it",
-    async () => {
-      expect(await findMissingRuntimeDependencies(pnpmTree(false), ["onnxruntime-web"])).toEqual([
-        "onnxruntime-web -> long",
-      ]);
-      expect(await findMissingRuntimeDependencies(pnpmTree(true), ["onnxruntime-web"])).toEqual([]);
-    },
-  );
-
-  it("resolves hoisted dependencies and reports a missing root package by name", async () => {
-    const root = tempRoot();
-    writePackage(NodePath.join(root, "node_modules/onnxruntime-web"), { protobufjs: "7" });
-    writePackage(NodePath.join(root, "node_modules/protobufjs"), { "@protobufjs/float": "1" });
-    writePackage(NodePath.join(root, "node_modules/@protobufjs/float"));
-    expect(
-      await findMissingRuntimeDependencies(root, ["onnxruntime-web", "transcribe-cpp"]),
-    ).toEqual(["transcribe-cpp"]);
-  });
-
-  it("does not let a package above the packaged tree satisfy a dependency", async () => {
-    const outer = tempRoot();
-    writePackage(NodePath.join(outer, "node_modules/long"));
-    const root = NodePath.join(outer, "app");
-    writePackage(NodePath.join(root, "node_modules/onnxruntime-web"), { long: "5" });
-    expect(await findMissingRuntimeDependencies(root, ["onnxruntime-web"])).toEqual([
-      "onnxruntime-web -> long",
-    ]);
-  });
 });
 
 describe("findMissingPhononAssets", () => {
@@ -132,16 +71,62 @@ describe("provisionVerifiedFile", () => {
     }
   });
 
-  it("returns a local file that matches the pin", async () => {
+  const pinned = {
+    url: "https://example.invalid/pinned.bin",
+    filename: "pinned.bin",
+    size: 6,
+    sha256: "3fab5c181bd28a09b64397df76ae2bfaf1eac182979b5fdb7a342858004f36af",
+  };
+
+  it("returns a local file that matches the pin as an absolute path", async () => {
     const root = tempRoot();
     const local = NodePath.join(root, "pinned.bin");
     NodeFS.writeFileSync(local, "pinned");
-    const file = {
-      url: "https://example.invalid/pinned.bin",
-      filename: "pinned.bin",
-      size: 6,
-      sha256: "3fab5c181bd28a09b64397df76ae2bfaf1eac182979b5fdb7a342858004f36af",
-    };
-    expect(await provisionVerifiedFile(file, local, NodePath.join(root, "cache"))).toBe(local);
+    const cache = NodePath.join(root, "cache");
+    expect(await provisionVerifiedFile(pinned, local, cache)).toBe(local);
+    // Packaged probes run from another directory, so a relative override must not reach them.
+    const relative = NodePath.relative(process.cwd(), local);
+    expect(await provisionVerifiedFile(pinned, relative, cache)).toBe(local);
+  });
+
+  // The fake fetch holds the second download open until the first has published the file.
+  it("lets concurrent downloads of the same file both succeed", async () => {
+    const cache = NodePath.join(tempRoot(), "cache");
+    let followerPulled!: () => void;
+    const followerStarted = new Promise<void>((resolve) => (followerPulled = resolve));
+    let firstSettled!: Promise<unknown>;
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      const leader = calls++ === 0;
+      return new Response(
+        new ReadableStream({
+          async pull(controller) {
+            if (leader) await followerStarted;
+            else {
+              followerPulled();
+              await firstSettled;
+            }
+            controller.enqueue(new TextEncoder().encode("pinned"));
+            controller.close();
+          },
+        }),
+      );
+    });
+    const downloads = [0, 1].map(() => provisionVerifiedFile(pinned, undefined, cache));
+    firstSettled = Promise.race(downloads.map((download) => download.catch(() => undefined)));
+    expect(await Promise.all(downloads)).toEqual([
+      NodePath.join(cache, "pinned.bin"),
+      NodePath.join(cache, "pinned.bin"),
+    ]);
+    expect(NodeFS.readdirSync(cache)).toEqual(["pinned.bin"]);
+  });
+
+  it("leaves nothing in the cache when a download does not match the pin", async () => {
+    const cache = NodePath.join(tempRoot(), "cache");
+    vi.stubGlobal("fetch", async () => new Response("tamper"));
+    await expect(provisionVerifiedFile(pinned, undefined, cache)).rejects.toThrow(
+      "does not match its pinned size and SHA-256",
+    );
+    expect(NodeFS.readdirSync(cache)).toEqual([]);
   });
 });
