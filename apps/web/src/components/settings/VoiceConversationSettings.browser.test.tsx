@@ -9,7 +9,7 @@ import {
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
@@ -17,6 +17,7 @@ import { AppRoot } from "~/AppRoot";
 import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import { chooseAudioDestination } from "~/speech/voiceConsent";
+import { rereadTextGeneratorModels } from "~/textGenerators";
 import {
   answerRpc,
   CLAUDE_PROVIDER,
@@ -278,4 +279,54 @@ it("offers Claude on a custom endpoint by its host, asks consent for that origin
       { voiceFrontModelConsent: { "http://127.0.0.1:8317": true } },
     ]),
   );
+});
+
+it("asks the server again when a generator is refreshed, though its redacted settings look the same", async () => {
+  const work = ProviderInstanceId.make("work");
+  const rows: FrontModelEligibility[] = [
+    {
+      kind: "textGenerator",
+      instanceId: work,
+      status: { eligible: false, unavailable: "model-missing" },
+    },
+  ];
+  await using _settings = await openVoiceSettings(
+    {
+      textGenerators: {
+        work: {
+          kind: "openaiCompatible",
+          label: "Work key",
+          baseUrl: "https://api.example.test/v1",
+          apiKey: "",
+          enabled: true,
+        },
+      },
+    },
+    {},
+    {},
+    rows,
+  );
+  const picker = page.getByRole("combobox", { name: "Front model" });
+  await picker.click();
+  await expect
+    .element(page.getByRole("option", { name: /Work key/ }))
+    .toHaveAttribute("aria-disabled", "true");
+  await userEvent.keyboard("{Escape}");
+
+  // A replaced key: the server now lists a model, but the client sees the same redaction marker.
+  rows[0] = {
+    kind: "textGenerator",
+    instanceId: work,
+    status: {
+      eligible: true,
+      selection: { kind: "textGenerator", instanceId: work, model: "gpt-4o-mini" },
+      route: "key",
+      destination: "https://api.example.test",
+    },
+  };
+  rereadTextGeneratorModels(ENVIRONMENT_ID, work);
+  await picker.click();
+  await expect
+    .element(page.getByRole("option", { name: /Work key · gpt-4o-mini \(API key\)/ }))
+    .not.toHaveAttribute("aria-disabled", "true");
 });

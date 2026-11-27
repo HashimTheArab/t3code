@@ -1083,6 +1083,29 @@ it("after a reconnect, Resume opens the front model's session on the new connect
   await vi.waitFor(() => expect(sessions.types()).toContain("utterance"));
 });
 
+it("after a reconnect to a server without voice sessions, Resume sends nothing and says why", async () => {
+  using sessions = fakeVoiceSessions();
+  await using app = await openApp(THREADS.frontReconnect, CONSENTED, frontModelOn);
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(voice()?.state?.frontModel?.link).toBe("ready"));
+
+  await dropSession({ voiceSessions: false });
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
+  await vi.waitFor(() => expect(threadStatus(THREADS.frontReconnect.id)).toBe("live"));
+  voice()!.resume();
+  await vi.waitFor(() =>
+    expect(voice()?.state?.frontModel).toMatchObject({
+      mode: "failed",
+      reason: "engine-unavailable",
+    }),
+  );
+  await expect
+    .element(page.getByText("This server needs an update for voice replies."))
+    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Switch to direct relay" })).toBeVisible();
+  expect(sessions.sessions).toHaveLength(1);
+});
+
 it("a start the server refuses shows its specific reason", async () => {
   using _sessions = fakeVoiceSessions("codex-custom-provider");
   await using app = await openApp(THREADS.consent, CONSENTED, frontModelOn);

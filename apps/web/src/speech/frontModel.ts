@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import type { FrontModelReason } from "@t3tools/client-runtime/voice-conversation";
 import type {
   EnvironmentId,
   FrontModelEligibility,
@@ -17,7 +18,7 @@ import { msg } from "gt-react";
 import { useLocalStorage, writeLocalStorageValue } from "../hooks/useLocalStorage";
 import { m, type MessageResolver } from "../i18n/messages";
 import { serverEnvironment } from "../state/server";
-import { textGeneratorDisplayName } from "../textGenerators";
+import { textGeneratorDisplayName, textGeneratorRefreshAtom } from "../textGenerators";
 
 /** A runtime row in Settings: offered, refused with the server's reason, or a saved choice now gone. */
 export interface FrontModelRuntime {
@@ -40,7 +41,7 @@ export const frontModelKey = (selection: {
 
 /**
  * Settings' runtimes from the server's eligibility `rows`: eligible ones first, then refused
- * ones with their reason, then a `chosen` selection no eligible row matches, marked missing.
+ * ones with their reason, then a `chosen` selection no eligible row runs, marked missing.
  * Rows that are only off or gone are left out.
  */
 export function frontModelRuntimes(input: {
@@ -99,6 +100,22 @@ export function frontModelRuntimes(input: {
     offered.some(({ key }) => key === frontModelKey(chosen))
   )
     return [...offered, ...refused];
+  // A generator's grant does not depend on its model, so a saved model still runs where the
+  // generator's suggested one would.
+  const generator = offered.find(
+    ({ selection }) =>
+      chosen.kind === "textGenerator" &&
+      selection?.kind === "textGenerator" &&
+      selection.instanceId === chosen.instanceId,
+  );
+  if (generator !== undefined) {
+    const name = withModel(nameOf(chosen.kind, chosen.instanceId), chosen);
+    return [
+      ...offered,
+      { ...generator, key: frontModelKey(chosen), name, selection: chosen },
+      ...refused,
+    ];
+  }
   // Still saved, so it stays visible and clearable; it sends nowhere until it is offered again.
   const instanceKey = frontModelKey({ kind: chosen.kind, instanceId: chosen.instanceId });
   const reason = refused.find(({ key }) => key === instanceKey)?.refused;
@@ -118,10 +135,7 @@ export function frontModelRuntimes(input: {
 }
 
 /** Why a front model cannot run, in words for Settings and the conversation strip. */
-export function frontModelReasonText(
-  reason: FrontModelUnavailable | null,
-  resolve: MessageResolver,
-) {
+export function frontModelReasonText(reason: FrontModelReason | null, resolve: MessageResolver) {
   switch (reason) {
     case "usage-limit":
       return resolve(
@@ -138,7 +152,7 @@ export function frontModelReasonText(
     case "not-configured":
       return resolve(msg("The voice reply model is not available for this thread."));
     case "checking":
-      return resolve(msg("Still checking this provider's sign-in. Try again in a moment."));
+      return resolve(msg("Still checking this provider. Try again in a moment."));
     case "update-required":
       return resolve(msg("This provider's CLI needs an update for voice replies."));
     case "model-missing":
@@ -175,19 +189,27 @@ export function frontModelReasonText(
           "The voice reply model now sends to another host. Retry to start a new voice conversation there.",
         ),
       );
+    case "engine-unavailable":
+      return resolve(msg("This server needs an update for voice replies."));
     case null:
       return resolve(msg("Voice replies stopped working."));
   }
 }
 
-// Asked again whenever the providers snapshot or the generators change, since either moves rows.
+// Asked again whenever the providers snapshot or the generators change, since either moves rows,
+// and on a generator refresh, since a replaced key looks the same redacted.
 const frontModelsAtom = Atom.family((key: string) => {
-  const [environmentId] = JSON.parse(key) as [EnvironmentId, ...unknown[]];
-  return Atom.make((get) =>
-    serverEnvironment.voiceFrontModels
+  const [environmentId, , textGenerators] = JSON.parse(key) as [
+    EnvironmentId,
+    unknown,
+    Record<string, unknown>,
+  ];
+  return Atom.make((get) => {
+    for (const id of Object.keys(textGenerators)) get(textGeneratorRefreshAtom(environmentId, id));
+    return serverEnvironment.voiceFrontModels
       .run(get.registry, { environmentId, input: {} })
-      .pipe(Effect.orElseSucceed((): ReadonlyArray<FrontModelEligibility> => [])),
-  ).pipe(Atom.setIdleTTL(60_000), Atom.withLabel(`voice-front-models:${key}`));
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<FrontModelEligibility> => []));
+  }).pipe(Atom.setIdleTTL(60_000), Atom.withLabel(`voice-front-models:${key}`));
 });
 
 /**

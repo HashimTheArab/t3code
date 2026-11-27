@@ -53,6 +53,9 @@ export interface EngineLink {
   end(): void;
 }
 
+/** `engine-unavailable`: the connected server has no voice sessions and needs an update. */
+export type FrontModelReason = FrontModelUnavailable | "engine-unavailable";
+
 export interface FrontModelState {
   /** `failed` holds capture until Retry front model or Switch to direct relay. */
   readonly mode: "on" | "failed" | "direct";
@@ -63,7 +66,7 @@ export interface FrontModelState {
   /** A rewrite that sends only on its Send tap; `id` is the utterance's. */
   readonly preview: { readonly id: string; readonly text: string; readonly heard: string } | null;
   /** Why the front model stopped or fell back, when the server said; Retry and Switch to direct relay clear it. */
-  readonly reason: FrontModelUnavailable | null;
+  readonly reason: FrontModelReason | null;
 }
 
 interface Link {
@@ -126,7 +129,7 @@ const sameInput = (a: ThreadStateInput | null, b: ThreadStateInput) =>
 const isVoiceSessionError = Schema.is(VoiceSessionError);
 const isUnavailable = Schema.is(FrontModelUnavailable);
 // The account ran out or signed out: speech can still go to the agent directly.
-const isAccountLoss = (reason: FrontModelUnavailable): reason is "usage-limit" | "auth-failed" =>
+const isAccountLoss = (reason: FrontModelReason): reason is "usage-limit" | "auth-failed" =>
   reason === "usage-limit" || reason === "auth-failed";
 
 // Where `share` of the clause's audio reaches in its text, back to a word's end: an estimate that
@@ -152,7 +155,7 @@ export function createFrontModel(host: FrontModelHost) {
   const { threadId, ledger, speech } = host;
   const translate = host.translate ?? mFallback;
   let mode: FrontModelState["mode"] = "on";
-  let reason: FrontModelUnavailable | null = null;
+  let reason: FrontModelReason | null = null;
   let link: Link | null = null;
   let turn: Turn | null = null;
   let reply: string | null = null;
@@ -212,12 +215,11 @@ export function createFrontModel(host: FrontModelHost) {
       // Only our own end or an idle close is expected; a refused start or lost stream fails.
       if (created.status !== "releasing") {
         const code = isVoiceSessionError(error) ? error.code : undefined;
-        // That history belongs to another host; the next session starts without it.
-        if (code === "destination-changed") {
-          history = [];
-          historyDestination = undefined;
-        }
-        stop(code !== undefined && isUnavailable(code) ? code : null);
+        stop(
+          code === "engine-unavailable" || (code !== undefined && isUnavailable(code))
+            ? code
+            : null,
+        );
       }
       host.changed();
     };
@@ -396,7 +398,7 @@ export function createFrontModel(host: FrontModelHost) {
 
   // A usage limit or a lost sign-in falls back to direct relay, sending nothing awaited; anything
   // else waits for Retry.
-  function stop(why: FrontModelUnavailable | null = null) {
+  function stop(why: FrontModelReason | null = null) {
     const fallBack = why !== null && isAccountLoss(why);
     if (fallBack ? mode === "direct" : mode !== "on") return;
     setMode(fallBack ? "direct" : "failed");
@@ -414,6 +416,11 @@ export function createFrontModel(host: FrontModelHost) {
     );
     if (link !== null) release(link);
     if (turn !== null) cut(turn, { kind: "front-model" }, true);
+    // After the cut settled the turn: that history belongs to another host, so Retry starts fresh.
+    if (why === "destination-changed") {
+      history = [];
+      historyDestination = undefined;
+    }
   }
 
   function refuse(event: Extract<VoiceSessionEvent, { type: "delegate" }>) {

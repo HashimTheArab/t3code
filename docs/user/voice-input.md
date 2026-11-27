@@ -178,8 +178,9 @@ Phonon included; no text goes to a speech service.
     to Anthropic (`api.anthropic.com`) or OpenAI (`chatgpt.com`).
   - **Claude via** a host runs on a Claude Code set up with `ANTHROPIC_BASE_URL` and
     `ANTHROPIC_AUTH_TOKEN`, such as a local proxy. Your words and the summary go to that
-    address, and its costs are whatever that endpoint charges. After you change the address,
-    refresh Claude in **Settings → Providers** before it is offered again.
+    address, which may pass them on (a proxy forwards them, or it may redirect), as it does
+    your Claude threads; its costs are whatever that endpoint charges. After you change the
+    address, refresh Claude in **Settings → Providers** before it is offered again.
   - A text generator with an **API key** sends them to that service and is billed per token;
     a small model costs about $0.02–0.05 an hour of talking (an estimate).
 

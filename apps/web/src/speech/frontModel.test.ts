@@ -102,3 +102,21 @@ it("keeps a saved choice the server no longer offers, sending nowhere, with the 
     }),
   ]);
 });
+
+it("a saved generator model the server no longer suggests still runs there, so it keeps its destination", () => {
+  const saved = { kind: "textGenerator", instanceId: WORK, model: "gpt-4.1-nano" } as const;
+  const runtimes = frontModelRuntimes({ rows, providers, textGenerators, chosen: saved });
+  expect(runtimes.filter(({ selection }) => selection?.kind === "textGenerator")).toEqual([
+    expect.objectContaining({
+      name: "Work key · gpt-4o-mini",
+      destination: "https://api.example.test",
+    }),
+    {
+      key: expect.any(String),
+      name: "Work key · gpt-4.1-nano",
+      selection: saved,
+      route: "key",
+      destination: "https://api.example.test",
+    },
+  ]);
+});

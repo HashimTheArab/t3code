@@ -3223,6 +3223,24 @@ describe("front model", () => {
     expect(await e.link(2)).toMatchObject({ history: [], historyDestination: undefined });
   });
 
+  it("a mid-session host change drops the history, so one Retry starts fresh on the new host", async () => {
+    const { h, e, link } = await engaged();
+    link.emit({
+      type: "ready",
+      sessionId: "s0",
+      capabilities: { input: "transcript", output: "text", bargeIn: "client" },
+      destination: "https://a.test",
+    });
+    link.emit(delta("Sure, done. More"));
+    await h.played();
+    link.emit({ type: "closed", reason: "destination-changed" });
+    await link.release();
+    expect(h.state().frontModel).toMatchObject({ mode: "failed", reason: "destination-changed" });
+
+    h.controller.frontModel.use(true);
+    expect(await e.link(1)).toMatchObject({ history: [], historyDestination: undefined });
+  });
+
   it("revoked consent mid-reply pauses, and only Retry reopens with the history", async () => {
     const { h, e, link } = await engaged();
     link.emit(delta("Sure, done. More"));
