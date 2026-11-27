@@ -423,8 +423,8 @@ function createConversation(deps: ConversationControllerDeps): ConversationContr
     if (ended()) return;
     frontModel?.step(); // first, so a preview it raises closes the gate below
     // Nothing plays over an open utterance, confirmed or not, so a reply never cuts one short;
-    // talk-over lets the ducked reply go on.
-    speech.hold(current !== null && !current.ducking);
+    // talk-over lets only the ducked reply go on.
+    speech.hold(current === null ? false : current.ducking ? "reply" : true);
     if (speech.playing !== wasPlaying) {
       wasPlaying = speech.playing;
       echoTail?.();

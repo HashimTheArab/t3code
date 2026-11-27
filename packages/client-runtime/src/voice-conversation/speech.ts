@@ -204,7 +204,7 @@ export function createSpeechQueue(
     audible: boolean; // its audio started
     settle(played: boolean): void;
   } | null = null;
-  let held = false;
+  let held: boolean | "reply" = false;
   let voiceOff = false;
   let ended = false;
   let reply: { readonly runId: RunId; leads: string[]; rest: string[] } | null = null;
@@ -273,8 +273,10 @@ export function createSpeechQueue(
 
   // Returns whether a sound started.
   function pump(): boolean {
-    if (ended || held || playing !== null || queue.length === 0) return false;
-    const item = queue.shift()!;
+    if (ended || held === true || playing !== null || queue.length === 0) return false;
+    const at = held === "reply" ? queue.findIndex(isAgentText) : 0;
+    if (at < 0) return false;
+    const item = queue.splice(at, 1)[0]!;
     const abort = new AbortController();
     let unwatch = () => {};
     const rendered = renders(item);
@@ -333,20 +335,23 @@ export function createSpeechQueue(
     state(): SpeechState {
       return {
         speaking: playing !== null && playing.item.kind !== "cue",
-        replyReady: held && queue.some(isAgentText),
+        replyReady: held === true && queue.some(isAgentText),
         caption: reply?.leads.join("\n") || null,
         more: (reply?.rest.length ?? 0) > 0,
         voiceOff,
       };
     },
-    /** Returns a barge-in that drops only what is playing or queued now. */
+    /** Returns a barge-in that drops only what is playing or queued now, keeping queued alerts. */
     interruption() {
-      const items = new Set(queue);
+      const items = new Set(queue.filter((item) => !isAlert(item)));
       if (playing !== null) items.add(playing.item);
       return () => drop((item) => items.has(item));
     },
-    /** Nothing new starts while held; a sound already playing finishes. */
-    hold(next: boolean) {
+    /**
+     * Nothing new starts while held, and under `reply` only agent text does, so a ducked reply goes
+     * on past phrases and cues, which wait; a sound already playing finishes.
+     */
+    hold(next: boolean | "reply") {
       if (held === next) return;
       held = next;
       pump();
