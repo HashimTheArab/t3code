@@ -6,6 +6,7 @@ export {
   type ConversationGateReason,
   type ConversationHeldPause,
   type ConversationPauseReason,
+  type ConversationPressOutcome,
   type ConversationStandbyReason,
   type ConversationState,
   type ConversationStatus,

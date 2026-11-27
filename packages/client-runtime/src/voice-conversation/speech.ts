@@ -5,7 +5,15 @@ import type { MFunctionType } from "gt-i18n/types";
 
 import { requestAnnouncement, type VoiceThreadEvent } from "./events.ts";
 
-export type SpeechCue = "sent" | "needs-you" | "screen" | "done" | "error" | "stopped";
+export type SpeechCue =
+  | "sent"
+  | "needs-you"
+  | "screen"
+  | "done"
+  | "error"
+  | "stopped"
+  | "talk-start" // a global Talk press opens the microphone
+  | "talk-end"; // ...and the next one sealed it
 
 /** A null `id` asks for the output's best installed voice for `language`. */
 export interface SpeechVoice {
@@ -166,7 +174,12 @@ export interface SpeechClause {
 }
 
 type Item =
-  | { readonly kind: "cue"; readonly cue: SpeechCue; readonly key?: string }
+  | {
+      readonly kind: "cue";
+      readonly cue: SpeechCue;
+      readonly key?: string;
+      readonly boundary?: true; // plays first, past any hold: it confirms a press outside capture
+    }
   | { readonly kind: "text"; readonly text: string }
   | { readonly kind: "clause"; readonly clause: SpeechClause }
   | { readonly kind: "phrase"; readonly text: string } // fixed copy in the UI language
@@ -273,8 +286,13 @@ export function createSpeechQueue(
 
   // Returns whether a sound started.
   function pump(): boolean {
-    if (ended || held === true || playing !== null || queue.length === 0) return false;
-    const at = held === "reply" ? queue.findIndex(isAgentText) : 0;
+    if (ended || playing !== null) return false;
+    const at = queue.findIndex(
+      (item) =>
+        (item.kind === "cue" && item.boundary === true) ||
+        held === false ||
+        (held === "reply" && isAgentText(item)),
+    );
     if (at < 0) return false;
     const item = queue.splice(at, 1)[0]!;
     const abort = new AbortController();
@@ -348,8 +366,8 @@ export function createSpeechQueue(
       return () => drop((item) => items.has(item));
     },
     /**
-     * Nothing new starts while held, and under `reply` only agent text does, so a ducked reply goes
-     * on past phrases and cues, which wait; a sound already playing finishes.
+     * Only a boundary cue starts while held, and under `reply` agent text too, so a ducked reply
+     * goes on past phrases and cues, which wait; a sound already playing finishes.
      */
     hold(next: boolean | "reply") {
       if (held === next) return;
@@ -406,6 +424,11 @@ export function createSpeechQueue(
     },
     sent() {
       queue.push({ kind: "cue", cue: "sent" });
+      pump();
+    },
+    /** Ahead of everything queued and past a hold; Stop audio drops it like any sound. */
+    boundary(cue: SpeechCue) {
+      queue.unshift({ kind: "cue", cue, boundary: true });
       pump();
     },
     /** False, queueing nothing, under Voice off or once ended. */
