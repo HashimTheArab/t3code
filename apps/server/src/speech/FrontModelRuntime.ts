@@ -2,8 +2,10 @@ import {
   appendFrontModelExchange,
   type FrontModelEligibility,
   type FrontModelHistory,
+  type FrontModelRouteKind,
   type FrontModelRuntimeSelection,
   type FrontModelUnavailable,
+  ProviderInstanceId,
   resolveProjectProviderInstanceEnabled,
   type ServerSettings as Settings,
   type ThreadId,
@@ -39,6 +41,7 @@ import * as VoiceEngine from "./VoiceEngine.ts";
 interface FrontModelGrant {
   readonly destination: string; // where the user's words go; consent is recorded per destination
   readonly launch?: string; // what a live runtime was started with; another one reopens it
+  readonly route?: FrontModelRouteKind; // absent for a text generator's API key
 }
 
 /**
@@ -96,7 +99,7 @@ const textGeneratorRuntime = (
       : Effect.succeed({ unavailable: "not-configured" }),
   list: (settings) =>
     Effect.forEach(
-      Object.keys(settings.textGenerators) as ReadonlyArray<FrontModelCandidate["instanceId"]>,
+      Object.keys(settings.textGenerators).map((id) => ProviderInstanceId.make(id)),
       (instanceId) =>
         generators.frontModelChoice(settings, instanceId).pipe(
           Effect.map((choice): FrontModelCandidate => ({
@@ -229,27 +232,30 @@ const eligibility = (runtime: FrontModelRuntime, settings: Settings) =>
     Effect.flatMap((candidates) =>
       Effect.forEach(
         candidates,
-        Effect.fnUntraced(function* ({ instanceId, selection }) {
-          const row = { kind: runtime.kind, instanceId } as const;
+        Effect.fnUntraced(function* ({
+          instanceId,
+          selection,
+        }): Effect.fn.Return<FrontModelEligibility> {
+          const row = { kind: runtime.kind, instanceId };
           if ("unavailable" in selection) {
-            return { ...row, status: { eligible: false, ...selection } } as const;
+            return { ...row, status: { eligible: false, unavailable: selection.unavailable } };
           }
           const grant = yield* runtime.authorize(settings, selection, {
             threadId: null,
             start: true,
           });
+          if ("unavailable" in grant) {
+            return { ...row, status: { eligible: false, unavailable: grant.unavailable } };
+          }
           return {
             ...row,
-            status:
-              "unavailable" in grant
-                ? { eligible: false, unavailable: grant.unavailable }
-                : {
-                    eligible: true,
-                    selection,
-                    route: "route" in grant ? grant.route : "key",
-                    destination: grant.destination,
-                  },
-          } satisfies FrontModelEligibility;
+            status: {
+              eligible: true,
+              selection,
+              route: grant.route ?? "key",
+              destination: grant.destination,
+            },
+          };
         }),
         { concurrency: "unbounded" },
       ),
