@@ -379,10 +379,10 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
         return opened;
       }).pipe(Effect.onError(() => refund(debited)));
       yield* target.write(encodeJson({ inputs: [{ text, voice_id: voiceId, new_turn: true }] }));
-      // Without a flush ElevenLabs holds a short clause until about 40 characters arrive.
-      yield* target.write(encodeJson({ flush: true }));
       yield* touch;
       lastInput = lastActivity;
+      // Without a flush ElevenLabs holds a short clause until about 40 characters arrive.
+      yield* target.write(encodeJson({ flush: true }));
     });
 
     const receive = Effect.fnUntraced(function* () {
