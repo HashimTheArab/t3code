@@ -53,8 +53,6 @@ export interface EngineLink {
   end(): void;
 }
 
-export type FrontModelReason = FrontModelUnavailable | "engine-unavailable";
-
 export interface FrontModelState {
   /** `failed` holds capture until Retry front model or Switch to direct relay. */
   readonly mode: "on" | "failed" | "direct";
@@ -64,11 +62,8 @@ export interface FrontModelState {
   readonly replying: boolean; // Stop audio applies, even before the first clause or between two
   /** A rewrite that sends only on its Send tap; `id` is the utterance's. */
   readonly preview: { readonly id: string; readonly text: string; readonly heard: string } | null;
-  /**
-   * Why the front model stopped or fell back, when known; Retry and Switch to direct relay clear
-   * it. `engine-unavailable`: the server needs an update.
-   */
-  readonly reason: FrontModelReason | null;
+  /** Why the front model stopped or fell back, when the server said; Retry and Switch to direct relay clear it. */
+  readonly reason: FrontModelUnavailable | null;
 }
 
 interface Link {
@@ -157,7 +152,7 @@ export function createFrontModel(host: FrontModelHost) {
   const { threadId, ledger, speech } = host;
   const translate = host.translate ?? mFallback;
   let mode: FrontModelState["mode"] = "on";
-  let reason: FrontModelReason | null = null;
+  let reason: FrontModelUnavailable | null = null;
   let link: Link | null = null;
   let turn: Turn | null = null;
   let reply: string | null = null;
@@ -222,11 +217,7 @@ export function createFrontModel(host: FrontModelHost) {
           history = [];
           historyDestination = undefined;
         }
-        stop(
-          code === "engine-unavailable" || (code !== undefined && isUnavailable(code))
-            ? code
-            : null,
-        );
+        stop(code !== undefined && isUnavailable(code) ? code : null);
       }
       host.changed();
     };
@@ -405,8 +396,8 @@ export function createFrontModel(host: FrontModelHost) {
 
   // A usage limit or a lost sign-in falls back to direct relay, sending nothing awaited; anything
   // else waits for Retry.
-  function stop(why: FrontModelReason | null = null) {
-    const fallBack = why !== null && why !== "engine-unavailable" && isAccountLoss(why);
+  function stop(why: FrontModelUnavailable | null = null) {
+    const fallBack = why !== null && isAccountLoss(why);
     if (fallBack ? mode === "direct" : mode !== "on") return;
     setMode(fallBack ? "direct" : "failed");
     reason = why;

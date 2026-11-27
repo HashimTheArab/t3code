@@ -41,7 +41,7 @@ import * as VoiceEngine from "./VoiceEngine.ts";
 interface FrontModelGrant {
   readonly destination: string; // where the user's words go; consent is recorded per destination
   readonly launch?: string; // what a live runtime was started with; another one reopens it
-  readonly route?: FrontModelRouteKind; // absent for a text generator's API key
+  readonly route: FrontModelRouteKind;
 }
 
 /**
@@ -252,7 +252,7 @@ const eligibility = (runtime: FrontModelRuntime, settings: Settings) =>
             status: {
               eligible: true,
               selection,
-              route: grant.route ?? "key",
+              route: grant.route,
               destination: grant.destination,
             },
           };
@@ -309,6 +309,7 @@ const makeCascadeEngine = (
     if (selection === undefined || runtime === undefined) {
       return yield* error("open", { unavailable: "not-configured" });
     }
+    let origin: string | undefined; // set once the session opened
     const check = (snapshot: Settings, start = false) =>
       runtime
         .authorize(snapshot, selection, { threadId, start })
@@ -318,19 +319,15 @@ const makeCascadeEngine = (
               ? grant.unavailable
               : snapshot.voiceFrontModelConsent[grant.destination] !== true
                 ? "consent-required"
-                : grant,
+                : origin !== undefined && grant.destination !== origin
+                  ? "destination-changed"
+                  : grant,
           ),
         );
-    let origin: string | undefined; // set once the session opened
     const fresh = (operation: "open" | "turn") =>
       settings.getSettings.pipe(
         Effect.mapError(() => error(operation, { failure: "failed" })),
         Effect.flatMap((snapshot) => check(snapshot, operation === "open")),
-        Effect.map((grant) =>
-          typeof grant !== "string" && origin !== undefined && grant.destination !== origin
-            ? ("destination-changed" as const)
-            : grant,
-        ),
       );
 
     const opened = yield* fresh("open");
@@ -357,10 +354,8 @@ const makeCascadeEngine = (
           .withSettingsSnapshot((snapshot) =>
             check(snapshot).pipe(
               Effect.flatMap((now) =>
-                typeof now === "string" || now.destination !== origin
-                  ? lose(typeof now === "string" ? now : "destination-changed").pipe(
-                      Effect.andThen(Effect.interrupt),
-                    )
+                typeof now === "string"
+                  ? lose(now).pipe(Effect.andThen(Effect.interrupt))
                   : now.launch === grant.launch
                     ? send
                     : Effect.fail(new FrontModelError({ reason: "failed" })),

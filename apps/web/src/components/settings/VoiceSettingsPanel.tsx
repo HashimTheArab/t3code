@@ -1908,8 +1908,7 @@ function ConversationSettings(props: {
   // A server that cannot list runtimes offers none; a saved choice still shows, as unavailable.
   const eligibility = useFrontModelEligibility({
     environmentId: props.frontModelSource,
-    supported:
-      frontModelEnvironment?.serverConfig?.environment.capabilities.voiceFrontModels === true,
+    supported: frontModelEnvironment?.serverConfig?.environment.capabilities.voiceSessions === true,
     providers: frontModelProviders,
     textGenerators: serverSettings.textGenerators,
   });

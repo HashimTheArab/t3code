@@ -75,7 +75,6 @@ async function openVoiceSettings(
         voiceTranscription: true,
         spokenMessages: true,
         voiceSessions: true,
-        voiceFrontModels: true,
         ...capabilities,
       },
       settings,
@@ -219,8 +218,8 @@ it("keeps a saved front model that is no longer offered visible, and Off clears 
   expect(getClientSettings().voiceFrontModels).toEqual({});
 });
 
-it("offers no front model on a server that cannot list where front models would send", async () => {
-  await using _settings = await openVoiceSettings({}, {}, { voiceFrontModels: false });
+it("offers no front model on a server that takes spoken messages but opens no voice sessions", async () => {
+  await using _settings = await openVoiceSettings({}, {}, { voiceSessions: false });
   await page.getByRole("combobox", { name: "Front model" }).click();
   await expect
     .element(page.getByRole("option", { name: /Off: send my words directly/ }))

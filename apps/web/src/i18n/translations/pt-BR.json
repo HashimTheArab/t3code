@@ -3152,7 +3152,6 @@
   "5bf4162cc9ee6599": "O Codex usa um provedor de modelos próprio; respostas por voz precisam de login no ChatGPT.",
   "a2cbec5a4027a67c": "Esta API de modelos não tem uma chave de API legível.",
   "371bc4c936f0d384": "O modelo de respostas por voz agora envia para outro host. Tente novamente para iniciar lá uma nova conversa por voz.",
-  "969918994d26cccb": "Este servidor precisa de uma atualização para respostas por voz.",
   "7e5ec9ca69662861": "As respostas por voz pararam de funcionar.",
   "ac88fb37adc36398": "O Phonon fala apenas inglês, então as respostas usam uma voz do dispositivo.",
   "09656d6761e3561a": "O Phonon é lento demais neste dispositivo ({factor}× o tempo real), então as respostas usam uma voz do dispositivo.",

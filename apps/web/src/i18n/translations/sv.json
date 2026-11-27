@@ -3152,7 +3152,6 @@
   "5bf4162cc9ee6599": "Codex använder en egen modelleverantör; röstsvar kräver en ChatGPT-inloggning.",
   "a2cbec5a4027a67c": "Det här modell-API:et har ingen läsbar API-nyckel.",
   "371bc4c936f0d384": "Modellen för röstsvar skickar nu till en annan värd. Försök igen för att starta ett nytt röstsamtal där.",
-  "969918994d26cccb": "Servern behöver uppdateras för röstsvar.",
   "7e5ec9ca69662861": "Röstsvaren slutade fungera.",
   "ac88fb37adc36398": "Phonon talar bara engelska, så svaren läses med en röst på enheten.",
   "09656d6761e3561a": "Phonon är för långsam på den här enheten ({factor}× realtid), så svaren läses med en röst på enheten.",

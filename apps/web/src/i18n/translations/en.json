@@ -3152,7 +3152,6 @@
   "5bf4162cc9ee6599": "Codex uses a custom model provider; voice replies need a ChatGPT sign-in.",
   "a2cbec5a4027a67c": "This model API has no readable API key.",
   "371bc4c936f0d384": "The voice reply model now sends to another host. Retry to start a new voice conversation there.",
-  "969918994d26cccb": "This server needs an update for voice replies.",
   "7e5ec9ca69662861": "Voice replies stopped working.",
   "ac88fb37adc36398": "Phonon speaks English only, so replies use a device voice.",
   "09656d6761e3561a": "Phonon is too slow on this device ({factor}× real time), so replies use a device voice.",

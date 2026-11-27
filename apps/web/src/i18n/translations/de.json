@@ -3153,7 +3153,6 @@
   "5bf4162cc9ee6599": "Codex nutzt einen eigenen Modellanbieter; Sprachantworten brauchen eine ChatGPT-Anmeldung.",
   "a2cbec5a4027a67c": "Diese Modell-API hat keinen lesbaren API-Schlüssel.",
   "371bc4c936f0d384": "Das Modell für Sprachantworten sendet jetzt an einen anderen Host. Versuche es erneut, um dort ein neues Sprachgespräch zu beginnen.",
-  "969918994d26cccb": "Dieser Server braucht ein Update für Sprachantworten.",
   "7e5ec9ca69662861": "Sprachantworten funktionieren nicht mehr.",
   "ac88fb37adc36398": "Phonon spricht nur Englisch, daher werden Antworten mit einer Gerätestimme gelesen.",
   "09656d6761e3561a": "Phonon ist auf diesem Gerät zu langsam ({factor}× Echtzeit), daher werden Antworten mit einer Gerätestimme gelesen.",

@@ -35,6 +35,7 @@ import {
 /** A text generator model a voice front model may stream from, holding the key it was granted with. */
 export interface FrontModelEndpoint {
   readonly destination: string; // the origin the user's words go to
+  readonly route: "key";
   readonly stream: (
     request: Omit<FrontModelRequest, "model"> & { readonly message: string },
   ) => Stream.Stream<string, FrontModelError>;
@@ -263,6 +264,7 @@ export const make = Effect.gen(function* () {
     const driver = TEXT_GENERATOR_DRIVERS[config.kind];
     return {
       destination,
+      route: "key",
       stream: (request) =>
         driver
           .stream(connection, { ...request, model })

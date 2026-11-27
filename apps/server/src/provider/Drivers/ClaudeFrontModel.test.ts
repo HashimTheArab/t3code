@@ -596,6 +596,18 @@ describe("Claude front model on a custom endpoint", () => {
     ),
   );
 
+  it("the probe flags only managed settings that move traffic beyond the endpoint it checks", () => {
+    const spawn = { ANTHROPIC_BASE_URL: "http://b.test" };
+    const reroute = (source: string, settings: unknown) =>
+      parseClaudeProbeRoute({ effective: {}, sources: [{ source, settings }] }, spawn)
+        .managedReroute;
+    assert.isTrue(reroute("policySettings", { apiKeyHelper: "/bin/key" }));
+    assert.isTrue(reroute("managed", { env: { HTTPS_PROXY: "http://proxy.test" } }));
+    // The base URL is compared with the launch's own endpoint apart from this flag.
+    assert.isFalse(reroute("managed", { env: { ANTHROPIC_BASE_URL: "http://a.test" } }));
+    assert.isFalse(reroute("project", { apiKeyHelper: "/bin/key" }));
+  });
+
   it.effect(
     "managed settings that move the route, or a key the launch never gave, refuse before any turn",
     () =>

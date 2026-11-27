@@ -49,7 +49,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import {
-  claudeSettingsReroute,
+  claudeSettingsRerouteBesidesEndpoint,
   claudeSignedOutMessage,
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
@@ -398,36 +398,32 @@ function parseClaudeEffortCapSources(
   return sources.length > 0 ? sources : undefined;
 }
 
+const decodeClaudeSettingsRoute = Schema.decodeUnknownOption(
+  Schema.Struct({
+    effective: Schema.Struct({
+      env: Schema.optional(Schema.Struct({ ANTHROPIC_BASE_URL: Schema.optional(Schema.String) })),
+    }),
+    sources: Schema.optional(
+      Schema.Array(Schema.Struct({ source: Schema.String, settings: Schema.Unknown })),
+    ),
+  }),
+);
+
 // The settings `env` overrides the spawn environment, so the spawn's URL counts only once a
 // readable reply shows no override.
 export function parseClaudeProbeRoute(
-  settings: { readonly effective?: unknown; readonly sources?: unknown } | undefined,
+  settings: unknown,
   spawnEnvironment: NodeJS.ProcessEnv,
 ): Pick<ClaudeCapabilitiesProbe, "baseUrl" | "managedReroute"> {
-  const effective = settings?.effective;
-  if (effective === null || typeof effective !== "object") return {};
-  const env = (effective as { readonly env?: unknown }).env;
-  if (env !== undefined && (env === null || typeof env !== "object")) return {};
-  const override = (env as { readonly ANTHROPIC_BASE_URL?: unknown } | undefined)
-    ?.ANTHROPIC_BASE_URL;
-  if (override !== undefined && typeof override !== "string") return {};
-  const managed = Array.isArray(settings?.sources)
-    ? settings.sources.filter(
-        (source) =>
-          source !== null &&
-          typeof source === "object" &&
-          ((source as { readonly source?: unknown }).source === "managed" ||
-            (source as { readonly source?: unknown }).source === "policySettings"),
-      )
-    : [];
+  const decoded = Option.getOrUndefined(decodeClaudeSettingsRoute(settings));
+  if (decoded === undefined) return {};
+  const override = decoded.effective.env?.ANTHROPIC_BASE_URL;
   return {
     baseUrl: (override ?? spawnEnvironment.ANTHROPIC_BASE_URL)?.trim() || null,
-    managedReroute: managed.some((source) =>
-      claudeSettingsReroute(
-        (source as { readonly settings?: unknown }).settings,
-        spawnEnvironment,
-        false,
-      ),
+    managedReroute: (decoded.sources ?? []).some(
+      ({ source, settings }) =>
+        (source === "managed" || source === "policySettings") &&
+        claudeSettingsRerouteBesidesEndpoint(settings, spawnEnvironment),
     ),
   };
 }

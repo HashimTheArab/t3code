@@ -113,25 +113,44 @@ const REROUTING_VARIABLE =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/**
- * Whether Claude settings (as `get_settings` reports them) send model traffic anywhere but what
- * `launch` holds: another key, helper, cloud, socket, proxy or endpoint. Unreadable settings do.
- * `routes: false` skips the base URL and tokens, for a caller that checks them itself.
- */
-export function claudeSettingsReroute(
+const reroutes = (
   settings: unknown,
   launch: Readonly<Record<string, string | undefined>>,
-  routes = true,
-): boolean {
+  checked: (name: string) => boolean,
+) => {
   if (!isRecord(settings)) return true;
   if (settings.apiKeyHelper !== undefined) return true;
   if (settings.env === undefined) return false;
   if (!isRecord(settings.env)) return true;
-  return Object.entries(settings.env).some(([name, value]) => {
-    if (LAUNCH_ROUTE_VARIABLES.has(name)) return routes && value !== launch[name];
-    return REROUTING_VARIABLE.test(name) && value !== launch[name];
-  });
-}
+  return Object.entries(settings.env).some(
+    ([name, value]) => checked(name) && value !== launch[name],
+  );
+};
+
+/**
+ * Whether Claude settings (as `get_settings` reports them) send model traffic anywhere but what
+ * `launch` holds: another key, helper, cloud, socket, proxy or endpoint. Unreadable settings do.
+ */
+export const claudeSettingsReroute = (
+  settings: unknown,
+  launch: Readonly<Record<string, string | undefined>>,
+) =>
+  reroutes(
+    settings,
+    launch,
+    (name) => LAUNCH_ROUTE_VARIABLES.has(name) || REROUTING_VARIABLE.test(name),
+  );
+
+/** `claudeSettingsReroute` without the base URL and tokens, for a caller that checks them itself. */
+export const claudeSettingsRerouteBesidesEndpoint = (
+  settings: unknown,
+  launch: Readonly<Record<string, string | undefined>>,
+) =>
+  reroutes(
+    settings,
+    launch,
+    (name) => !LAUNCH_ROUTE_VARIABLES.has(name) && REROUTING_VARIABLE.test(name),
+  );
 
 // A worktree's .git file points at <main>/.git/worktrees/<name>, whose commondir leads back to
 // <main>/.git. A bare repository has no main checkout, so its worktree keeps its own file.

@@ -1,5 +1,4 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { FrontModelReason } from "@t3tools/client-runtime/voice-conversation";
 import type {
   EnvironmentId,
   FrontModelEligibility,
@@ -119,7 +118,10 @@ export function frontModelRuntimes(input: {
 }
 
 /** Why a front model cannot run, in words for Settings and the conversation strip. */
-export function frontModelReasonText(reason: FrontModelReason | null, resolve: MessageResolver) {
+export function frontModelReasonText(
+  reason: FrontModelUnavailable | null,
+  resolve: MessageResolver,
+) {
   switch (reason) {
     case "usage-limit":
       return resolve(
@@ -173,14 +175,12 @@ export function frontModelReasonText(reason: FrontModelReason | null, resolve: M
           "The voice reply model now sends to another host. Retry to start a new voice conversation there.",
         ),
       );
-    case "engine-unavailable":
-      return resolve(msg("This server needs an update for voice replies."));
     case null:
       return resolve(msg("Voice replies stopped working."));
   }
 }
 
-// Asked again whenever an instance's check or the generators change, since either moves rows.
+// Asked again whenever the providers snapshot or the generators change, since either moves rows.
 const frontModelsAtom = Atom.family((key: string) => {
   const [environmentId] = JSON.parse(key) as [EnvironmentId, ...unknown[]];
   return Atom.make((get) =>
@@ -203,19 +203,7 @@ export function useFrontModelEligibility(input: {
   const key =
     input.environmentId === null || !input.supported
       ? null
-      : JSON.stringify([
-          input.environmentId,
-          input.providers.map(({ instanceId, checkedAt, enabled, auth, version }) => [
-            instanceId,
-            checkedAt,
-            enabled,
-            auth.status,
-            auth.type ?? null,
-            auth.endpoint ?? null,
-            version,
-          ]),
-          input.textGenerators,
-        ]);
+      : JSON.stringify([input.environmentId, input.providers, input.textGenerators]);
   const result = useAtomValue(key === null ? NO_ROWS : frontModelsAtom(key));
   return AsyncResult.getOrElse(result, () => null);
 }

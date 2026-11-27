@@ -85,12 +85,7 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   trackRpcRequestSent: () => {},
 }));
 
-const VOICE = {
-  voiceTranscription: true,
-  spokenMessages: true,
-  voiceSessions: true,
-  voiceFrontModels: true,
-};
+const VOICE = { voiceTranscription: true, spokenMessages: true, voiceSessions: true };
 const voice = () => devVoiceConversation();
 const spokenSends = () =>
   dispatchedCommands().filter(
@@ -1053,11 +1048,11 @@ it("a chosen front model opens one session per conversation and closes it at End
   expect(sessions.sessions).toHaveLength(1);
 });
 
-it("a saved front model on a server that cannot keep it on one host talks in direct relay", async () => {
+it("a saved front model on a server without voice sessions talks in direct relay", async () => {
   using sessions = fakeVoiceSessions();
   await using app = await openApp(
     THREADS.front,
-    { ...CONSENTED, capabilities: { voiceFrontModels: false } },
+    { ...CONSENTED, capabilities: { voiceSessions: false } },
     frontModelOn,
   );
   await startListening(app.devices);
@@ -1086,29 +1081,6 @@ it("after a reconnect, Resume opens the front model's session on the new connect
   expect(sessions.sessions).toHaveLength(2);
   transcribe(await speak(app.devices), "after the reconnect");
   await vi.waitFor(() => expect(sessions.types()).toContain("utterance"));
-});
-
-it("after a reconnect to a server that cannot keep the conversation on one host, Resume sends nothing and says why", async () => {
-  using sessions = fakeVoiceSessions();
-  await using app = await openApp(THREADS.frontReconnect, CONSENTED, frontModelOn);
-  await startListening(app.devices);
-  await vi.waitFor(() => expect(voice()?.state?.frontModel?.link).toBe("ready"));
-
-  await dropSession({ voiceFrontModels: false });
-  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
-  await vi.waitFor(() => expect(threadStatus(THREADS.frontReconnect.id)).toBe("live"));
-  voice()!.resume();
-  await vi.waitFor(() =>
-    expect(voice()?.state?.frontModel).toMatchObject({
-      mode: "failed",
-      reason: "engine-unavailable",
-    }),
-  );
-  await expect
-    .element(page.getByText("This server needs an update for voice replies."))
-    .toBeVisible();
-  await expect.element(page.getByRole("button", { name: "Switch to direct relay" })).toBeVisible();
-  expect(sessions.sessions).toHaveLength(1);
 });
 
 it("a start the server refuses shows its specific reason", async () => {
