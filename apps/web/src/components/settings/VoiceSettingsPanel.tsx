@@ -1714,7 +1714,9 @@ function FrontModelRow(props: {
   const choose = (key: string) => {
     if (environmentId === null) return;
     const runtime = runtimes.find((candidate) => candidate.key === key);
-    const { [environmentId]: _previous, ...others } = settings.voiceFrontModels;
+    const others = Object.fromEntries(
+      Object.entries(settings.voiceFrontModels).filter(([id]) => id !== environmentId),
+    );
     void updateClientSettings({
       voiceFrontModels:
         runtime === undefined ? others : { ...others, [environmentId]: runtime.selection },
