@@ -75,6 +75,7 @@ interface Upstream {
   readonly closed: Promise<void>;
   readonly say: (message: Record<string, unknown>) => void;
   readonly audio: (bytes: number[], final?: boolean) => void;
+  readonly timeOut: () => void; // ElevenLabs closing a socket that got no text for 20 s
 }
 const fakeVendor = Effect.gen(function* () {
   const dials: NodeHttp.IncomingMessage[] = [];
@@ -116,6 +117,7 @@ const fakeVendor = Effect.gen(function* () {
                 ...(final ? { is_final_audio_for_turn: true } : {}),
               }),
             ),
+          timeOut: () => ws.close(1008, "Input timeout exceeded"),
         });
       });
     });
@@ -343,28 +345,29 @@ it.effect(
     }).pipe(Effect.provide(layer())),
 );
 
-it.effect(
-  "between segments the idle deadline runs from the last text sent, not the last audio",
-  () =>
-    Effect.gen(function* () {
-      const vendor = yield* fakeVendor;
-      const client = yield* open(yield* service(vendor));
-      yield* client.send({ type: "start", voiceId: VOICE });
-      yield* client.send({ type: "segment", text: "A long answer." });
-      const upstream = yield* Queue.take(vendor.connections);
-      yield* client.next;
-      for (let index = 0; index < 3; index++) yield* upstream.received.take;
-      upstream.audio([1]);
-      expect(yield* client.next).toEqual({ binary: [1] });
-      yield* TestClock.adjust("10 seconds");
-      upstream.audio([2], true);
-      expect(yield* client.next).toEqual({ binary: [2] });
-      expect(yield* client.next).toEqual({ type: "segment-end" });
-      // ElevenLabs drops the socket 20 s after the text; the relay closes cleanly before that.
-      yield* TestClock.adjust("5 seconds");
-      expect(yield* client.next).toEqual({ close: 1000 });
-      yield* wait(upstream.closed);
-    }).pipe(Effect.provide(layer())),
+it.effect("between segments the relay closes cleanly before ElevenLabs' 20 s without text", () =>
+  Effect.gen(function* () {
+    const vendor = yield* fakeVendor;
+    const client = yield* open(yield* service(vendor));
+    yield* client.send({ type: "start", voiceId: VOICE });
+    yield* client.send({ type: "segment", text: "A long answer." });
+    const upstream = yield* Queue.take(vendor.connections);
+    yield* client.next;
+    for (let index = 0; index < 3; index++) yield* upstream.received.take;
+    // Text at t=0, its audio until t=10, ElevenLabs' timeout at t=20, the next segment at t=22.
+    upstream.audio([1]);
+    expect(yield* client.next).toEqual({ binary: [1] });
+    yield* TestClock.adjust("10 seconds");
+    upstream.audio([2], true);
+    expect(yield* client.next).toEqual({ binary: [2] });
+    expect(yield* client.next).toEqual({ type: "segment-end" });
+    yield* TestClock.adjust("10 seconds");
+    upstream.timeOut();
+    yield* wait(upstream.closed);
+    yield* TestClock.adjust("2 seconds");
+    yield* client.send({ type: "segment", text: "Next." });
+    expect(yield* client.next).toEqual({ close: 1000 });
+  }).pipe(Effect.provide(layer())),
 );
 
 it.effect.each([
