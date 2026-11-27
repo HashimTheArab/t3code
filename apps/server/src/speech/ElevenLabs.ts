@@ -35,8 +35,8 @@ import { executeVendorRequest, resolveCloudKey } from "./CloudSpeech.ts";
 
 const DIALOGUE_PATH =
   "/v1/text-to-dialogue/stream-input?model_id=eleven_v4_turbo&output_format=mp3_44100_128";
-// Under ElevenLabs' 20 s, so the upstream socket never needs a keep-alive; a segment that long
-// without activity has stalled.
+// Under ElevenLabs' 20 s without text, so the upstream socket never needs a keep-alive; a
+// segment that long without activity has stalled.
 const IDLE_MS = 15_000;
 const VOICE_PAGES = 10;
 const USAGE_FILE = "elevenlabs-usage.json";
@@ -201,6 +201,15 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
   });
   const usage = ledgerLock.withPermits(1)(thisMonth).pipe(Effect.withSpan("ElevenLabs.usage"));
   const cap = current.pipe(Effect.map((value) => value.elevenLabsMonthlyCharacterCap));
+  const store = (stored: ElevenLabsUsage) =>
+    writeFileStringAtomically({
+      filePath: usagePath,
+      contents: `${encodePersistedUsage({ version: 1, ...stored })}\n`,
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.catch(() => fail("usage-unavailable")),
+    );
   /** Durably counts `characters` against this month's cap before any of them is sent. */
   const debit = (characters: number) =>
     ledgerLock.withPermits(1)(
@@ -208,17 +217,24 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
         const used = yield* thisMonth;
         const total = used.characters + characters;
         if (total > (yield* cap)) return yield* fail("cap-reached");
-        yield* writeFileStringAtomically({
-          filePath: usagePath,
-          contents: `${encodePersistedUsage({ version: 1, month: used.month, characters: total })}\n`,
-        }).pipe(
-          Effect.provideService(FileSystem.FileSystem, fs),
-          Effect.provideService(Path.Path, path),
-          Effect.catch(() => fail("usage-unavailable")),
-        );
-        return total;
+        yield* store({ month: used.month, characters: total });
+        return { month: used.month, characters, total };
       }),
     );
+  // A failed refund keeps the charge: the cap errs towards spending less.
+  const refund = (debited: { readonly month: string; readonly characters: number }) =>
+    ledgerLock
+      .withPermits(1)(
+        Effect.gen(function* () {
+          const used = yield* thisMonth;
+          if (used.month !== debited.month) return;
+          yield* store({
+            month: used.month,
+            characters: Math.max(0, used.characters - debited.characters),
+          });
+        }),
+      )
+      .pipe(Effect.ignore);
 
   const voices = Effect.gen(function* () {
     const held = yield* credential(true);
@@ -265,8 +281,10 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
     const work = yield* Scope.fork(yield* Scope.Scope);
     const outcome = yield* Deferred.make<Ending>();
     const end = (ending: Ending) => Deferred.succeed(outcome, ending).pipe(Effect.asVoid);
-    // Any frame from either side, or audio the client took, is activity.
+    // Mid-segment, any frame from either side or audio the client took is activity. Between
+    // segments the deadline runs from the last text sent, as ElevenLabs' own timeout does.
     let lastActivity = yield* Clock.currentTimeMillis;
+    let lastInput = lastActivity;
     const touch = Effect.map(Clock.currentTimeMillis, (now) => {
       lastActivity = now;
     });
@@ -298,6 +316,8 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
           if (message.is_final_audio_for_turn && inFlight) {
             inFlight = false;
             yield* send({ type: "segment-end" });
+            // The watchdog may be asleep on a later, mid-segment deadline.
+            if ((yield* Clock.currentTimeMillis) - lastInput >= IDLE_MS) return yield* end("idle");
           }
           // Nothing asks ElevenLabs to finish, so a final frame means it ended the stream itself.
           if (message.is_final) return yield* fail("network");
@@ -341,21 +361,28 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
       if (!voiceId) return yield* end("invalid");
       if (held) yield* verify(held);
       else held = yield* credential(true);
-      const total = yield* debit(Array.from(text).length);
-      // The key or the cap may have changed while the count was written.
-      yield* verify(held);
-      if (total > (yield* cap)) return yield* fail("cap-reached");
-      if (!upstream) {
-        const opened = yield* dial(held.key);
-        yield* verify(held);
+      const debited = yield* debit(Array.from(text).length);
+      const key = held;
+      // The key or the cap may have changed while the count was written or the socket opened.
+      const admit = Effect.gen(function* () {
+        yield* verify(key);
+        if (debited.total > (yield* cap)) return yield* fail("cap-reached");
+      });
+      const target = yield* Effect.gen(function* () {
+        yield* admit;
+        if (upstream) return upstream;
+        const opened = yield* dial(key.key);
+        yield* admit;
         yield* opened.write(encodeJson({ voices: [voiceId] }));
         upstream = opened;
         yield* send({ type: "ready" });
-      }
+        return opened;
+      }).pipe(Effect.onError(() => refund(debited)));
+      yield* target.write(encodeJson({ inputs: [{ text, voice_id: voiceId, new_turn: true }] }));
       yield* touch;
-      yield* upstream.write(encodeJson({ inputs: [{ text, voice_id: voiceId, new_turn: true }] }));
+      lastInput = lastActivity;
       // Without a flush ElevenLabs holds a short clause until about 40 characters arrive.
-      yield* upstream.write(encodeJson({ flush: true }));
+      yield* target.write(encodeJson({ flush: true }));
     });
 
     const receive = Effect.fnUntraced(function* () {
@@ -383,12 +410,15 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
       }
     });
 
-    // Activity only moves the deadline later, so the watchdog just sleeps until it.
+    // Deadlines only move later, so the watchdog just sleeps until the nearer one.
     const watch = Effect.gen(function* () {
       while (true) {
-        const quiet = (yield* Clock.currentTimeMillis) - lastActivity;
-        if (quiet >= IDLE_MS) return yield* end(inFlight ? "stalled" : "idle");
-        yield* Effect.sleep(Duration.millis(IDLE_MS - quiet));
+        const now = yield* Clock.currentTimeMillis;
+        const sinceInput = now - lastInput;
+        if (!inFlight && sinceInput >= IDLE_MS) return yield* end("idle");
+        if (inFlight && now - lastActivity >= IDLE_MS) return yield* end("stalled");
+        const from = inFlight && sinceInput >= IDLE_MS ? lastActivity : lastInput;
+        yield* Effect.sleep(Duration.millis(from + IDLE_MS - now));
       }
     });
 

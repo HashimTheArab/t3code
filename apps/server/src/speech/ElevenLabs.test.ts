@@ -316,30 +316,55 @@ it.effect.each([
   }).pipe(Effect.provide(layer())),
 );
 
-it.effect("idles out 15 s after the last segment ends, but not while one is being spoken", () =>
-  Effect.gen(function* () {
-    const vendor = yield* fakeVendor;
-    const client = yield* open(yield* service(vendor));
-    yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", text: "A long answer." });
-    const upstream = yield* Queue.take(vendor.connections);
-    yield* client.next;
-    yield* upstream.received.take;
-    yield* upstream.received.take;
-    yield* upstream.received.take;
-    // Audio keeps flowing for 27 s, past the idle limit, never 15 s apart.
-    for (const byte of [1, 2, 3]) {
-      upstream.audio([byte]);
-      expect(yield* client.next).toEqual({ binary: [byte] });
-      yield* TestClock.adjust("9 seconds");
-    }
-    upstream.audio([4], true);
-    expect(yield* client.next).toEqual({ binary: [4] });
-    expect(yield* client.next).toEqual({ type: "segment-end" });
-    yield* TestClock.adjust("15 seconds");
-    expect(yield* client.next).toEqual({ close: 1000 });
-    yield* wait(upstream.closed);
-  }).pipe(Effect.provide(layer())),
+it.effect(
+  "keeps a segment open while audio flows, then idles out once 15 s have passed since its text",
+  () =>
+    Effect.gen(function* () {
+      const vendor = yield* fakeVendor;
+      const client = yield* open(yield* service(vendor));
+      yield* client.send({ type: "start", voiceId: VOICE });
+      yield* client.send({ type: "segment", text: "A long answer." });
+      const upstream = yield* Queue.take(vendor.connections);
+      yield* client.next;
+      yield* upstream.received.take;
+      yield* upstream.received.take;
+      yield* upstream.received.take;
+      // Audio keeps flowing for 27 s, past the idle limit, never 15 s apart.
+      for (const byte of [1, 2, 3]) {
+        upstream.audio([byte]);
+        expect(yield* client.next).toEqual({ binary: [byte] });
+        yield* TestClock.adjust("9 seconds");
+      }
+      upstream.audio([4], true);
+      expect(yield* client.next).toEqual({ binary: [4] });
+      expect(yield* client.next).toEqual({ type: "segment-end" });
+      expect(yield* client.next).toEqual({ close: 1000 });
+      yield* wait(upstream.closed);
+    }).pipe(Effect.provide(layer())),
+);
+
+it.effect(
+  "between segments the idle deadline runs from the last text sent, not the last audio",
+  () =>
+    Effect.gen(function* () {
+      const vendor = yield* fakeVendor;
+      const client = yield* open(yield* service(vendor));
+      yield* client.send({ type: "start", voiceId: VOICE });
+      yield* client.send({ type: "segment", text: "A long answer." });
+      const upstream = yield* Queue.take(vendor.connections);
+      yield* client.next;
+      for (let index = 0; index < 3; index++) yield* upstream.received.take;
+      upstream.audio([1]);
+      expect(yield* client.next).toEqual({ binary: [1] });
+      yield* TestClock.adjust("10 seconds");
+      upstream.audio([2], true);
+      expect(yield* client.next).toEqual({ binary: [2] });
+      expect(yield* client.next).toEqual({ type: "segment-end" });
+      // ElevenLabs drops the socket 20 s after the text; the relay closes cleanly before that.
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* client.next).toEqual({ close: 1000 });
+      yield* wait(upstream.closed);
+    }).pipe(Effect.provide(layer())),
 );
 
 it.effect.each([
@@ -380,11 +405,14 @@ it.effect.each([
   Effect.gen(function* () {
     const vendor = yield* fakeVendor;
     vendor.handshake = async () => ({ status, body });
-    const client = yield* open(yield* service(vendor));
+    const relay = yield* service(vendor);
+    const client = yield* open(relay);
     yield* client.send({ type: "start", voiceId: VOICE });
     yield* client.send({ type: "segment", text: "Hi." });
     expect(yield* client.next).toEqual(errorOf(reason));
     expect(yield* client.next).toEqual({ close: 1008 });
+    // No text reached ElevenLabs, so the segment's characters are not spent.
+    expect((yield* relay.usage).characters).toBe(0);
   }).pipe(Effect.provide(layer())),
 );
 
@@ -656,6 +684,7 @@ it.effect.each([
     change: { cloudSpeechCredentials: { elevenlabs: "" } },
     reason: "missing-key",
   },
+  { name: "cap lowered", change: { elevenLabsMonthlyCharacterCap: 2 }, reason: "cap-reached" },
 ] as const)("a $name during the handshake closes it before any text", ({ change, reason }) =>
   Effect.gen(function* () {
     const vendor = yield* fakeVendor;
@@ -666,7 +695,8 @@ it.effect.each([
       await release.promise;
       return undefined;
     };
-    const client = yield* open(yield* service(vendor));
+    const relay = yield* service(vendor);
+    const client = yield* open(relay);
     yield* client.send({ type: "start", voiceId: VOICE });
     yield* client.send({ type: "segment", text: "Hello." });
     yield* wait(dialed.promise);
@@ -676,6 +706,7 @@ it.effect.each([
     expect(yield* client.next).toEqual(errorOf(reason));
     yield* wait(upstream.closed);
     expect(yield* Effect.sync(upstream.received.size)).toBe(0);
+    expect((yield* relay.usage).characters).toBe(0);
   }).pipe(Effect.provide(layer())),
 );
 
