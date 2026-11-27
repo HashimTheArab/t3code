@@ -18,10 +18,14 @@ import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSetti
 import { getRouter } from "~/router";
 import { chooseAudioDestination } from "~/speech/voiceConsent";
 import { rereadTextGeneratorModels } from "~/textGenerators";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { environmentCatalog } from "~/connection/catalog";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import {
   answerRpc,
   CLAUDE_PROVIDER,
   CODEX_PROVIDER,
+  dropSession,
   ENVIRONMENT_ID,
   installFakeEnvironment,
   threadWithHistory,
@@ -158,6 +162,9 @@ it("shows the pipeline in four rows, where each runs, and what leaves as the fro
   await vi.waitFor(() =>
     expect(settings.patches).toEqual([{ voiceFrontModelConsent: { "https://chatgpt.com": true } }]),
   );
+
+  // ElevenLabs is offered only by a server that relays it.
+  await expect.element(page.getByRole("heading", { name: "ElevenLabs" })).not.toBeInTheDocument();
 
   // The engine offers Built-in and names GPT-Live as coming later.
   await page.getByRole("combobox", { name: "Voice engine" }).click();
@@ -329,4 +336,138 @@ it("asks the server again when a generator is refreshed, though its redacted set
   await expect
     .element(page.getByRole("option", { name: /Work key · gpt-4o-mini \(API key\)/ }))
     .not.toHaveAttribute("aria-disabled", "true");
+});
+
+// The environment's ElevenLabs routes; the key it saves is never read back.
+function elevenLabsRoutes() {
+  const state = {
+    saved: false,
+    keyWrites: [] as unknown[],
+    voicesFail: true,
+    usageFails: true,
+  };
+  const refused = (reason: string) =>
+    Response.json({ _tag: "ElevenLabsError", reason }, { status: 422 });
+  const served = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const { pathname } = new URL(request.url);
+    if (pathname === "/api/voice/cloud/keys") {
+      return Response.json({
+        openai: false,
+        xai: false,
+        openrouter: false,
+        elevenlabs: state.saved,
+      });
+    }
+    if (pathname === "/api/voice/cloud/elevenlabs/key") {
+      const body = (await request.json()) as { readonly key: unknown };
+      state.keyWrites.push(body);
+      state.saved = body.key !== null;
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === "/api/voice/cloud/elevenlabs/voices") {
+      if (state.voicesFail) return refused("rejected-key");
+      return Response.json({
+        voices: [
+          { id: "voice1", name: "Rachel" },
+          { id: "voice2", name: "Adam", language: "en" },
+        ],
+      });
+    }
+    if (pathname === "/api/voice/cloud/elevenlabs/usage") {
+      if (state.usageFails) return refused("usage-unavailable");
+      return Response.json({ month: "2026-11", characters: 1234 });
+    }
+    return served(input, init);
+  };
+  return Object.assign(state, {
+    [Symbol.dispose]: () => {
+      globalThis.fetch = served;
+    },
+  });
+}
+
+it("ElevenLabs: a key saved and removed without echo, a voice chosen apart from the reply voice, and the cap and usage", async () => {
+  await using settings = await openVoiceSettings({}, {}, { elevenLabsVoice: true });
+  using routes = elevenLabsRoutes();
+  const row = () => page.getByRole("heading", { name: "ElevenLabs" });
+  await expect.element(row()).toBeVisible();
+  await page.getByRole("button", { name: "Set up…" }).click();
+  const dialog = page.getByRole("dialog", { name: "ElevenLabs voice on Render scenarios" });
+  await expect
+    .element(dialog.getByText(/sends the text of replies read aloud to ElevenLabs/))
+    .toBeVisible();
+  // Usage that cannot be read is never shown as zero.
+  await expect
+    .element(
+      dialog.getByText(
+        "Usage unavailable: Render scenarios cannot read its ElevenLabs usage, so it sends nothing to ElevenLabs.",
+      ),
+    )
+    .toBeVisible();
+  routes.usageFails = false;
+  await dialog.getByRole("button", { name: "Refresh" }).click();
+  await expect
+    .element(dialog.getByText("1,234 of 100,000 characters used this month"))
+    .toBeVisible();
+
+  const key = dialog.getByLabelText("ElevenLabs API key");
+  await key.fill("sk_live_secret_value");
+  await dialog.getByRole("button", { name: "Save key" }).click();
+  await vi.waitFor(() => expect(routes.keyWrites).toEqual([{ key: "sk_live_secret_value" }]));
+  await expect.element(key).toHaveValue("");
+  await expect
+    .element(key)
+    .toHaveAttribute("placeholder", "Stored secret, enter a new value to replace");
+  expect(document.body.innerHTML).not.toContain("sk_live_secret_value");
+
+  await expect
+    .element(dialog.getByText("ElevenLabs refused the API key on Render scenarios."))
+    .toBeVisible();
+  routes.voicesFail = false;
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  await dialog.getByRole("combobox", { name: "ElevenLabs voice" }).click();
+  await page.getByRole("option", { name: /Adam/ }).click();
+  await dialog.getByRole("button", { name: "Use ElevenLabs" }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+  expect(getClientSettings().voiceElevenLabs).toEqual({
+    [ENVIRONMENT_ID]: { voiceId: "voice2", name: "Adam" },
+  });
+  expect(getClientSettings().voiceConversationVoice).toBe(
+    DEFAULT_CLIENT_SETTINGS.voiceConversationVoice,
+  );
+  await expect.element(page.getByText("Adam on Render scenarios")).toBeVisible();
+  // The Voice row's own Test voice speaks through ElevenLabs, and says what it costs first.
+  await expect.element(page.getByText("Test voice uses 31 ElevenLabs characters.")).toBeVisible();
+  await expect
+    .element(
+      leaves().getByText("The text read aloud from replies, from Render scenarios to ElevenLabs."),
+    )
+    .toBeVisible();
+
+  await page.getByRole("button", { name: "Manage…" }).click();
+  const cap = dialog.getByLabelText("Monthly character cap");
+  await cap.fill("5000");
+  await dialog.getByLabelText("ElevenLabs API key").click(); // blur commits the cap
+  await vi.waitFor(() =>
+    expect(settings.patches).toEqual([{ elevenLabsMonthlyCharacterCap: 5000 }]),
+  );
+  await dialog.getByRole("button", { name: "Remove key…" }).click();
+  await page
+    .getByRole("dialog", { name: "Remove the ElevenLabs key?" })
+    .getByRole("button", { name: "Remove key" })
+    .click();
+  await vi.waitFor(() => expect(routes.keyWrites.at(-1)).toEqual({ key: null }));
+
+  // While its environment is disconnected the dialog writes nothing and says why.
+  await dropSession();
+  await expect
+    .element(
+      dialog.getByText("Connect to Render scenarios with voice access to change ElevenLabs."),
+    )
+    .toBeVisible();
+  await expect.element(dialog.getByLabelText("Monthly character cap")).not.toBeInTheDocument();
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
+  await expect.element(dialog.getByLabelText("Monthly character cap")).toBeVisible();
 });

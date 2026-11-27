@@ -108,6 +108,7 @@ describe("searchSettings", () => {
       ["speech to text", "voice-conversation-transcription"],
       ["gpt-live", "voice-engine"],
       ["what leaves this machine", "voice-conversation-summary"],
+      ["elevenlabs", "voice-elevenlabs"],
     ] as const) {
       expect(searchSettings(query)[0], query).toMatchObject({ id, to: "/settings/voice" });
     }
