@@ -76,6 +76,7 @@ import {
   createDeviceSpeechOutput,
   loadCaptionsOnlyNotice,
 } from "./deviceSpeech";
+import { elevenLabsFallbackReason, elevenLabsSpeechOutput } from "./elevenLabsVoice";
 import {
   phonon,
   phononFallbackReason,
@@ -448,17 +449,36 @@ function openSession(input: SessionInput) {
     getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY;
   let wasCaptionsOnly = captionsOnly();
 
-  // One notice slot: why Phonon is not speaking, why the device voice cannot either, and which
-  // global shortcuts the system refused.
-  const notices: { phonon: string | null; captions: string | null; shortcuts: string | null } = {
-    phonon: null,
-    captions: null,
-    shortcuts: null,
+  // ElevenLabs speaks replies on top of the device chain while this device's choice stands.
+  const elevenLabsChoice = getClientSettings().voiceElevenLabs[ref.environmentId] ?? null;
+  const elevenLabsAllowed = () =>
+    getClientSettings().voiceElevenLabs[ref.environmentId] !== undefined;
+  const relays =
+    readEnvironment(ref.environmentId)?.serverConfig?.environment.capabilities.elevenLabsVoice ===
+    true;
+  let elevenLabsSpeaks = elevenLabsChoice !== null && relays;
+
+  // One notice slot: why ElevenLabs or Phonon is not speaking, why the device voice cannot
+  // either, and which global shortcuts the system refused. The fallbacks' own notices wait
+  // until ElevenLabs stops speaking.
+  const notices: {
+    elevenLabs: string | null;
+    phonon: string | null;
+    captions: string | null;
+    shortcuts: string | null;
+  } = { elevenLabs: null, phonon: null, captions: null, shortcuts: null };
+  const showNotice = () => {
+    const next =
+      local !== null && !phononFailed && phononSpeaks(agentVoice())
+        ? m(msg("Replies use Phonon."))
+        : m(msg("Replies use a device voice."));
+    const elevenLabs =
+      notices.elevenLabs === null || phononFailed
+        ? notices.elevenLabs
+        : `${notices.elevenLabs} ${next}`;
+    const fallbacks = elevenLabsSpeaks ? [] : [notices.phonon, notices.captions];
+    input.onNotice([elevenLabs, ...fallbacks, notices.shortcuts].filter(Boolean).join(" ") || null);
   };
-  const showNotice = () =>
-    input.onNotice(
-      [notices.phonon, notices.captions, notices.shortcuts].filter(Boolean).join(" ") || null,
-    );
   const loadDeviceNotice = () => {
     if (captionsOnly()) return; // the user's choice, shown by the strip's Voice off
     void loadCaptionsOnlyNotice(agentVoice(), abort.signal).then(
@@ -503,10 +523,38 @@ function openSession(input: SessionInput) {
       onFirstAudio: firstAudio,
     });
   }
+  const stopElevenLabs = (reason: string | null) => {
+    elevenLabsSpeaks = false;
+    notices.elevenLabs = reason;
+    showNotice();
+  };
+  if (elevenLabsChoice !== null && !relays) {
+    stopElevenLabs(
+      m(
+        msg("{environment} cannot relay ElevenLabs speech. Update it to use ElevenLabs.", {
+          environment: readEnvironment(ref.environmentId)?.label ?? "",
+        }),
+      ),
+    );
+  } else if (elevenLabsChoice !== null) {
+    output = elevenLabsSpeechOutput({
+      environmentId: ref.environmentId,
+      choice: elevenLabsChoice,
+      device: output,
+      allowed: elevenLabsAllowed,
+      onFallback: (error) => stopElevenLabs(elevenLabsFallbackReason(error, ref.environmentId)),
+      onFirstAudio: firstAudio,
+    });
+  }
 
   const unsubscribers = [
     // Choosing or leaving Captions only in Settings applies to the open conversation.
     subscribeClientSettings(() => {
+      // Stop using ElevenLabs revokes it at once: its socket closes and a pending segment falls back.
+      if (elevenLabsSpeaks && !elevenLabsAllowed()) {
+        output.close?.();
+        stopElevenLabs(null);
+      }
       // A live switch away from English or the Automatic voice sends replies to the device voice.
       if (local !== null && !phononFailed) {
         const english = phononSpeaks(agentVoice());

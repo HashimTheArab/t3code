@@ -25,9 +25,11 @@ function toBuffer(audio: AudioContext, pcm: Int16Array) {
 /**
  * Returns the page's player for rendered speech. It plays on the context the start gesture primed,
  * the default output inside Chromium's echo reference, so speech can be talked over.
+ * `onFirstAudio` runs as each segment's audio starts.
  */
 export function createPcmPlayer(
   context: () => AudioContext | undefined = notificationAudioContext,
+  onFirstAudio?: () => void,
 ): PcmPlayer {
   // The segment playing, or the last one; stopping a settled segment does nothing.
   let segment: (Pick<PcmPlayer, "playedMs" | "heard"> & { stop(reason: unknown): void }) | null =
@@ -121,6 +123,7 @@ export function createPcmPlayer(
           length += buffer.duration;
           if (started) return;
           started = true;
+          onFirstAudio?.();
           onStart?.((at - now + (audio.outputLatency || 0)) * 1000);
         };
 
