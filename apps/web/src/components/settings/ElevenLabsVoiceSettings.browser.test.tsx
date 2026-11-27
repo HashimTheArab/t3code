@@ -70,7 +70,7 @@ it("a key save and voice list still pending when the scope moves to another envi
     .mocked(usePreparedConnection)
     .mockImplementation((id) => (id === null ? Option.none() : PREPARED.get(id)!) as never);
 
-  await using screen = await render(<ElevenLabsRow environmentIds={[A]} />);
+  await using screen = await render(<ElevenLabsRow environmentId={A} several={false} />);
   await page.getByRole("button", { name: "Set up…" }).click();
   const studio = page.getByRole("dialog", { name: "ElevenLabs voice on Studio" });
   await studio.getByLabelText("ElevenLabs API key").fill("sk_studio_key");
@@ -79,7 +79,7 @@ it("a key save and voice list still pending when the scope moves to another envi
   await expect.element(studio.getByText("Loading voices…")).toBeVisible();
   await studio.getByRole("button", { name: "Cancel" }).click();
 
-  await screen.rerender(<ElevenLabsRow environmentIds={[B]} />);
+  await screen.rerender(<ElevenLabsRow environmentId={B} several={false} />);
   await page.getByRole("button", { name: "Set up…" }).click();
   const laptop = page.getByRole("dialog", { name: "ElevenLabs voice on Laptop" });
   studioVoices.resolve(Response.json({ voices: [{ id: "adam", name: "Adam" }] }));
@@ -92,8 +92,49 @@ it("a key save and voice list still pending when the scope moves to another envi
   await laptop.getByRole("button", { name: "Cancel" }).click();
 
   // More than one environment in scope asks for one before anything can be set up.
-  await screen.rerender(<ElevenLabsRow environmentIds={[A, B]} />);
+  await screen.rerender(<ElevenLabsRow environmentId={null} several />);
   await expect
     .element(page.getByText("Choose one environment above to set up ElevenLabs."))
     .toBeVisible();
+});
+
+it("replacing a saved key hides the old account's voices until the new key's list arrives", async () => {
+  const replaced = Promise.withResolvers<Response>();
+  let keyWrites = 0;
+  using _fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const request = new Request(input, init);
+    const { pathname } = new URL(request.url);
+    if (pathname === "/api/voice/cloud/keys")
+      return Response.json({ openai: false, xai: false, elevenlabs: true });
+    if (pathname === "/api/voice/cloud/elevenlabs/usage")
+      return Response.json({ month: "2026-11", characters: 0 });
+    if (pathname === "/api/voice/cloud/elevenlabs/voices")
+      return keyWrites === 0
+        ? Response.json({ voices: [{ id: "bella", name: "Bella" }] })
+        : replaced.promise;
+    if (pathname === "/api/voice/cloud/elevenlabs/key") {
+      keyWrites += 1;
+      return new Response(null, { status: 204 });
+    }
+    return new Response(null, { status: 404 });
+  });
+  using _scope = vi.mocked(useEnvironmentScope).mockReturnValue(true);
+  using _prepared = vi
+    .mocked(usePreparedConnection)
+    .mockImplementation((id) => (id === null ? Option.none() : PREPARED.get(id)!) as never);
+
+  await using _screen = await render(<ElevenLabsRow environmentId={A} several={false} />);
+  await page.getByRole("button", { name: "Set up…" }).click();
+  const dialog = page.getByRole("dialog", { name: "ElevenLabs voice on Studio" });
+  await dialog.getByRole("combobox", { name: "ElevenLabs voice" }).click();
+  await expect.element(page.getByRole("option", { name: "Bella" })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+
+  await dialog.getByLabelText("ElevenLabs API key").fill("sk_other_account");
+  await dialog.getByRole("button", { name: "Save key" }).click();
+  await expect.element(dialog.getByText("Loading voices…")).toBeVisible();
+  replaced.resolve(Response.json({ voices: [{ id: "adam", name: "Adam" }] }));
+  await dialog.getByRole("combobox", { name: "ElevenLabs voice" }).click();
+  await expect.element(page.getByRole("option", { name: "Adam" })).toBeVisible();
+  await expect.element(page.getByRole("option", { name: "Bella" })).not.toBeInTheDocument();
 });

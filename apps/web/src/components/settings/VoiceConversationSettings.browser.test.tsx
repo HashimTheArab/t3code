@@ -453,6 +453,19 @@ it("ElevenLabs: a key saved and removed without echo, a voice chosen apart from 
   await vi.waitFor(() =>
     expect(settings.patches).toEqual([{ elevenLabsMonthlyCharacterCap: 5000 }]),
   );
+  // An emptied field is not a cap of zero: it saves nothing and shows the environment's cap,
+  // which this fake keeps at the default.
+  await cap.clear();
+  await dialog.getByLabelText("ElevenLabs API key").click();
+  await expect.element(cap).toHaveValue(100_000);
+  await cap.fill("6000");
+  await dialog.getByLabelText("ElevenLabs API key").click();
+  await vi.waitFor(() =>
+    expect(settings.patches).toEqual([
+      { elevenLabsMonthlyCharacterCap: 5000 },
+      { elevenLabsMonthlyCharacterCap: 6000 },
+    ]),
+  );
   await dialog.getByRole("button", { name: "Remove key…" }).click();
   await page
     .getByRole("dialog", { name: "Remove the ElevenLabs key?" })
@@ -470,4 +483,24 @@ it("ElevenLabs: a key saved and removed without echo, a voice chosen apart from 
   await expect.element(dialog.getByLabelText("Monthly character cap")).not.toBeInTheDocument();
   await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
   await expect.element(dialog.getByLabelText("Monthly character cap")).toBeVisible();
+});
+
+it("a saved ElevenLabs choice on a server that no longer relays it can still be stopped", async () => {
+  await using _settings = await openVoiceSettings(
+    {},
+    {
+      voiceElevenLabs: { [ENVIRONMENT_ID]: { voiceId: "voice1", name: "Rachel" } },
+    },
+  );
+  await expect
+    .element(
+      page.getByText(
+        "Render scenarios cannot relay ElevenLabs speech. Update it to use ElevenLabs.",
+      ),
+    )
+    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Set up…" })).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Stop using ElevenLabs" }).click();
+  await vi.waitFor(() => expect(getClientSettings().voiceElevenLabs).toEqual({}));
+  await expect.element(page.getByRole("heading", { name: "ElevenLabs" })).not.toBeInTheDocument();
 });

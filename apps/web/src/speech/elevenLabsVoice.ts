@@ -83,19 +83,18 @@ export function createMp3FrameSplitter() {
 }
 
 let mp3Supported: boolean | undefined; // undefined until the first conversation asks
-
 let probe: Promise<boolean> | undefined;
 
 /** Checks once whether this page decodes the relay's mp3; a refusal then fails before any text is sent. */
 export function probeMp3Support(): Promise<boolean> {
-  probe ??=
+  probe ??= (
     typeof AudioDecoder === "undefined"
       ? Promise.resolve(false)
       : AudioDecoder.isConfigSupported(MP3).then(
           (result) => result.supported === true,
           () => false,
-        );
-  void probe.then((supported) => (mp3Supported = supported));
+        )
+  ).then((supported) => (mp3Supported = supported));
   return probe;
 }
 

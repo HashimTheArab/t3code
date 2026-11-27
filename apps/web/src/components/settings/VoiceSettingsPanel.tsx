@@ -2097,10 +2097,9 @@ function ConversationSettings(props: {
       : gt("The text read aloud from replies, from {environment} to ElevenLabs.", {
           environment: elevenLabsEnvironment?.label ?? "",
         });
-  const testSample =
-    phononReady && chosen === VOICE_CONVERSATION_AUTOMATIC && phononSpeaks(agentVoice())
-      ? PHONON_SAMPLE
-      : gt("This is how replies will sound.");
+  const testsPhonon =
+    phononReady && chosen === VOICE_CONVERSATION_AUTOMATIC && phononSpeaks(agentVoice());
+  const testSample = testsPhonon ? PHONON_SAMPLE : gt("This is how replies will sound.");
   const testVoice = () => {
     const controller = new AbortController();
     unlockNotificationAudio(); // in the click: the page player needs a running context
@@ -2109,8 +2108,7 @@ function ConversationSettings(props: {
     const { rate, ...voice } = agentVoice();
     const device = createDeviceSpeechOutput();
     let output: SpeechOutput = device;
-    let sample = testSample;
-    if (phononReady && chosen === VOICE_CONVERSATION_AUTOMATIC && phononSpeaks(voice)) {
+    if (testsPhonon) {
       output = phononSpeechOutput(phonon.open(), device, {
         renders: () => true,
         onFallback: (error) => {
@@ -2118,7 +2116,6 @@ function ConversationSettings(props: {
             setTestNotice(phononFallbackReason(error) ?? phononFallbackReason(null));
         },
       });
-      sample = PHONON_SAMPLE;
     }
     if (elevenLabs !== null && elevenLabsTarget !== null) {
       output = elevenLabsSpeechOutput({
@@ -2133,7 +2130,7 @@ function ConversationSettings(props: {
       });
     }
     void output
-      .speak(sample, { voice: { ...voice, reply: true }, rate, signal: controller.signal })
+      .speak(testSample, { voice: { ...voice, reply: true }, rate, signal: controller.signal })
       .catch((error: unknown) => {
         if (!controller.signal.aborted)
           toastManager.add({ type: "error", title: thrownErrorMessage(error) });
@@ -2337,7 +2334,10 @@ function ConversationSettings(props: {
           </div>
         }
       />
-      <ElevenLabsRow environmentIds={props.scopeEnvironmentIds} />
+      <ElevenLabsRow
+        environmentId={elevenLabsTarget}
+        several={props.scopeEnvironmentIds.length > 1}
+      />
       {runnable ? (
         <PhononRow
           environmentId={props.phononSource}

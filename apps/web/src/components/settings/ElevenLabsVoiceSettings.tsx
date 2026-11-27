@@ -97,11 +97,27 @@ function ElevenLabsUsageLine(props: {
   );
 }
 
-/** ElevenLabs for `environmentIds`, the Settings scope: set up only when it names one environment. */
-export function ElevenLabsRow(props: { readonly environmentIds: readonly EnvironmentId[] }) {
+/** Saves this device's ElevenLabs choice for one environment; null stops using it there. */
+function chooseElevenLabs(
+  environmentId: EnvironmentId,
+  next: { readonly voiceId: string; readonly name: string } | null,
+) {
+  const others = Object.fromEntries(
+    Object.entries(getClientSettings().voiceElevenLabs).filter(([id]) => id !== environmentId),
+  );
+  void updateClientSettings({
+    voiceElevenLabs: next === null ? others : { ...others, [environmentId]: next },
+  });
+}
+
+/** ElevenLabs for the Settings scope's only environment; `several` when the scope names more. */
+export function ElevenLabsRow(props: {
+  readonly environmentId: EnvironmentId | null;
+  readonly several: boolean;
+}) {
   const gt = useGT();
   const setting = useSearchableSetting();
-  const target = props.environmentIds.length === 1 ? props.environmentIds[0]! : null;
+  const target = props.environmentId;
   const environment = useEnvironment(target);
   const canUse = useEnvironmentScope(target, AuthOrchestrationOperateScope);
   const choice = useClientSettings((settings) =>
@@ -110,14 +126,8 @@ export function ElevenLabsRow(props: { readonly environmentIds: readonly Environ
   const captionsOnly = useClientSettings(
     (settings) => settings.voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY,
   );
-  const prepared = Option.getOrNull(usePreparedConnection(target));
-  const connected = environment?.connection.phase === "connected" && canUse;
-  const [usage, refreshUsage] = useCloudRead(
-    connected && choice !== null ? prepared : null,
-    getElevenLabsUsage,
-  );
   const [open, setOpen] = useState<EnvironmentId | null>(null); // bound to the scope it opened in
-  if (props.environmentIds.length > 1) {
+  if (props.several) {
     return (
       <SettingsRow
         {...setting("voice-elevenlabs")}
@@ -126,8 +136,10 @@ export function ElevenLabsRow(props: { readonly environmentIds: readonly Environ
       />
     );
   }
-  const capable = environment?.serverConfig?.environment.capabilities.elevenLabsVoice === true;
-  if (target === null || environment === null || !capable || !canUse) return null;
+  if (target === null || environment === null) return null;
+  const capable = environment.serverConfig?.environment.capabilities.elevenLabsVoice === true;
+  // A saved choice can always be stopped here, also where it can no longer be set up.
+  if ((!capable || !canUse) && choice === null) return null;
   return (
     <SettingsRow
       {...setting("voice-elevenlabs")}
@@ -147,22 +159,32 @@ export function ElevenLabsRow(props: { readonly environmentIds: readonly Environ
                 environment: environment.label,
               })}
             </span>
+            {capable ? null : (
+              <span>
+                {gt("{environment} cannot relay ElevenLabs speech. Update it to use ElevenLabs.", {
+                  environment: environment.label,
+                })}
+              </span>
+            )}
             {captionsOnly ? <span>{gt("Captions only is on, so nothing is spoken.")}</span> : null}
-            {connected ? (
-              <ElevenLabsUsageLine
-                environmentId={target}
-                usage={usage}
-                cap={capOf(environment)}
-                refresh={refreshUsage}
-              />
-            ) : null}
           </span>
         )
       }
       control={
-        <Button type="button" variant="outline" size="sm" onClick={() => setOpen(target)}>
-          {choice === null ? gt("Set up…") : gt("Manage…")}
-        </Button>
+        capable && canUse ? (
+          <Button type="button" variant="outline" size="sm" onClick={() => setOpen(target)}>
+            {choice === null ? gt("Set up…") : gt("Manage…")}
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => chooseElevenLabs(target, null)}
+          >
+            {gt("Stop using ElevenLabs")}
+          </Button>
+        )
       }
     >
       {open === null ? null : (
@@ -249,7 +271,9 @@ function ElevenLabsVoiceDialog(props: {
   const [error, setError] = useState("");
   const label = environment?.label ?? "";
   const cap = capOf(environment);
-  const listed = AsyncResult.isSuccess(voices) ? (voices.value?.voices ?? null) : null;
+  // A refresh after a key change hides the old account's voices until the new list arrives.
+  const listed =
+    AsyncResult.isSuccess(voices) && !voices.waiting ? (voices.value?.voices ?? null) : null;
   const picked = listed?.find((voice) => voice.id === voiceId) ?? null;
 
   const saveKey = async (value: SettingsSecretValue | null) => {
@@ -261,20 +285,14 @@ function ElevenLabsVoiceDialog(props: {
       key.clear();
       setRemoving(false);
       refreshKey();
+      if (value !== null) refreshVoices();
     } catch {
       setError(gt("Couldn’t save this change. Check your connection and try again."));
     }
     setBusy(false);
   };
   const choose = (next: { readonly voiceId: string; readonly name: string } | null) => {
-    const others = Object.fromEntries(
-      Object.entries(getClientSettings().voiceElevenLabs).filter(
-        ([environment]) => environment !== id,
-      ),
-    );
-    void updateClientSettings({
-      voiceElevenLabs: next === null ? others : { ...others, [id]: next },
-    });
+    chooseElevenLabs(id, next);
     props.close();
   };
   const voicesFailure = AsyncResult.isFailure(voices)
@@ -394,13 +412,13 @@ function ElevenLabsVoiceDialog(props: {
                       disabled={!canManage}
                       size="sm"
                       onBlur={(event) => {
-                        const next = Number(event.target.value);
-                        if (
+                        const next = event.target.valueAsNumber; // NaN when empty
+                        const valid =
                           Number.isInteger(next) &&
                           next >= 0 &&
-                          next <= ELEVENLABS_MAX_MONTHLY_CHARACTER_CAP &&
-                          next !== cap
-                        )
+                          next <= ELEVENLABS_MAX_MONTHLY_CHARACTER_CAP;
+                        if (!valid) event.target.value = String(cap);
+                        else if (next !== cap)
                           updateSettings({ elevenLabsMonthlyCharacterCap: next });
                       }}
                     />
