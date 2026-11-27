@@ -377,7 +377,7 @@ export interface ChatComposerHandle {
   };
   validateProviderInput: (providerInput: string) => boolean;
   setMultipleModelSelections: (selections: ReadonlyArray<ModelSelection>) => void;
-  /** Shows Stop beside Send for the current run, expanding a collapsed composer, so a draft does not hide it. */
+  /** Shows Stop beside Send for the current run in either layout, so a draft does not hide it. */
   revealStop: () => void;
 }
 
@@ -1119,6 +1119,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // The thread whose Stop stays beside Send until its run can no longer be interrupted.
   const [stopRevealedThreadId, setStopRevealedThreadId] = useState<ThreadId | null>(null);
   if (stopRevealedThreadId !== null && !canInterrupt) setStopRevealedThreadId(null);
+  const stopRevealed = stopRevealedThreadId !== null && stopRevealedThreadId === activeThreadId;
   const [isComposerModelPickerOpen, setIsComposerModelPickerOpen] = useState(false);
   const isMobileViewport = useMediaQuery("max-sm");
   const isSoftwareKeyboardOpen = useSoftwareKeyboardOpen();
@@ -3545,15 +3546,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       setMultipleModelSelections,
       revealStop: () => {
         if (!canInterrupt) return;
-        // A collapsed phone-width composer shows only Send for a draft; expand it as openControl does.
-        if (composerBlurFrameRef.current !== null) {
-          window.cancelAnimationFrame(composerBlurFrameRef.current);
-          composerBlurFrameRef.current = null;
-        }
-        flushSync(() => {
-          setIsComposerFocused(true);
-          setStopRevealedThreadId(activeThreadId);
-        });
+        flushSync(() => setStopRevealedThreadId(activeThreadId));
       },
       validateProviderInput: (providerInput: string) => {
         const validationMessage = getComposerSubmissionValidationMessage({
@@ -3842,6 +3835,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   runId={activeThread?.runtime?.activeRunId ?? null}
                   hasSendableContent={hasMessageToSend}
                   isEditingQueuedMessage={isEditingQueuedMessage}
+                  revealStop={stopRevealed}
                   onInterrupt={handleInterruptPrimaryActionStable}
                 >
                   <button
@@ -4171,9 +4165,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     canResume={showResumeAction}
                     preserveComposerFocusOnPointerDown={isMobileViewport}
                     isEditingQueuedMessage={isEditingQueuedMessage}
-                    revealStop={
-                      stopRevealedThreadId !== null && stopRevealedThreadId === activeThreadId
-                    }
+                    revealStop={stopRevealed}
                     onSubmitMessage={handleSubmitMessageStable}
                     onResume={onResume}
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}

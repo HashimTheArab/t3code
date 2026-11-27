@@ -3168,7 +3168,7 @@
   "cdbfc38872d59c77": "Kunde inte ladda ned modellen. Kontrollera den här miljöns anslutning och försök igen.",
   "6f85f14f35b3f547": "{provider} via {environment}",
   "1c65315244bf68c3": "Anslutningen för transkribering förlorades",
-  "26fa22a22fb474b3": "Upptaget av en annan app: {shortcuts}.",
+  "d5d7520630b8734d": "Kunde inte registreras: {shortcuts}.",
   "12263a65d80292f1": "Väntar på att tråden synkroniseras",
   "de73637e8c96ba4e": "Den här servern kan inte ta emot talade meddelanden. Uppdatera den för att prata.",
   "26a3974f70f2de72": "Skicka ett första meddelande för att prata",

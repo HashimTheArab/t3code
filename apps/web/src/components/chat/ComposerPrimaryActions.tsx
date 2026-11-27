@@ -192,7 +192,7 @@ function StopGenerationButton({
   );
 }
 
-/** The collapsed mobile composer's Stop, shown in place of `children` while a turn can be stopped. */
+/** The collapsed mobile composer's Stop, shown in place of `children` while a turn can be stopped, or beside them when revealed. */
 export function CollapsedComposerStopAction({
   children,
   canOperateThread,
@@ -200,6 +200,7 @@ export function CollapsedComposerStopAction({
   runId,
   hasSendableContent,
   isEditingQueuedMessage,
+  revealStop = false,
   onInterrupt,
 }: {
   children: ReactNode;
@@ -208,17 +209,11 @@ export function CollapsedComposerStopAction({
   runId: string | null;
   hasSendableContent: boolean;
   isEditingQueuedMessage: boolean;
+  revealStop?: boolean;
   onInterrupt: () => void;
 }) {
   const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
-  if (
-    !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
-    hasSendableContent ||
-    isEditingQueuedMessage
-  ) {
-    return children;
-  }
-  return (
+  const stop = (
     <span
       data-chat-composer-transition-actions="true"
       data-chat-composer-collapsed-controls="true"
@@ -234,6 +229,20 @@ export function CollapsedComposerStopAction({
       />
     </span>
   );
+  if (
+    !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
+    hasSendableContent ||
+    isEditingQueuedMessage
+  ) {
+    if (!(revealStop && canInterrupt)) return children;
+    return (
+      <>
+        {children}
+        {stop}
+      </>
+    );
+  }
+  return stop;
 }
 
 export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({

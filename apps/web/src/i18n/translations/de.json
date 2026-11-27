@@ -3169,7 +3169,7 @@
   "cdbfc38872d59c77": "Das Modell konnte nicht heruntergeladen werden. Prüfe die Verbindung dieser Umgebung und versuche es erneut.",
   "6f85f14f35b3f547": "{provider} über {environment}",
   "1c65315244bf68c3": "Verbindung zur Transkription verloren",
-  "26fa22a22fb474b3": "Von einer anderen App belegt: {shortcuts}.",
+  "d5d7520630b8734d": "Konnte nicht registriert werden: {shortcuts}.",
   "12263a65d80292f1": "Warten auf die Synchronisierung des Threads",
   "de73637e8c96ba4e": "Dieser Server kann keine gesprochenen Nachrichten annehmen. Aktualisiere ihn, um zu sprechen.",
   "26a3974f70f2de72": "Sende eine erste Nachricht, um zu sprechen",

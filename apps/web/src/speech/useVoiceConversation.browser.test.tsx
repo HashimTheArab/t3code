@@ -1375,7 +1375,7 @@ it("a chord the system refuses when the conversation registers it is named on th
   using shell = fakeShortcutBridge([], ["stopAgent"]);
   await startListening(app.devices);
   const notice = page.getByText(
-    `Taken by another app: ${formatSnapShotShortcutLabel(SHORTCUTS.voiceConversationShortcuts.stopAgent)}.`,
+    `Could not register: ${formatSnapShotShortcutLabel(SHORTCUTS.voiceConversationShortcuts.stopAgent)}.`,
   );
   await expect.element(notice).toBeVisible();
   expect(shell.requests).toEqual([SHORTCUTS.voiceConversationShortcuts]);
@@ -1417,7 +1417,7 @@ it("Talk with a pending question focuses it and captures nothing; Stop agent foc
   expect(voice()?.state?.status.kind).not.toBe("paused");
 });
 
-it("Stop agent expands a collapsed phone-width composer with a draft to focus Stop, without stopping", async () => {
+it("Stop agent focuses Stop beside a collapsed composer's draft without stopping, leaving it collapsed after the run", async () => {
   await page.viewport(390, 844); // a narrow desktop window
   const thread = THREADS.shortcutCollapsed;
   await using app = await openApp(thread, {}, SHORTCUTS);
@@ -1434,8 +1434,20 @@ it("Stop agent expands a collapsed phone-width composer with a draft to focus St
   shell.press("stopAgent");
   await vi.waitFor(() => expect(focusedTarget()).toBe("stop"));
   await expect.element(page.getByRole("button", { name: "Stop generation" })).toBeVisible();
-  await expect.element(editor).toHaveTextContent("a draft");
+  await expect.element(page.getByRole("button", { name: "Expand composer" })).toBeVisible();
   expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toEqual([]);
+
+  await emitThreadEvent(thread.id, {
+    type: "run.updated",
+    payload: { ...run, status: "completed", completedAt: run.startedAt },
+  });
+  await expect
+    .element(page.getByRole("button", { name: "Stop generation" }))
+    .not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "Expand composer" })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Expand composer" }))
+    .toHaveTextContent("a draft");
 });
 
 it("Talk with a link card the list unmounted focuses it once scrolled back, capturing nothing", async () => {

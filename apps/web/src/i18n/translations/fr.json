@@ -3168,7 +3168,7 @@
   "cdbfc38872d59c77": "Impossible de télécharger le modèle. Vérifiez la connexion de cet environnement et réessayez.",
   "6f85f14f35b3f547": "{provider} via {environment}",
   "1c65315244bf68c3": "Connexion de transcription perdue",
-  "26fa22a22fb474b3": "Déjà pris par une autre app : {shortcuts}.",
+  "d5d7520630b8734d": "Impossible d’enregistrer : {shortcuts}.",
   "12263a65d80292f1": "En attente de la synchronisation du fil",
   "de73637e8c96ba4e": "Ce serveur ne peut pas recevoir de messages parlés. Mettez-le à jour pour parler.",
   "26a3974f70f2de72": "Envoyez un premier message pour parler",

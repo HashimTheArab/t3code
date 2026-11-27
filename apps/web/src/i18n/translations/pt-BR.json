@@ -3168,7 +3168,7 @@
   "cdbfc38872d59c77": "Não foi possível baixar o modelo. Verifique a conexão deste ambiente e tente novamente.",
   "6f85f14f35b3f547": "{provider} via {environment}",
   "1c65315244bf68c3": "Conexão de transcrição perdida",
-  "26fa22a22fb474b3": "Em uso por outro app: {shortcuts}.",
+  "d5d7520630b8734d": "Não foi possível registrar: {shortcuts}.",
   "12263a65d80292f1": "Aguardando a conversa sincronizar",
   "de73637e8c96ba4e": "Este servidor não aceita mensagens faladas. Atualize-o para falar.",
   "26a3974f70f2de72": "Envie uma primeira mensagem para falar",

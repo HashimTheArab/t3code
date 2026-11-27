@@ -557,7 +557,7 @@ function openSession(input: SessionInput) {
         notices.shortcuts =
           taken.length === 0
             ? null
-            : m(msg("Taken by another app: {shortcuts}.", { shortcuts: taken.join(", ") }));
+            : m(msg("Could not register: {shortcuts}.", { shortcuts: taken.join(", ") }));
         showNotice();
       },
       () => undefined,

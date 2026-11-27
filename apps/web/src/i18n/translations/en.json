@@ -3168,7 +3168,7 @@
   "cdbfc38872d59c77": "Could not download the model. Check this environment's connection and try again.",
   "6f85f14f35b3f547": "{provider} via {environment}",
   "1c65315244bf68c3": "Transcription connection lost",
-  "26fa22a22fb474b3": "Taken by another app: {shortcuts}.",
+  "d5d7520630b8734d": "Could not register: {shortcuts}.",
   "12263a65d80292f1": "Waiting for the thread to sync",
   "de73637e8c96ba4e": "This server cannot take spoken messages. Update it to talk.",
   "26a3974f70f2de72": "Send a first message to talk",
