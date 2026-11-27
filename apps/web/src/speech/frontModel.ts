@@ -1,135 +1,235 @@
-import {
-  FRONT_MODEL_SUBSCRIPTION_ORIGINS,
-  type FrontModelRuntimeSelection,
-  type ProviderInstanceId,
-  type ServerProvider,
-  type TextGeneratorConfig,
-  type VoiceSessionClientMessage,
+import { useAtomValue } from "@effect/atom-react";
+import type { FrontModelReason } from "@t3tools/client-runtime/voice-conversation";
+import type {
+  EnvironmentId,
+  FrontModelEligibility,
+  FrontModelRouteKind,
+  FrontModelRuntimeSelection,
+  FrontModelUnavailable,
+  ServerProvider,
+  TextGeneratorConfig,
+  VoiceSessionClientMessage,
 } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import { AsyncResult, Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
+import { msg } from "gt-react";
 
 import { useLocalStorage, writeLocalStorageValue } from "../hooks/useLocalStorage";
 import { m, type MessageResolver } from "../i18n/messages";
-import { textGeneratorDisplayName } from "../textGenerators";
+import { serverEnvironment } from "../state/server";
+import { textGeneratorDisplayName, textGeneratorRefreshAtom } from "../textGenerators";
 
-/** A model a conversation's front model can run on, and where it sends the user's words. */
+/** A runtime row in Settings: offered, refused with the server's reason, or a saved choice now gone. */
 export interface FrontModelRuntime {
-  readonly selection: FrontModelRuntimeSelection;
-  readonly key: string; // `frontModelKey`
-  readonly label: string;
-  readonly destination: string; // the origin consent is recorded for
-  /** `plan`: the user's subscription limits; `key`: billed to an API key. */
-  readonly billing: "plan" | "key";
-  readonly unavailable?: true; // the saved choice, no longer offered here
+  readonly key: string; // `frontModelKey` of its selection, or of its instance when refused
+  readonly name: string; // the instance or generator name, a generator's model appended
+  /** Eligible rows and a saved choice; a refused row has none to choose. */
+  readonly selection: FrontModelRuntimeSelection | null;
+  /** The server's origin for this runtime; null when it would send nowhere now. */
+  readonly destination: string | null;
+  readonly route: FrontModelRouteKind | null;
+  readonly refused?: FrontModelUnavailable; // listed, disabled, with this reason
+  readonly missing?: true; // the saved choice, no longer listed
 }
 
-export const frontModelKey = (selection: FrontModelRuntimeSelection) =>
-  JSON.stringify([
-    selection.kind,
-    selection.instanceId,
-    selection.kind === "textGenerator" ? selection.model : null,
-  ]);
-
-const subscriptionOrigin = (driver: string): string | undefined =>
-  Object.hasOwn(FRONT_MODEL_SUBSCRIPTION_ORIGINS, driver)
-    ? FRONT_MODEL_SUBSCRIPTION_ORIGINS[driver as keyof typeof FRONT_MODEL_SUBSCRIPTION_ORIGINS]
-    : undefined;
-
-// Fast models answer within a second; the server's own key test picks the same way. Model lists
-// name no capabilities, so names that cannot chat are skipped.
-const QUICK_MODEL = /haiku|mini|flash|nano/i;
-const NOT_CHAT = /transcribe|whisper|tts|embed|moderation|image|dall-e|realtime/i;
+export const frontModelKey = (selection: {
+  readonly kind: FrontModelRuntimeSelection["kind"];
+  readonly instanceId: string;
+  readonly model?: string;
+}) => JSON.stringify([selection.kind, selection.instanceId, selection.model ?? null]);
 
 /**
- * The runtimes an environment offers: its signed-in Claude and Codex instances, then its enabled
- * text generators on their quickest listed chat model. A `chosen` selection not among them comes
- * last, marked unavailable. The server still checks policy and the thread's project at every start.
+ * Settings' runtimes from the server's eligibility `rows`: eligible ones first, then refused
+ * ones with their reason, then a `chosen` selection no eligible row runs, marked missing.
+ * Rows that are only off or gone are left out.
  */
 export function frontModelRuntimes(input: {
+  readonly rows: ReadonlyArray<FrontModelEligibility>;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly textGenerators: Readonly<Record<string, TextGeneratorConfig>>;
-  readonly generatorModels: ReadonlyMap<string, ReadonlyArray<string>>; // once listed
   readonly chosen?: FrontModelRuntimeSelection | null; // the saved one
   readonly resolve?: MessageResolver;
 }): ReadonlyArray<FrontModelRuntime> {
   const resolve = input.resolve ?? m;
-  const subscriptions = input.providers.flatMap((provider): FrontModelRuntime[] => {
-    const destination = subscriptionOrigin(provider.driver);
-    if (
-      destination === undefined ||
-      !provider.enabled ||
-      !provider.installed ||
-      provider.auth.status !== "authenticated"
-    ) {
-      return [];
+  const nameOf = (kind: FrontModelRuntimeSelection["kind"], instanceId: string) => {
+    if (kind === "textGenerator") {
+      const config = input.textGenerators[instanceId];
+      return config === undefined ? instanceId : textGeneratorDisplayName(config, resolve);
     }
-    const selection = { kind: "providerInstance", instanceId: provider.instanceId } as const;
-    return [
-      {
-        selection,
-        key: frontModelKey(selection),
-        label: provider.displayName ?? (provider.driver === "codex" ? "Codex" : "Claude"),
-        destination,
-        billing: "plan",
-      },
-    ];
-  });
-  const generators = Object.entries(input.textGenerators).flatMap(
-    ([id, config]): FrontModelRuntime[] => {
-      const destination = URL.parse(config.baseUrl)?.origin;
-      const models = (input.generatorModels.get(id) ?? []).filter((name) => !NOT_CHAT.test(name));
-      const model = models.find((candidate) => QUICK_MODEL.test(candidate)) ?? models[0];
-      if (!config.enabled || destination === undefined || model === undefined) return [];
-      const selection = {
-        kind: "textGenerator",
-        instanceId: id as ProviderInstanceId,
-        model,
-      } as const;
-      return [
-        {
-          selection,
-          key: frontModelKey(selection),
-          label: `${textGeneratorDisplayName(config, resolve)} · ${model}`,
-          destination,
-          billing: "key",
-        },
-      ];
-    },
+    const provider = input.providers.find((candidate) => candidate.instanceId === instanceId);
+    if (provider === undefined) return instanceId;
+    return provider.displayName ?? (provider.driver === "codex" ? "Codex" : "Claude");
+  };
+  const withModel = (name: string, selection: FrontModelRuntimeSelection) =>
+    selection.kind === "textGenerator" ? `${name} · ${selection.model}` : name;
+  const rows = input.rows.toSorted(
+    (a, b) => Number(a.kind === "textGenerator") - Number(b.kind === "textGenerator"),
   );
-  const offered = [...subscriptions, ...generators];
+  const offered = rows.flatMap(({ kind, instanceId, status }): FrontModelRuntime[] =>
+    status.eligible
+      ? [
+          {
+            key: frontModelKey(status.selection),
+            name: withModel(nameOf(kind, instanceId), status.selection),
+            selection: status.selection,
+            destination: status.destination,
+            route: status.route,
+          },
+        ]
+      : [],
+  );
+  const refused = rows.flatMap(({ kind, instanceId, status }): FrontModelRuntime[] =>
+    status.eligible || status.unavailable === "not-configured"
+      ? []
+      : [
+          {
+            key: frontModelKey({ kind, instanceId }),
+            name: nameOf(kind, instanceId),
+            selection: null,
+            destination: null,
+            route: null,
+            refused: status.unavailable,
+          },
+        ],
+  );
   const { chosen } = input;
   if (
     chosen === undefined ||
     chosen === null ||
     offered.some(({ key }) => key === frontModelKey(chosen))
   )
-    return offered;
-  // Still where a conversation sends the user's words, so it stays visible and clearable.
-  const provider = input.providers.find(({ instanceId }) => instanceId === chosen.instanceId);
-  const config =
-    chosen.kind === "textGenerator" ? input.textGenerators[chosen.instanceId] : undefined;
-  const destination =
-    chosen.kind === "textGenerator"
-      ? config === undefined
-        ? undefined
-        : URL.parse(config.baseUrl)?.origin
-      : subscriptionOrigin(provider?.driver ?? chosen.instanceId);
-  const name =
-    chosen.kind === "textGenerator"
-      ? `${config === undefined ? chosen.instanceId : textGeneratorDisplayName(config, resolve)} · ${chosen.model}`
-      : (provider?.displayName ?? chosen.instanceId);
+    return [...offered, ...refused];
+  // A generator's grant does not depend on its model, so a saved model still runs where the
+  // generator's suggested one would.
+  const generator = offered.find(
+    ({ selection }) =>
+      chosen.kind === "textGenerator" &&
+      selection?.kind === "textGenerator" &&
+      selection.instanceId === chosen.instanceId,
+  );
+  if (generator !== undefined) {
+    const name = withModel(nameOf(chosen.kind, chosen.instanceId), chosen);
+    return [
+      ...offered,
+      { ...generator, key: frontModelKey(chosen), name, selection: chosen },
+      ...refused,
+    ];
+  }
+  // Still saved, so it stays visible and clearable; it sends nowhere until it is offered again.
+  const instanceKey = frontModelKey({ kind: chosen.kind, instanceId: chosen.instanceId });
+  const reason = refused.find(({ key }) => key === instanceKey)?.refused;
   return [
     ...offered,
+    ...refused.filter(({ key }) => key !== instanceKey),
     {
-      selection: chosen,
       key: frontModelKey(chosen),
-      label: name,
-      destination: destination ?? chosen.instanceId,
-      billing: chosen.kind === "textGenerator" ? "key" : "plan",
-      unavailable: true,
+      name: withModel(nameOf(chosen.kind, chosen.instanceId), chosen),
+      selection: chosen,
+      destination: null,
+      route: null,
+      missing: true,
+      ...(reason === undefined ? {} : { refused: reason }),
     },
   ];
 }
+
+/** Why a front model cannot run, in words for Settings and the conversation strip. */
+export function frontModelReasonText(reason: FrontModelReason | null, resolve: MessageResolver) {
+  switch (reason) {
+    case "usage-limit":
+      return resolve(
+        msg("Voice replies hit a usage limit, so your words go straight to the agent."),
+      );
+    case "auth-failed":
+      return resolve(
+        msg("Voice replies could not sign in, so your words go straight to the agent."),
+      );
+    case "consent-required":
+      return resolve(msg("Voice replies need your permission. Allow them in Settings → Voice."));
+    case "policy-blocked":
+      return resolve(msg("Your organization's policy blocks the voice reply model."));
+    case "not-configured":
+      return resolve(msg("The voice reply model is not available for this thread."));
+    case "checking":
+      return resolve(msg("Still checking this provider. Try again in a moment."));
+    case "update-required":
+      return resolve(msg("This provider's CLI needs an update for voice replies."));
+    case "model-missing":
+      return resolve(msg("No fast chat model is available here for voice replies."));
+    case "project-disabled":
+      return resolve(msg("This provider is turned off for the thread's project."));
+    case "claude-api-key":
+      return resolve(
+        msg("Claude uses an API key; voice replies need a Claude sign-in or a custom endpoint."),
+      );
+    case "cloud-account":
+      return resolve(msg("Voice replies don't run on Bedrock, Vertex or other cloud accounts."));
+    case "endpoint-unconfirmed":
+      return resolve(
+        msg(
+          "Claude's custom endpoint changed since it was last checked. Refresh Claude in Settings → Providers.",
+        ),
+      );
+    case "endpoint-token-missing":
+      return resolve(
+        msg("Claude's custom endpoint has no ANTHROPIC_AUTH_TOKEN, which voice replies need."),
+      );
+    case "codex-api-key":
+      return resolve(msg("Codex uses an API key; voice replies need a ChatGPT sign-in."));
+    case "codex-custom-provider":
+      return resolve(
+        msg("Codex uses a custom model provider; voice replies need a ChatGPT sign-in."),
+      );
+    case "key-missing":
+      return resolve(msg("This model API has no readable API key."));
+    case "destination-changed":
+      return resolve(
+        msg(
+          "The voice reply model now sends to another host. Retry to start a new voice conversation there.",
+        ),
+      );
+    case "engine-unavailable":
+      return resolve(msg("This server needs an update for voice replies."));
+    case null:
+      return resolve(msg("Voice replies stopped working."));
+  }
+}
+
+// Asked again whenever the providers snapshot or the generators change, since either moves rows,
+// and on a generator refresh, since a replaced key looks the same redacted.
+const frontModelsAtom = Atom.family((key: string) => {
+  const [environmentId, , textGenerators] = JSON.parse(key) as [
+    EnvironmentId,
+    unknown,
+    Record<string, unknown>,
+  ];
+  return Atom.make((get) => {
+    for (const id of Object.keys(textGenerators)) get(textGeneratorRefreshAtom(environmentId, id));
+    return serverEnvironment.voiceFrontModels
+      .run(get.registry, { environmentId, input: {} })
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<FrontModelEligibility> => []));
+  }).pipe(Atom.setIdleTTL(60_000), Atom.withLabel(`voice-front-models:${key}`));
+});
+
+/**
+ * The server's front-model eligibility while mounted, or an empty list on a server that cannot
+ * list it. Null while it loads.
+ */
+export function useFrontModelEligibility(input: {
+  readonly environmentId: EnvironmentId | null;
+  readonly supported: boolean;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly textGenerators: Readonly<Record<string, TextGeneratorConfig>>;
+}): ReadonlyArray<FrontModelEligibility> | null {
+  const key =
+    input.environmentId === null || !input.supported
+      ? null
+      : JSON.stringify([input.environmentId, input.providers, input.textGenerators]);
+  const result = useAtomValue(key === null ? NO_ROWS : frontModelsAtom(key));
+  return AsyncResult.getOrElse(result, () => null);
+}
+const NO_ROWS = Atom.make(AsyncResult.success<ReadonlyArray<FrontModelEligibility>>([]));
 
 export const destinationHost = (origin: string) => URL.parse(origin)?.host ?? origin;
 

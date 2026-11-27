@@ -458,6 +458,7 @@ import {
 } from "./scheduledTask.ts";
 import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
 import {
+  FrontModelEligibility,
   VoiceSessionError,
   VoiceSessionEvent,
   VoiceSessionSend,
@@ -751,6 +752,7 @@ export const WS_METHODS = {
 
   voiceSessionOpen: "voice.session.open",
   voiceSessionSend: "voice.session.send",
+  voiceFrontModels: "voice.frontModels",
 } as const;
 
 const WsVoiceSessionOpenRpc = Rpc.make(WS_METHODS.voiceSessionOpen, {
@@ -758,6 +760,13 @@ const WsVoiceSessionOpenRpc = Rpc.make(WS_METHODS.voiceSessionOpen, {
   success: VoiceSessionEvent,
   error: Schema.Union([VoiceSessionError, EnvironmentAuthorizationError]),
   stream: true,
+});
+
+/** Every runtime this environment could run a front model on now, or why not. */
+const WsVoiceFrontModelsRpc = Rpc.make(WS_METHODS.voiceFrontModels, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(FrontModelEligibility),
+  error: EnvironmentAuthorizationError,
 });
 
 /** Resolves once the session accepted the message, not when the engine answered. */
@@ -2737,6 +2746,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeResourceTelemetryRpc,
   WsVoiceSessionOpenRpc,
   WsVoiceSessionSendRpc,
+  WsVoiceFrontModelsRpc,
   WsOrchestrationV2DispatchCommandRpc,
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2GetNativeChildWorkRpc,

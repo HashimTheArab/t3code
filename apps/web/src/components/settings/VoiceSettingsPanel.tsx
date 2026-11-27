@@ -129,9 +129,11 @@ import {
   DIRECT_RELAY_TURNS,
   FRONT_MODEL_RECOMMENDED_MS,
   frontModelKey,
+  frontModelReasonText,
   type FrontModelRuntime,
   frontModelRuntimes,
   typicalTime,
+  useFrontModelEligibility,
   useVoiceTurns,
 } from "../../speech/frontModel";
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
@@ -1684,8 +1686,8 @@ function useSpeechPlace(
 }
 
 /**
- * The front model row: Off, or a runtime of `environmentId` with its disclosure, measured time
- * here and revocable consent per destination.
+ * The front model row: Off, or a runtime of `environmentId` with the server's disclosure, measured
+ * time here and revocable consent per destination. Refused runtimes are listed disabled with why.
  */
 function FrontModelRow(props: {
   readonly environmentId: EnvironmentId | null;
@@ -1695,6 +1697,7 @@ function FrontModelRow(props: {
   readonly turns: ReturnType<typeof useVoiceTurns>;
 }) {
   const gt = useGT();
+  const messages = useMessages();
   const setting = useSearchableSetting();
   const settings = useClientSettings();
   const updateSettings = useUpdateEnvironmentSettings(props.environmentId);
@@ -1704,7 +1707,7 @@ function FrontModelRow(props: {
     runtimes.find((runtime) => {
       const time = measured(runtime);
       return (
-        runtime.unavailable !== true &&
+        runtime.destination !== null &&
         consent[runtime.destination] === true &&
         time !== null &&
         time.ms <= FRONT_MODEL_RECOMMENDED_MS
@@ -1712,24 +1715,36 @@ function FrontModelRow(props: {
     })?.key ?? FRONT_MODEL_OFF;
   const choose = (key: string) => {
     if (environmentId === null) return;
-    const runtime = runtimes.find((candidate) => candidate.key === key);
+    const selection = runtimes.find((candidate) => candidate.key === key)?.selection ?? null;
     const others = Object.fromEntries(
       Object.entries(settings.voiceFrontModels).filter(([id]) => id !== environmentId),
     );
     void updateClientSettings({
-      voiceFrontModels:
-        runtime === undefined ? others : { ...others, [environmentId]: runtime.selection },
+      voiceFrontModels: selection === null ? others : { ...others, [environmentId]: selection },
     });
   };
-  const optionLabel = (runtime: FrontModelRuntime) =>
-    runtime.unavailable === true
-      ? gt("{name} (unavailable)", { name: runtime.label })
-      : runtime.billing === "plan"
-        ? gt("{name} (your plan)", { name: runtime.label })
-        : gt("{name} (API key)", { name: runtime.label });
+  const optionLabel = (runtime: FrontModelRuntime) => {
+    if (runtime.missing === true) return gt("{name} (unavailable)", { name: runtime.name });
+    switch (runtime.route) {
+      case "subscription":
+        return gt("{name} (your plan)", { name: runtime.name });
+      case "endpoint":
+        return gt("{name} via {host}", {
+          name: runtime.name,
+          host: destinationHost(runtime.destination ?? ""),
+        });
+      case "key":
+        return gt("{name} (API key)", { name: runtime.name });
+      case null:
+        return runtime.name;
+    }
+  };
+  const refusal = (runtime: FrontModelRuntime) =>
+    runtime.refused === undefined
+      ? gt("Not offered here now. Choose Off to stop using it.")
+      : frontModelReasonText(runtime.refused, messages);
   const optionHint = (runtime: FrontModelRuntime) => {
-    if (runtime.unavailable === true)
-      return gt("Not offered here now. Choose Off to stop using it.");
+    if (runtime.destination === null) return refusal(runtime);
     const time = measured(runtime);
     return time === null
       ? gt("Not measured on this device yet")
@@ -1740,21 +1755,22 @@ function FrontModelRow(props: {
       {gt("Recommended")}
     </Badge>
   );
-  const host = chosen === null ? null : destinationHost(chosen.destination);
-  const allowed = chosen !== null && consent[chosen.destination] === true;
+  const destination = chosen?.destination ?? null;
+  const allowed = destination !== null && consent[destination] === true;
   // Grants live on the server for every device, so each stays revocable whatever is chosen here.
+  // Named by full origin: http and https on one host are two grants.
   const granted = Object.keys(consent).filter((origin) => consent[origin] === true);
   const grants =
     granted.length === 0 ? null : (
       <ul aria-label={gt("Allowed front model destinations")} className="flex flex-col gap-1">
         {granted.map((origin) => (
           <li key={origin} className="flex items-center gap-1.5">
-            <span>{gt("Allowed: {host}", { host: destinationHost(origin) })}</span>
+            <span>{gt("Allowed: {origin}", { origin })}</span>
             <Button
               type="button"
               variant="ghost"
               size="xs"
-              aria-label={gt("Revoke {host}", { host: destinationHost(origin) })}
+              aria-label={gt("Revoke {origin}", { origin })}
               onClick={() => updateSettings({ voiceFrontModelConsent: { [origin]: false } })}
             >
               {gt("Revoke", { $context: "withdraw consent for voice replies" })}
@@ -1773,29 +1789,30 @@ function FrontModelRow(props: {
         "Answers you at once and passes your words on to the agent. Off sends your words straight to the agent.",
       )}
       status={
-        chosen === null || host === null ? (
+        chosen === null ? (
+          grants
+        ) : destination === null ? (
           <span className="flex flex-col gap-0.5">
-            <PipelineFacts runs={gt("nowhere: it is off")} leaves={null} />
+            <span>{refusal(chosen)}</span>
             {grants}
           </span>
         ) : (
           <span className="flex flex-col gap-0.5">
             <PipelineFacts
-              runs={host}
-              leaves={gt("What you say and a short summary of this thread, to {host}.", { host })}
+              runs={destinationHost(destination)}
+              leaves={gt("What you say and a short summary of this thread go to {destination}.", {
+                destination,
+              })}
             />
-            {chosen.unavailable === true ? (
-              <span>{gt("Not offered here now. Choose Off to stop using it.")}</span>
+            {chosen.route === "subscription" ? (
+              <span>{gt("Uses your plan's limits; no per-token charge.")}</span>
+            ) : chosen.route === "key" ? (
+              <span>{gt("Billed per token to this API key.")}</span>
             ) : null}
-            <span>
-              {chosen.billing === "plan"
-                ? gt("Uses your plan's limits; no per-token charge.")
-                : gt("Billed per token to this API key.")}
-            </span>
             <span data-voice-front-model-consent="true">
               {allowed
-                ? gt("You allowed {host}.", { host })
-                : gt("Nothing goes to {host} until you allow it here.", { host })}
+                ? gt("You allowed {destination}.", { destination })
+                : gt("Nothing goes to {destination} until you allow it here.", { destination })}
             </span>
             {grants}
           </span>
@@ -1833,7 +1850,11 @@ function FrontModelRow(props: {
                 </span>
               </SelectItem>
               {runtimes.map((runtime) => (
-                <SelectItem key={runtime.key} value={runtime.key}>
+                <SelectItem
+                  key={runtime.key}
+                  value={runtime.key}
+                  disabled={runtime.selection === null}
+                >
                   <span className="flex flex-col">
                     <span className="flex items-center gap-1.5">
                       {optionLabel(runtime)}
@@ -1845,14 +1866,12 @@ function FrontModelRow(props: {
               ))}
             </SelectPopup>
           </Select>
-          {chosen === null || allowed ? null : (
+          {destination === null || allowed ? null : (
             <Button
               type="button"
               variant="outline"
               size="sm"
-              onClick={() =>
-                updateSettings({ voiceFrontModelConsent: { [chosen.destination]: true } })
-              }
+              onClick={() => updateSettings({ voiceFrontModelConsent: { [destination]: true } })}
             >
               {gt("Allow", { $context: "consent to voice replies" })}
             </Button>
@@ -1882,28 +1901,22 @@ function ConversationSettings(props: {
   const frontModelProviders =
     useEnvironmentProviders().get(props.frontModelSource ?? ("" as EnvironmentId)) ??
     EMPTY_SERVER_PROVIDERS;
-  const generatorTargets = useTextGenerationTargets({
-    environmentId: props.frontModelSource,
-    settings: serverSettings,
-    providers: frontModelProviders,
-    projectId: null,
-    selections: [],
-  });
   const choice =
     props.frontModelSource === null
       ? null
       : (settings.voiceFrontModels[props.frontModelSource] ?? null);
-  // A server without voice sessions offers none; a saved choice still shows, as unavailable.
-  const sessions = frontModelEnvironment?.serverConfig?.environment.capabilities.voiceSessions;
+  // A server that cannot list runtimes offers none; a saved choice still shows, as unavailable.
+  const eligibility = useFrontModelEligibility({
+    environmentId: props.frontModelSource,
+    supported: frontModelEnvironment?.serverConfig?.environment.capabilities.voiceSessions === true,
+    providers: frontModelProviders,
+    textGenerators: serverSettings.textGenerators,
+  });
   const runtimes = frontModelRuntimes({
+    rows: eligibility ?? [],
     chosen: choice,
-    providers: sessions === true ? frontModelProviders : [],
-    textGenerators: sessions === true ? serverSettings.textGenerators : {},
-    generatorModels: new Map(
-      generatorTargets.providers
-        .filter((provider) => Object.hasOwn(serverSettings.textGenerators, provider.instanceId))
-        .map((provider) => [provider.instanceId, provider.models.map(({ slug }) => slug)]),
-    ),
+    providers: frontModelProviders,
+    textGenerators: serverSettings.textGenerators,
     resolve: messages,
   });
   const chosenRuntime =
@@ -1920,6 +1933,8 @@ function ConversationSettings(props: {
   const phononReady = runnable && phononDevice.copy === "complete" && slow === null;
   const [voices, setVoices] = useState<ReadonlyArray<SpeechSynthesisVoice>>([]);
   const [testing, setTesting] = useState<AbortController | null>(null);
+  // Why the last Test voice fell back from Phonon to a device voice, shown as the strip shows it.
+  const [testNotice, setTestNotice] = useState<string | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows the speech engine's installed voices while settings are open
   useEffect(() => subscribeInstalledVoices(setVoices), []);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- stops a test playback when settings close
@@ -1948,6 +1963,7 @@ function ConversationSettings(props: {
     const controller = new AbortController();
     unlockNotificationAudio(); // in the click: the page player needs a running context
     setTesting(controller);
+    setTestNotice(null);
     const { rate, ...voice } = agentVoice();
     const device = createDeviceSpeechOutput();
     let output: SpeechOutput = device;
@@ -1956,8 +1972,8 @@ function ConversationSettings(props: {
       output = phononSpeechOutput(phonon.open(), device, {
         renders: () => true,
         onFallback: (error) => {
-          const reason = phononFallbackReason(error);
-          if (reason !== null) toastManager.add({ type: "info", title: reason });
+          if (!controller.signal.aborted)
+            setTestNotice(phononFallbackReason(error) ?? phononFallbackReason(null));
         },
       });
       sample = PHONON_SAMPLE;
@@ -2082,7 +2098,10 @@ function ConversationSettings(props: {
           captionsOnly ? (
             gt("Replies show as captions only.")
           ) : (
-            <PipelineFacts runs={gt("this device")} leaves={null} />
+            <span className="flex flex-col gap-0.5">
+              <PipelineFacts runs={gt("this device")} leaves={null} />
+              {testNotice === null ? null : <span data-voice-test-notice="true">{testNotice}</span>}
+            </span>
           )
         }
         description={
@@ -2207,10 +2226,10 @@ function ConversationSettings(props: {
         >
           <li>{gt("What you say, as a message to the thread's agent, as typing does.")}</li>
           {speechPlace?.leaves == null ? null : <li>{speechPlace.leaves}</li>}
-          {chosenRuntime === null ? null : (
+          {chosenRuntime?.destination == null ? null : (
             <li>
-              {gt("What you say and a short summary of this thread, to {host}.", {
-                host: destinationHost(chosenRuntime.destination),
+              {gt("What you say and a short summary of this thread go to {destination}.", {
+                destination: chosenRuntime.destination,
               })}
             </li>
           )}

@@ -176,8 +176,18 @@ Phonon included; no text goes to a speech service.
   - **Claude** or **Codex (your plan)** runs on a provider you are signed in to and uses that
     plan's limits, with no per-token charge. Your words and a short summary of the thread go
     to Anthropic (`api.anthropic.com`) or OpenAI (`chatgpt.com`).
+  - **Claude via** a host runs on a Claude Code set up with `ANTHROPIC_BASE_URL` and
+    `ANTHROPIC_AUTH_TOKEN`, such as a local proxy. Your words and the summary go to that
+    address, which may pass them on (a proxy forwards them, or it may redirect), as it does
+    your Claude threads; its costs are whatever that endpoint charges. After you change the
+    address, refresh Claude in **Settings → Providers** before it is offered again.
   - A text generator with an **API key** sends them to that service and is billed per token;
     a small model costs about $0.02–0.05 an hour of talking (an estimate).
+
+A provider the front model cannot use is listed but greyed out, with why: for example a Claude
+or Codex on an API key, a cloud account such as Bedrock or Vertex, or Codex on a custom model
+provider. A conversation stays with the address it started on; if that address changes, it
+stops and **Retry front model** starts a new one there.
 
 Nothing is sent to a front model's destination until you **Allow** it in the same row; until
 then a conversation says so and offers **Switch to direct relay**. Each allowed destination
@@ -185,7 +195,8 @@ stays listed in the row, even with the front model off, and **Revoke** beside it
 permission for every device on that server; an open conversation stops using the front model at
 its next turn. If the front model stops working,
 hits a usage limit or loses its sign-in, the strip says why and offers **Switch to direct
-relay** and **Retry front model**; nothing is sent on its own. **Use direct relay** and
+relay** and **Retry front model**; nothing is sent on its own. A spoken answer starts with its
+first words; the "done" cue plays only when nothing is read aloud, as under **Captions only**. **Use direct relay** and
 **Front model on** in the command palette switch the open conversation either way. Each
 front model shows how fast it reached its first words on this device; **Recommended** marks
 the fastest one you allowed once it answers within 0.9 seconds, and direct relay until then.

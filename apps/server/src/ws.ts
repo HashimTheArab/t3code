@@ -3790,6 +3790,7 @@ export const layerWsRpc = (
         [WS_METHODS.voiceSessionOpen]: (input) => voiceSessions.open(currentSessionId, input),
         [WS_METHODS.voiceSessionSend]: (input) =>
           voiceSessions.send(currentSessionId, input.sessionId, input.message),
+        [WS_METHODS.voiceFrontModels]: () => voiceSessions.frontModels,
       });
       const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
       const otherHandlers: Pick<typeof handlers, Exclude<ServerWsRpc, SplitWsRpc>["_tag"]> =

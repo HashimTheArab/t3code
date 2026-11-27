@@ -20,6 +20,8 @@ declare global {
     voiceFake: {
       readonly sockets: ReadonlyArray<FakeVoiceSocket>;
       readonly spoken: ReadonlyArray<string>;
+      /** Everything the app played, in order: spoken text, and `cue` for each sampled cue. */
+      readonly played: ReadonlyArray<string>;
       /** What the environment transcribes from an utterance it heard speech in. */
       transcript: string;
       /** Where the app's capture worklet has ticked through, in 16 kHz samples. */
@@ -73,6 +75,20 @@ test(
         });
 
       let audio: { context: AudioContext; output: MediaStreamAudioDestinationNode } | null = null;
+      // The app's sampled cues (done, needs-you) start buffer sources on its own context.
+      const played: string[] = [];
+      const fakeContexts = new WeakSet<BaseAudioContext>();
+      const createBufferSource = AudioContext.prototype.createBufferSource;
+      AudioContext.prototype.createBufferSource = function (this: AudioContext) {
+        const source = createBufferSource.call(this);
+        if (fakeContexts.has(this)) return source;
+        const start = source.start.bind(source);
+        source.start = (...args: Parameters<AudioBufferSourceNode["start"]>) => {
+          played.push("cue");
+          start(...args);
+        };
+        return source;
+      };
       // A hash, so every run hears the same samples.
       const sample = (i: number) => {
         let t = Math.imul(i ^ 0x9e3779b9, 0x85ebca6b);
@@ -93,6 +109,7 @@ test(
         value: async () => {
           if (audio === null) {
             const context = new AudioContext({ sampleRate: 16_000 });
+            fakeContexts.add(context);
             const output = context.createMediaStreamDestination();
             const room = noise(context, 2_000, 0.001);
             room.loop = true;
@@ -231,6 +248,7 @@ test(
           speak(utterance: SpeechSynthesisUtterance) {
             if (!utterance.text.trim()) return;
             spoken.push(utterance.text);
+            played.push(utterance.text);
             utterance.onstart?.(new Event("start") as SpeechSynthesisEvent);
             playing.push(() => utterance.onend?.(new Event("end") as SpeechSynthesisEvent));
             changed();
@@ -241,6 +259,7 @@ test(
       const fake: Window["voiceFake"] = {
         sockets,
         spoken,
+        played,
         transcript: "",
         get captured() {
           return captured;
@@ -320,6 +339,11 @@ test(
     await screen.getByText("Listening", { exact: true }).waitFor();
     const spoken = await browser.evaluate(() => [...window.voiceFake.spoken]);
     expect(spoken, "The reply is read aloud once").toEqual(["second fixture turn complete."]);
+    // A spoken answer is its own signal: no done cue holds back its first word.
+    const played = await browser.evaluate(() => [...window.voiceFake.played]);
+    expect(played, "The answer plays first, with no done cue").toEqual([
+      "second fixture turn complete.",
+    ]);
 
     // With the strip gone, the thread holds the one message: the burst and playback sent none.
     await screen.getByRole("button", "End voice conversation").tap();

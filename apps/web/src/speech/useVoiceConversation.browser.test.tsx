@@ -1083,6 +1083,40 @@ it("after a reconnect, Resume opens the front model's session on the new connect
   await vi.waitFor(() => expect(sessions.types()).toContain("utterance"));
 });
 
+it("after a reconnect to a server without voice sessions, Resume sends nothing and says why", async () => {
+  using sessions = fakeVoiceSessions();
+  await using app = await openApp(THREADS.frontReconnect, CONSENTED, frontModelOn);
+  await startListening(app.devices);
+  await vi.waitFor(() => expect(voice()?.state?.frontModel?.link).toBe("ready"));
+
+  await dropSession({ voiceSessions: false });
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID);
+  await vi.waitFor(() => expect(threadStatus(THREADS.frontReconnect.id)).toBe("live"));
+  voice()!.resume();
+  await vi.waitFor(() =>
+    expect(voice()?.state?.frontModel).toMatchObject({
+      mode: "failed",
+      reason: "engine-unavailable",
+    }),
+  );
+  await expect
+    .element(page.getByText("This server needs an update for voice replies."))
+    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Switch to direct relay" })).toBeVisible();
+  expect(sessions.sessions).toHaveLength(1);
+});
+
+it("a start the server refuses shows its specific reason", async () => {
+  using _sessions = fakeVoiceSessions("codex-custom-provider");
+  await using app = await openApp(THREADS.consent, CONSENTED, frontModelOn);
+  await startListening(app.devices);
+  await expect
+    .element(
+      page.getByText("Codex uses a custom model provider; voice replies need a ChatGPT sign-in."),
+    )
+    .toBeVisible();
+});
+
 it("the front model learns of a link card when the shell names it after the thread showed it", async () => {
   using sessions = fakeVoiceSessions();
   const user = THREADS.frontLink.items[0]!;
@@ -1188,6 +1222,16 @@ it("a front model the server refuses for consent says so, and Switch to direct r
 
   await page.getByRole("button", { name: "Switch to direct relay" }).click();
   await vi.waitFor(() => expect(voice()?.state?.frontModel?.mode).toBe("direct"));
+  // Chosen, so the failure and its Retry leave; only direct relay shows.
+  await expect
+    .element(page.getByText("Direct relay: your words go straight to the agent."))
+    .toBeVisible();
+  await expect
+    .element(page.getByText("Voice replies need your permission. Allow them in Settings → Voice."))
+    .not.toBeInTheDocument();
+  await expect
+    .element(page.getByRole("button", { name: "Retry front model" }))
+    .not.toBeInTheDocument();
   transcribe(await speak(app.devices), "push main");
   await vi.waitFor(() => expect(spokenSends()).toHaveLength(1));
   expect(spokenSends()[0]).toMatchObject({ text: "push main" });

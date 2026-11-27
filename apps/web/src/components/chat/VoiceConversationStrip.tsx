@@ -1,5 +1,5 @@
 import { isStopPhrase, type SpokenSendItem } from "@t3tools/client-runtime/voice-conversation";
-import type { FrontModelUnavailable, OrchestrationV2Run } from "@t3tools/contracts";
+import type { OrchestrationV2Run } from "@t3tools/contracts";
 import { msg, useGT, useMessages } from "gt-react";
 import {
   AudioLinesIcon,
@@ -29,6 +29,7 @@ import {
 
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import type { MessageResolver } from "~/i18n/messages";
+import { frontModelReasonText } from "~/speech/frontModel";
 import type { VoiceConversation } from "~/speech/useVoiceConversation";
 import { Button } from "../ui/button";
 import { Toggle } from "../ui/toggle";
@@ -127,27 +128,6 @@ function deliveryLabel(delivery: SpokenDelivery, resolve: MessageResolver): stri
       }
       return resolve(msg("Not sent", { $context: "voice message status" }));
     }
-  }
-}
-
-function frontModelReason(reason: FrontModelUnavailable | null, resolve: MessageResolver) {
-  switch (reason) {
-    case "usage-limit":
-      return resolve(
-        msg("Voice replies hit a usage limit, so your words go straight to the agent."),
-      );
-    case "auth-failed":
-      return resolve(
-        msg("Voice replies could not sign in, so your words go straight to the agent."),
-      );
-    case "consent-required":
-      return resolve(msg("Voice replies need your permission. Allow them in Settings → Voice."));
-    case "policy-blocked":
-      return resolve(msg("Your organization's policy blocks the voice reply model."));
-    case "not-configured":
-      return resolve(msg("The voice reply model is not available for this thread."));
-    case null:
-      return resolve(msg("Voice replies stopped working."));
   }
 }
 
@@ -353,6 +333,7 @@ function FrontModelRows(props: {
   const gt = useGT();
   const m = useMessages();
   const { state, voice } = props;
+  // An explicit Switch to direct relay clears the reason, so only direct relay shows then.
   const stopped = state.mode === "failed" || state.reason !== null;
   return (
     <>
@@ -366,19 +347,21 @@ function FrontModelRows(props: {
         >
           <span className="min-w-0 text-muted-foreground">
             {stopped
-              ? frontModelReason(state.reason, m)
+              ? frontModelReasonText(state.reason, m)
               : gt("Direct relay: your words go straight to the agent.")}
           </span>
-          <span className="ms-auto flex shrink-0 items-center gap-1">
-            {state.mode === "failed" ? (
-              <Button size="xs" variant="ghost" onClick={() => voice.frontModel.use(false)}>
-                {gt("Switch to direct relay")}
+          {stopped ? (
+            <span className="ms-auto flex shrink-0 items-center gap-1">
+              {state.mode === "failed" ? (
+                <Button size="xs" variant="ghost" onClick={() => voice.frontModel.use(false)}>
+                  {gt("Switch to direct relay")}
+                </Button>
+              ) : null}
+              <Button size="xs" variant="ghost" onClick={() => voice.frontModel.use(true)}>
+                {gt("Retry front model")}
               </Button>
-            ) : null}
-            <Button size="xs" variant="ghost" onClick={() => voice.frontModel.use(true)}>
-              {gt("Retry front model")}
-            </Button>
-          </span>
+            </span>
+          ) : null}
         </p>
       ) : null}
       {state.preview === null ? null : (

@@ -1,8 +1,11 @@
 import {
   appendFrontModelExchange,
+  type FrontModelEligibility,
   type FrontModelHistory,
+  type FrontModelRouteKind,
   type FrontModelRuntimeSelection,
   type FrontModelUnavailable,
+  ProviderInstanceId,
   resolveProjectProviderInstanceEnabled,
   type ServerSettings as Settings,
   type ThreadId,
@@ -38,6 +41,7 @@ import * as VoiceEngine from "./VoiceEngine.ts";
 interface FrontModelGrant {
   readonly destination: string; // where the user's words go; consent is recorded per destination
   readonly launch?: string; // what a live runtime was started with; another one reopens it
+  readonly route: FrontModelRouteKind;
 }
 
 /**
@@ -48,19 +52,27 @@ interface FrontModelRuntime<Grant extends FrontModelGrant = FrontModelGrant> {
   readonly kind: FrontModelRuntimeSelection["kind"];
   /**
    * This runtime's eligibility: where `settings` would dispatch, or why not. A spent usage window
-   * refuses only a `start`; mid-conversation the model's own rejection ends it.
+   * refuses only a `start`; mid-conversation the model's own rejection ends it. A null thread
+   * skips the thread's project check, for listing.
    */
   authorize(
     settings: Settings,
     selection: FrontModelRuntimeSelection,
-    context: { readonly threadId: ThreadId; readonly start: boolean },
+    context: { readonly threadId: ThreadId | null; readonly start: boolean },
   ): Effect.Effect<Grant | { readonly unavailable: FrontModelUnavailable }>;
+  /** Every instance `settings` names for this kind, with the selection to authorize or why none. */
+  list(settings: Settings): Effect.Effect<ReadonlyArray<FrontModelCandidate>>;
   /** Closing the scope ends the runtime; `recheck(grant)` guards every send of the user's words. */
   open(
     grant: Grant,
     recheck: (grant: Grant) => FrontModelGuard,
     threadId: ThreadId,
   ): Effect.Effect<FrontModelRuntimeSession<Grant>, FrontModelError, Scope.Scope>;
+}
+
+interface FrontModelCandidate {
+  readonly instanceId: FrontModelRuntimeSelection["instanceId"];
+  readonly selection: FrontModelRuntimeSelection | { readonly unavailable: FrontModelUnavailable };
 }
 
 interface FrontModelRuntimeSession<Grant extends FrontModelGrant = FrontModelGrant> {
@@ -85,6 +97,21 @@ const textGeneratorRuntime = (
     selection.kind === "textGenerator"
       ? generators.frontModel(settings, selection.instanceId, selection.model)
       : Effect.succeed({ unavailable: "not-configured" }),
+  list: (settings) =>
+    Effect.forEach(
+      Object.keys(settings.textGenerators).map((id) => ProviderInstanceId.make(id)),
+      (instanceId) =>
+        generators.frontModelChoice(settings, instanceId).pipe(
+          Effect.map((choice): FrontModelCandidate => ({
+            instanceId,
+            selection:
+              "model" in choice
+                ? { kind: "textGenerator", instanceId, model: choice.model }
+                : choice,
+          })),
+        ),
+      { concurrency: "unbounded" },
+    ),
   open: (_grant, recheck) =>
     Effect.sync(() => {
       // Only a request that went out keeps the cache warm, so only one moves the window.
@@ -143,22 +170,19 @@ const providerInstanceRuntime = (
     if (disallowedDriverReason(managedPolicy, instance.driverKind) !== undefined) {
       return { unavailable: "policy-blocked" } as const;
     }
-    const thread = yield* projections
-      .getThreadShell(threadId)
-      .pipe(Effect.orElseSucceed(() => null));
-    if (
-      !instance.enabled ||
-      thread === null ||
-      !resolveProjectProviderInstanceEnabled(settings, thread.projectId, instance.instanceId)
-    ) {
-      return { unavailable: "not-configured" } as const;
+    if (!instance.enabled) return { unavailable: "not-configured" } as const;
+    if (threadId !== null) {
+      const thread = yield* projections
+        .getThreadShell(threadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (thread === null) return { unavailable: "not-configured" } as const;
+      if (!resolveProjectProviderInstanceEnabled(settings, thread.projectId, instance.instanceId))
+        return { unavailable: "project-disabled" } as const;
     }
     const snapshot = yield* instance.snapshot.getSnapshot;
     if (snapshot.auth.status === "unauthenticated") return { unavailable: "auth-failed" } as const;
     // A pending or failed probe pauses with Retry rather than falling back.
-    if (snapshot.auth.status !== "authenticated") {
-      return { unavailable: "not-configured" } as const;
-    }
+    if (snapshot.auth.status !== "authenticated") return { unavailable: "checking" } as const;
     const route = yield* frontModel.authorize();
     if (!("open" in route) || !start) return route;
     // After the route, so a refusal the user must act on is not hidden by a direct-relay fallback.
@@ -168,6 +192,21 @@ const providerInstanceRuntime = (
       ? ({ unavailable: "usage-limit" } as const)
       : route;
   }),
+  list: () =>
+    registry.listInstances.pipe(
+      Effect.map((instances) =>
+        instances.flatMap((instance): ReadonlyArray<FrontModelCandidate> =>
+          instance.frontModel === undefined
+            ? []
+            : [
+                {
+                  instanceId: instance.instanceId,
+                  selection: { kind: "providerInstance", instanceId: instance.instanceId },
+                },
+              ],
+        ),
+      ),
+    ),
   open: (grant, recheck, threadId) =>
     grant.open({ threadId, system: FRONT_MODEL_PROMPT }).pipe(
       Effect.map((session) => ({
@@ -187,6 +226,42 @@ const isAccountLoss = (
 
 type Exchange = { readonly user: string; speech: string; heardChars?: number };
 
+/** `runtime`'s instances under `settings`, each checked the way a start checks it. */
+const eligibility = (runtime: FrontModelRuntime, settings: Settings) =>
+  runtime.list(settings).pipe(
+    Effect.flatMap((candidates) =>
+      Effect.forEach(
+        candidates,
+        Effect.fnUntraced(function* ({
+          instanceId,
+          selection,
+        }): Effect.fn.Return<FrontModelEligibility> {
+          const row = { kind: runtime.kind, instanceId };
+          if ("unavailable" in selection) {
+            return { ...row, status: { eligible: false, unavailable: selection.unavailable } };
+          }
+          const grant = yield* runtime.authorize(settings, selection, {
+            threadId: null,
+            start: true,
+          });
+          if ("unavailable" in grant) {
+            return { ...row, status: { eligible: false, unavailable: grant.unavailable } };
+          }
+          return {
+            ...row,
+            status: {
+              eligible: true,
+              selection,
+              route: grant.route,
+              destination: grant.destination,
+            },
+          };
+        }),
+        { concurrency: "unbounded" },
+      ),
+    ),
+  );
+
 /**
  * The `cascade` engine: the front model's prompt and parser over one runtime. Every dispatch
  * re-checks a fresh settings snapshot, so nothing goes to a host after its consent is revoked.
@@ -197,7 +272,23 @@ const makeCascadeEngine = (
 ): VoiceEngine.VoiceEngine => ({
   id: VOICE_ENGINE_CASCADE,
   capabilities: { input: "transcript", output: "text", bargeIn: "client" },
-  open: Effect.fn("CascadeEngine.open")(function* ({ threadId, history, runtime: selection }) {
+  frontModels: settings.getSettings.pipe(
+    Effect.flatMap((snapshot) =>
+      Effect.forEach(runtimes, (runtime) => eligibility(runtime, snapshot), {
+        concurrency: "unbounded",
+      }),
+    ),
+    Effect.map((lists) => lists.flat()),
+    Effect.catchCause((cause) =>
+      Effect.logWarning("front model eligibility failed", { cause }).pipe(Effect.as([])),
+    ),
+  ),
+  open: Effect.fn("CascadeEngine.open")(function* ({
+    threadId,
+    history,
+    historyDestination,
+    runtime: selection,
+  }) {
     const error = (
       operation: VoiceEngine.VoiceEngineError["operation"],
       detail: Partial<Pick<VoiceEngine.VoiceEngineError, "unavailable" | "failure">>,
@@ -218,6 +309,7 @@ const makeCascadeEngine = (
     if (selection === undefined || runtime === undefined) {
       return yield* error("open", { unavailable: "not-configured" });
     }
+    let origin: string | undefined; // set once the session opened
     const check = (snapshot: Settings, start = false) =>
       runtime
         .authorize(snapshot, selection, { threadId, start })
@@ -225,9 +317,11 @@ const makeCascadeEngine = (
           Effect.map((grant): FrontModelGrant | FrontModelUnavailable =>
             "unavailable" in grant
               ? grant.unavailable
-              : snapshot.voiceFrontModelConsent[grant.destination] !== true
-                ? "consent-required"
-                : grant,
+              : origin !== undefined && grant.destination !== origin
+                ? "destination-changed"
+                : snapshot.voiceFrontModelConsent[grant.destination] !== true
+                  ? "consent-required"
+                  : grant,
           ),
         );
     const fresh = (operation: "open" | "turn") =>
@@ -238,6 +332,11 @@ const makeCascadeEngine = (
 
     const opened = yield* fresh("open");
     if (typeof opened === "string") return yield* error("open", { unavailable: opened });
+    // One conversation, its history included, only ever reaches one destination.
+    origin = opened.destination;
+    if (history.length > 0 && historyDestination !== origin) {
+      return yield* error("open", { unavailable: "destination-changed" });
+    }
     const engineScope = yield* Effect.scope;
     const events = yield* Queue.unbounded<
       VoiceEngine.VoiceEngineEvent,
@@ -255,10 +354,8 @@ const makeCascadeEngine = (
           .withSettingsSnapshot((snapshot) =>
             check(snapshot).pipe(
               Effect.flatMap((now) =>
-                typeof now === "string" || now.destination !== grant.destination
-                  ? lose(typeof now === "string" ? now : "consent-required").pipe(
-                      Effect.andThen(Effect.interrupt),
-                    )
+                typeof now === "string"
+                  ? lose(now).pipe(Effect.andThen(Effect.interrupt))
                   : now.launch === grant.launch
                     ? send
                     : Effect.fail(new FrontModelError({ reason: "failed" })),
@@ -419,6 +516,7 @@ const makeCascadeEngine = (
         ),
       ),
       events: Stream.fromQueue(events),
+      destination: opened.destination,
     };
     return session;
   }),

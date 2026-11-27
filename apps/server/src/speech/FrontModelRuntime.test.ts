@@ -6,6 +6,7 @@ import { assert, describe, it } from "@effect/vitest";
 import {
   appendFrontModelExchange,
   AuthSessionId,
+  FrontModelEligibility,
   type FrontModelHistory,
   type FrontModelRuntimeSelection,
   type ManagedPolicySummary,
@@ -35,6 +36,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as References from "effect/References";
 import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -97,6 +99,7 @@ const MANAGED: ManagedPolicySummary = {
 };
 
 const THREAD = ThreadId.make("thread-a");
+const encodeEligibility = Schema.encodeSync(Schema.Array(FrontModelEligibility));
 const PROJECT = ProjectId.make("project-a");
 
 /**
@@ -114,6 +117,9 @@ const layerData = (
         Ref.get(instances).pipe(
           Effect.map((instance) => (instance?.instanceId === id ? instance : undefined)),
         ),
+      listInstances: Ref.get(instances).pipe(
+        Effect.map((instance) => (instance === undefined ? [] : [instance])),
+      ),
     }),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
       getThreadShell: (threadId) =>
@@ -180,15 +186,23 @@ const approved = <A, E>(test: (h: Harness) => Effect.Effect<A, E, Scope.Scope>) 
 const open = Effect.fn("test.open")(function* (
   { service }: Pick<Harness, "service">,
   history: FrontModelHistory = [],
-  options: { readonly runtime?: FrontModelRuntimeSelection; readonly threadId?: ThreadId } = {},
+  options: {
+    readonly runtime?: FrontModelRuntimeSelection;
+    readonly threadId?: ThreadId;
+    readonly historyDestination?: string; // defaults to where the runtime sends
+  } = {},
 ) {
   const events = yield* Queue.unbounded<VoiceSessionEvent>();
+  const selection = options.runtime ?? runtime;
   yield* service
     .open(alice, {
       threadId: options.threadId ?? THREAD,
       engine: "cascade",
       history,
-      runtime: options.runtime ?? runtime,
+      runtime: selection,
+      historyDestination:
+        options.historyDestination ??
+        (selection.kind === "textGenerator" ? HOST : "https://api.anthropic.com"),
     })
     .pipe(
       Stream.runForEach((event) => Queue.offer(events, event)),
@@ -423,20 +437,155 @@ it.effect("a cascade opens only with a configured and approved generator", () =>
   }),
 );
 
-it.effect("a base URL moved to an unapproved host closes the session before anything is sent", () =>
+// Reported as the move, not the missing consent, so the client drops the old host's history.
+it.effect(
+  "a base URL moved to an unapproved host closes the session as moved, before anything is sent",
+  () =>
+    approved((h) =>
+      Effect.gen(function* () {
+        const session = yield* open(h);
+        yield* h.settings.updateSettings({
+          textGenerators: {
+            [ROUTER]: { ...generator, baseUrl: "https://other.test/v1", enabled: true },
+          },
+        });
+        yield* session.send(say("u1", "status"));
+        assert.deepStrictEqual(yield* session.next, {
+          type: "closed",
+          reason: "destination-changed",
+        });
+        assert.strictEqual(yield* Queue.size(h.api.calls), 0);
+      }),
+    ),
+);
+
+it.effect(
+  "a base URL moved to another approved host closes the session, and that host hears nothing",
+  () =>
+    cascade(
+      (h) =>
+        Effect.gen(function* () {
+          const session = yield* open(h);
+          yield* h.settings.updateSettings({
+            textGenerators: {
+              [ROUTER]: { ...generator, baseUrl: "https://other.test/v1", enabled: true },
+            },
+          });
+          yield* session.send(say("u1", "status"));
+          assert.deepStrictEqual(yield* session.next, {
+            type: "closed",
+            reason: "destination-changed",
+          });
+          assert.strictEqual(yield* Queue.size(h.api.calls), 0);
+        }),
+      layerVoice(
+        ServerSettings.layerTest({
+          ...configured,
+          voiceFrontModelConsent: { [HOST]: true, "https://other.test": true },
+        }),
+      ),
+    ),
+);
+
+it.effect("a history from another host is refused at open, and an empty one is not", () =>
   approved((h) =>
     Effect.gen(function* () {
-      const session = yield* open(h);
-      yield* h.settings.updateSettings({
-        textGenerators: {
-          [ROUTER]: { ...generator, baseUrl: "https://other.test/v1", enabled: true },
-        },
-      });
-      yield* session.send(say("u1", "status"));
-      assert.deepStrictEqual(yield* session.next, { type: "closed", reason: "consent-required" });
+      const history = [{ user: "what's it doing", reply: "Running the tests." }];
+      const refused = (historyDestination?: string) =>
+        h.service
+          .open(alice, {
+            threadId: THREAD,
+            engine: "cascade",
+            history,
+            runtime,
+            ...(historyDestination === undefined ? {} : { historyDestination }),
+          })
+          .pipe(
+            Stream.runHead,
+            Effect.flip,
+            Effect.map(({ code }) => code),
+          );
+      assert.strictEqual(yield* refused("https://other.test"), "destination-changed");
+      assert.strictEqual(yield* refused(), "destination-changed");
+      const fresh = yield* open(h, [], { historyDestination: "https://other.test" });
+      assert.strictEqual(yield* Queue.size(fresh.events), 0);
       assert.strictEqual(yield* Queue.size(h.api.calls), 0);
     }),
   ),
+);
+
+it.effect(
+  "eligibility lists each generator on its chosen model and destination, with no key in it",
+  () =>
+    approved((h) =>
+      Effect.gen(function* () {
+        const listed = yield* h.service.frontModels.pipe(Effect.forkScoped);
+        const models = yield* h.api.next;
+        assert.strictEqual(models.url.pathname, "/v1/models");
+        models.respond();
+        models.send(
+          JSON.stringify({
+            data: [
+              { id: "claude-embed-1", display_name: "Embed" },
+              { id: "claude-opus-5", display_name: "Opus" },
+              { id: "claude-haiku-5-5", display_name: "Haiku" },
+            ],
+            has_more: false,
+          }),
+        );
+        models.end();
+        const rows = yield* Fiber.join(listed);
+        assert.deepStrictEqual(rows, [
+          {
+            kind: "textGenerator",
+            instanceId: ROUTER,
+            status: {
+              eligible: true,
+              selection: { kind: "textGenerator", instanceId: ROUTER, model: "claude-haiku-5-5" },
+              route: "key",
+              destination: HOST,
+            },
+          },
+        ]);
+        const encoded = JSON.stringify(encodeEligibility(rows));
+        assert.notInclude(encoded, "sk-secret");
+      }),
+    ),
+);
+
+it.effect(
+  "a generator whose model list is slow answers as checking, and the next ask gets that same list",
+  () =>
+    approved((h) =>
+      Effect.gen(function* () {
+        const listed = yield* h.service.frontModels.pipe(Effect.forkScoped);
+        const models = yield* h.api.next;
+        yield* TestClock.adjust("5 seconds");
+        assert.deepStrictEqual(yield* Fiber.join(listed), [
+          {
+            kind: "textGenerator",
+            instanceId: ROUTER,
+            status: { eligible: false, unavailable: "checking" },
+          },
+        ]);
+        models.respond();
+        models.send(
+          JSON.stringify({
+            data: [{ id: "claude-haiku-5-5", display_name: "Haiku" }],
+            has_more: false,
+          }),
+        );
+        models.end();
+        const again = yield* h.service.frontModels;
+        assert.deepStrictEqual(again[0]?.status, {
+          eligible: true,
+          selection: { kind: "textGenerator", instanceId: ROUTER, model: "claude-haiku-5-5" },
+          route: "key",
+          destination: HOST,
+        });
+        assert.strictEqual(yield* Queue.size(h.api.calls), 0);
+      }),
+    ),
 );
 
 it.effect("revoking consent closes the session at its next dispatch, sending nothing", () =>
@@ -925,11 +1074,11 @@ describe("warm Claude front model", () => {
                 },
               } as ServerSettingsPatch,
             },
-            "not-configured",
+            "project-disabled",
           ],
           [{ policy: MANAGED }, "policy-blocked"],
           [{ snapshot: { auth: { status: "unauthenticated" } } }, "auth-failed"],
-          [{ snapshot: { auth: { status: "unknown" } } }, "not-configured"],
+          [{ snapshot: { auth: { status: "unknown" } } }, "checking"],
           [{ snapshot: exhausted }, "usage-limit"],
           // Managed MCP config needs the user to act; a spent window must not turn it into a fallback.
           [{ snapshot: exhausted, managedMcp: true }, "policy-blocked"],
@@ -987,6 +1136,45 @@ describe("warm Claude front model", () => {
           })),
       },
     ),
+  );
+
+  it.effect(
+    "eligibility lists the Claude instance, and a spent window says so before any start",
+    () =>
+      Effect.gen(function* () {
+        const listed = (snapshot: Partial<ServerProvider>) =>
+          subscription((h) => h.service.frontModels, { snapshot });
+        assert.deepStrictEqual(yield* listed({}), [
+          {
+            kind: "providerInstance",
+            instanceId: CLAUDE_INSTANCE,
+            status: {
+              eligible: true,
+              selection: SUBSCRIPTION,
+              route: "subscription",
+              destination: ANTHROPIC,
+            },
+          },
+        ]);
+        const spent = yield* listed({
+          usageLimits: {
+            checkedAt: "2026-11-26T00:00:00.000Z",
+            windows: [
+              {
+                id: "five_hour",
+                kind: "session",
+                label: "Session",
+                usedPercent: 100,
+                resetsAt: "2099-01-01T00:00:00.000Z",
+              },
+            ],
+          },
+        } as Partial<ServerProvider>);
+        assert.deepStrictEqual(
+          spent.map(({ status }) => status),
+          [{ eligible: false, unavailable: "usage-limit" }],
+        );
+      }),
   );
 
   it.effect("another model's spent allowance does not stop Haiku", () =>

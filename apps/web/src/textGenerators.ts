@@ -130,11 +130,15 @@ const refreshCountAtom = Atom.family((key: string) =>
   Atom.make(0).pipe(Atom.keepAlive, Atom.withLabel(`text-generator-refresh:${key}`)),
 );
 
+/** Bumped by `rereadTextGeneratorModels`; read it to ask the server again on a refresh. */
+export const textGeneratorRefreshAtom = (environmentId: EnvironmentId, id: string) =>
+  refreshCountAtom(`${environmentId}:${id}`);
+
 const textGeneratorModelsAtom = Atom.family((key: string) => {
   const [environmentId, id] = JSON.parse(key) as ModelsKey;
   return Atom.make((get) => {
     // Read again after a refresh; the server's cache already holds the new list by then.
-    get(refreshCountAtom(`${environmentId}:${id}`));
+    get(textGeneratorRefreshAtom(environmentId, id));
     return serverEnvironment.listTextGeneratorModels
       .run(get.registry, { environmentId, input: { id } })
       .pipe(
@@ -155,7 +159,7 @@ const textGeneratorCatalogAtom = Atom.family((keys: string) =>
  * redaction marker, so the cache key does not change with it.
  */
 export function rereadTextGeneratorModels(environmentId: EnvironmentId, id: ProviderInstanceId) {
-  const atom = refreshCountAtom(`${environmentId}:${id}`);
+  const atom = textGeneratorRefreshAtom(environmentId, id);
   appAtomRegistry.set(atom, appAtomRegistry.get(atom) + 1);
 }
 

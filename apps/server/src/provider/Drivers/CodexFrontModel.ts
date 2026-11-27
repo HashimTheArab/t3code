@@ -433,16 +433,21 @@ export const makeCodexFrontModel = Effect.fn("makeCodexFrontModel")(function* (
     authorize: () =>
       input.snapshot.getSnapshot.pipe(
         Effect.map((snapshot) => {
-          // API keys and custom endpoints bill an API account, not the subscription.
-          const runnable =
-            snapshot.installed &&
-            snapshot.version !== null &&
-            compareSemverVersions(snapshot.version, CODEX_FRONT_MODEL_MIN_VERSION) >= 0 &&
-            snapshot.auth.type === "chatgpt" &&
-            snapshot.auth.endpoint === undefined &&
-            snapshot.models.some(({ slug, isCustom }) => slug === FRONT_MODEL_SLUG && !isCustom);
-          if (!runnable) return { unavailable: "not-configured" } as const;
+          if (!snapshot.installed) return { unavailable: "not-configured" } as const;
+          if (
+            snapshot.version === null ||
+            compareSemverVersions(snapshot.version, CODEX_FRONT_MODEL_MIN_VERSION) < 0
+          )
+            return { unavailable: "update-required" } as const;
+          // API keys and custom providers bill an API account, not the subscription.
+          if (snapshot.auth.type === "apiKey") return { unavailable: "codex-api-key" } as const;
+          if (snapshot.auth.endpoint !== undefined)
+            return { unavailable: "codex-custom-provider" } as const;
+          if (snapshot.auth.type !== "chatgpt") return { unavailable: "not-configured" } as const;
+          if (!snapshot.models.some(({ slug, isCustom }) => slug === FRONT_MODEL_SLUG && !isCustom))
+            return { unavailable: "model-missing" } as const;
           return {
+            route: "subscription",
             destination: CHATGPT_ORIGIN,
             // No part can hold NUL, so the key is unambiguous. The sign-in lives in auth.json, not
             // the environment; that file's watch refreshes this snapshot.

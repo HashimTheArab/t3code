@@ -25,6 +25,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -34,6 +35,7 @@ import { compileClaudeModelSelection } from "../../claudeModelOptions.ts";
 import {
   ClaudeAgentSdkQueryRunner,
   ClaudeManagedHooksError,
+  ClaudeManagedRouteError,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import {
   claudeOverageAllowed,
@@ -45,7 +47,11 @@ import type { ClaudeModelCatalog } from "../ClaudeModelCatalog.ts";
 import type { ClaudeCapabilitiesProbe } from "../ClaudeProvider.ts";
 import { resolveClaudeSdkExecutablePath } from "./ClaudeExecutable.ts";
 import { hasClaudeManagedMcpConfig, makeClaudeEnvironment } from "./ClaudeHome.ts";
-import { readClaudeUserSettings } from "./ClaudeSkills.ts";
+import {
+  customClaudeApiEndpointHost,
+  readClaudeSettingsEnv,
+  readClaudeUserSettings,
+} from "./ClaudeSkills.ts";
 
 // `/clear` with no API request since 2.1.304; `get_hooks_listing` in the protocol of SDK 0.3.321,
 // which ships CLI 2.1.321.
@@ -68,14 +74,28 @@ const FIXED_VARIABLES = {
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 };
 
+// `settingSources: []` drops the user's settings `env`, so a launch carries what it names there
+// over the process value; a managed one that differs is refused by the CLI's own route check.
+const userSettingValue = Effect.fnUntraced(function* (
+  config: Pick<ClaudeSettings, "homePath">,
+  env: NodeJS.ProcessEnv,
+  name: string,
+) {
+  const userEnv = (yield* readClaudeUserSettings(config, undefined, env))?.env;
+  const value = (Predicate.isObject(userEnv) ? userEnv[name] : undefined) ?? env[name];
+  return typeof value === "string" ? value : undefined;
+});
+
 /**
  * The front model's whole spawn environment: process values only, plus a sign-in token from the
- * user's settings `env`, which `settingSources: []` would otherwise drop. Undefined for a relative
- * config or credential-store folder, which the neutral cwd would resolve apart from the probe's.
+ * user's settings `env`, which `settingSources: []` would otherwise drop. `endpoint` replaces the
+ * sign-in with exactly a base URL and its token. Undefined for a relative config or
+ * credential-store folder, which the neutral cwd would resolve apart from the probe's.
  */
 export const claudeFrontModelEnv = Effect.fn("claudeFrontModelEnv")(function* (
   config: Pick<ClaudeSettings, "homePath">,
   processEnv: NodeJS.ProcessEnv,
+  endpoint?: { readonly baseUrl: string; readonly token: string },
 ) {
   const path = yield* Path.Path;
   const env = yield* makeClaudeEnvironment(config, processEnv);
@@ -87,13 +107,36 @@ export const claudeFrontModelEnv = Effect.fn("claudeFrontModelEnv")(function* (
     ...FIXED_VARIABLES,
     ...pickFrontModelProcessEnv(env, CLAUDE_PROCESS_VARIABLES),
   };
-  const userEnv = (yield* readClaudeUserSettings(config, undefined, env))?.env;
-  const oauth =
-    (typeof userEnv === "object" && userEnv !== null && "CLAUDE_CODE_OAUTH_TOKEN" in userEnv
-      ? userEnv.CLAUDE_CODE_OAUTH_TOKEN
-      : undefined) ?? env.CLAUDE_CODE_OAUTH_TOKEN;
-  if (typeof oauth === "string" && oauth.trim() !== "") spawn.CLAUDE_CODE_OAUTH_TOKEN = oauth;
+  if (endpoint !== undefined) {
+    spawn.ANTHROPIC_BASE_URL = endpoint.baseUrl;
+    spawn.ANTHROPIC_AUTH_TOKEN = endpoint.token;
+    return spawn;
+  }
+  const oauth = yield* userSettingValue(config, env, "CLAUDE_CODE_OAUTH_TOKEN");
+  if (oauth !== undefined && oauth.trim() !== "") spawn.CLAUDE_CODE_OAUTH_TOKEN = oauth;
   return spawn;
+});
+
+/**
+ * The custom endpoint the CLI would launch on, as the provider resolves it: settings `env` (user
+ * and managed) over the process. Undefined when it is not a custom endpoint.
+ */
+const claudeLaunchEndpoint = Effect.fn("claudeLaunchEndpoint")(function* (
+  config: Pick<ClaudeSettings, "homePath">,
+  processEnv: NodeJS.ProcessEnv,
+) {
+  const env = yield* makeClaudeEnvironment(config, processEnv);
+  const settings = yield* readClaudeSettingsEnv(config, undefined, env);
+  const baseUrl = (settings.ANTHROPIC_BASE_URL ?? env.ANTHROPIC_BASE_URL)?.trim();
+  const origin = URL.parse(baseUrl ?? "")?.origin;
+  if (
+    baseUrl === undefined ||
+    origin === undefined ||
+    customClaudeApiEndpointHost(baseUrl) === undefined
+  )
+    return undefined;
+  const token = yield* userSettingValue(config, env, "ANTHROPIC_AUTH_TOKEN");
+  return { baseUrl, origin, token: token?.trim() ?? "" };
 });
 
 // Claude Code reports Haiku by alias or full id; either proves this route serves it.
@@ -112,9 +155,7 @@ const reportsModel = (reported: ClaudeCapabilitiesProbe["models"], ids: Readonly
 };
 
 const isManagedHooksError = Schema.is(ClaudeManagedHooksError);
-
-// Keys, cloud accounts and custom endpoints bill an API account, not the subscription.
-const METERED_AUTH: ReadonlySet<string> = new Set(["apiKey", "bedrock", "customEndpoint"]);
+const isManagedRouteError = Schema.is(ClaudeManagedRouteError);
 
 const AUTH_ERRORS: ReadonlySet<string> = new Set([
   "authentication_failed",
@@ -157,8 +198,8 @@ export interface ClaudeFrontModelInput {
   readonly stateDir: string;
   readonly snapshot: Pick<ManagedServerProvider, "getSnapshot" | "applyUsageLimits">;
   readonly modelCatalog: Effect.Effect<ClaudeModelCatalog>;
-  /** What the last successful probe of this instance reported, on its own route. */
-  readonly probedModels: Effect.Effect<ClaudeCapabilitiesProbe["models"]>;
+  /** The last successful probe of this instance, on its own route. */
+  readonly probe: Effect.Effect<ClaudeCapabilitiesProbe | undefined>;
   readonly scopedLimitNames: Ref.Ref<ClaudeScopedLimitNames>;
 }
 
@@ -188,18 +229,33 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
     }),
   );
 
-  const runnable = Effect.gen(function* () {
+  // Why this instance cannot run the front model, or which route it runs on.
+  const routeOf = Effect.gen(function* () {
     const snapshot = yield* input.snapshot.getSnapshot;
     const { ids } = yield* resolveModel;
-    return (
-      snapshot.installed &&
-      snapshot.version !== null &&
-      compareSemverVersions(snapshot.version, CLAUDE_FRONT_MODEL_MIN_VERSION) >= 0 &&
-      !(snapshot.updateRequiredModels ?? []).some(({ slug }) => slug === FRONT_MODEL_SLUG) &&
-      reportsModel(yield* input.probedModels, ids) &&
-      snapshot.auth.type !== undefined &&
-      !METERED_AUTH.has(snapshot.auth.type)
-    );
+    if (!snapshot.installed) return { unavailable: "not-configured" } as const;
+    if (
+      snapshot.version === null ||
+      compareSemverVersions(snapshot.version, CLAUDE_FRONT_MODEL_MIN_VERSION) < 0 ||
+      (snapshot.updateRequiredModels ?? []).some(({ slug }) => slug === FRONT_MODEL_SLUG)
+    )
+      return { unavailable: "update-required" } as const;
+    const probe = yield* input.probe;
+    if (!reportsModel(probe?.models, ids)) return { unavailable: "model-missing" } as const;
+    const auth = snapshot.auth.type;
+    if (auth === "apiKey") return { unavailable: "claude-api-key" } as const;
+    if (auth === "bedrock" || (probe?.apiProvider ?? "firstParty") !== "firstParty")
+      return { unavailable: "cloud-account" } as const;
+    if (auth === undefined) return { unavailable: "not-configured" } as const;
+    // The isolated CLI's own check refuses these too; known here, Settings can say so.
+    if (probe?.managedReroute === true) return { unavailable: "policy-blocked" } as const;
+    if (auth !== "customEndpoint") return { route: "subscription" } as const;
+    const endpoint = yield* claudeLaunchEndpoint(input.config, input.processEnv);
+    // Only the URL this instance's own probe ran on, so a cached check never vouches for another.
+    if (endpoint === undefined || probe?.baseUrl !== endpoint.baseUrl)
+      return { unavailable: "endpoint-unconfirmed" } as const;
+    if (endpoint.token === "") return { unavailable: "endpoint-token-missing" } as const;
+    return { route: "endpoint", endpoint } as const;
   });
 
   const publishLimits = Effect.fnUntraced(function* (
@@ -261,7 +317,7 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
       })
       .pipe(
         Effect.mapError(({ cause }) =>
-          isManagedHooksError(cause)
+          isManagedHooksError(cause) || isManagedRouteError(cause)
             ? new FrontModelError({ reason: "policy-blocked" })
             : failedError(),
         ),
@@ -366,11 +422,14 @@ export const makeClaudeFrontModel = Effect.fn("makeClaudeFrontModel")(function* 
       function* () {
         // Claude loads managed-mcp.json in place of all other MCP config and refuses strict mode.
         if (yield* hasClaudeManagedMcpConfig()) return { unavailable: "policy-blocked" } as const;
-        if (!(yield* runnable)) return { unavailable: "not-configured" } as const;
-        const env = yield* claudeFrontModelEnv(input.config, input.processEnv);
+        const route = yield* routeOf;
+        if (route.unavailable !== undefined) return { unavailable: route.unavailable } as const;
+        const endpoint = route.route === "endpoint" ? route.endpoint : undefined;
+        const env = yield* claudeFrontModelEnv(input.config, input.processEnv, endpoint);
         if (env === undefined) return { unavailable: "not-configured" } as const;
         return {
-          destination: ANTHROPIC_ORIGIN,
+          route: route.route,
+          destination: endpoint?.origin ?? ANTHROPIC_ORIGIN,
           // Neither a path nor an environment value can hold NUL, so this key is unambiguous.
           launch: [input.config.binaryPath, ...Object.entries(env).sort().flat()].join("\0"),
           open: ({ threadId, system }) => openSession(env, threadId, system),

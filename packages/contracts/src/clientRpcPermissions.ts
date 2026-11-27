@@ -108,6 +108,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // A voice session hands the user's words to an engine whose delegates the client sends.
   [WS_METHODS.voiceSessionOpen]: AuthOrchestrationOperateScope,
   [WS_METHODS.voiceSessionSend]: AuthOrchestrationOperateScope,
+  [WS_METHODS.voiceFrontModels]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 
