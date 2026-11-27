@@ -5,7 +5,13 @@ import * as NodePath from "node:path";
 
 import { expect, it } from "vite-plus/test";
 
-import { loadNativeSpeechModel, loadNativeTurn, loadNativeVad } from "./native.ts";
+import {
+  asarUnpackedPath,
+  loadNativeSpeechModel,
+  loadNativeTurn,
+  loadNativeVad,
+  probeSmartTurn,
+} from "./native.ts";
 import { whisperFeatures } from "./smartTurn.ts";
 
 const fixture = (transcribe: string, maxAudioMs = 0, supportsVocabulary = false) =>
@@ -467,4 +473,30 @@ it("rejects a Smart Turn model that cannot load only after its process exits", a
   await expect(loadNativeTurn("/missing/turn.onnx", new AbortController().signal)).rejects.toThrow(
     "ENOENT",
   );
+});
+
+it("rejects a Smart Turn probe whose score falls outside the pinned weights' range", async () => {
+  const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-smart-turn-probe-"));
+  const modelPath = NodePath.join(directory, "turn.onnx");
+  NodeFS.writeFileSync(modelPath, Buffer.from(turnSignatureModel, "base64"));
+  try {
+    await expect(probeSmartTurn(modelPath)).rejects.toThrow("outside [0.8, 0.83]");
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it("maps ASAR paths to their unpacked sibling only under Electron", () => {
+  const mac =
+    "/Applications/T3 Code.app/Contents/Resources/app.asar/node_modules/onnxruntime-web/dist";
+  const windows = "C:\\T3 Code\\resources\\server.asar\\node_modules\\onnxruntime-web\\dist";
+  expect(asarUnpackedPath(mac, true)).toBe(
+    "/Applications/T3 Code.app/Contents/Resources/app.asar.unpacked/node_modules/onnxruntime-web/dist",
+  );
+  expect(asarUnpackedPath(windows, true)).toBe(
+    "C:\\T3 Code\\resources\\server.asar.unpacked\\node_modules\\onnxruntime-web\\dist",
+  );
+  expect(asarUnpackedPath(mac, false)).toBe(mac);
+  const unpacked = asarUnpackedPath(mac, true);
+  expect(asarUnpackedPath(unpacked, true)).toBe(unpacked);
 });

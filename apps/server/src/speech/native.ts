@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off - native inference and IPC cleanup need killable Promise boundaries outside the Effect runtime.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeModule from "node:module";
 import * as NodeSea from "node:sea";
 import type { SpeechStreamText } from "@t3tools/contracts";
 import { createSpeechAudio } from "./audio.ts";
@@ -188,8 +189,17 @@ process.on("message", async (message) => {
         probs: Array.from(result.probs) });
     } else if (message.kind === "turn-load") {
       // Resolved from the server package, never from the launch directory.
-      const ort = createRequire(baseUrl)("onnxruntime-web");
+      const requireOrt = createRequire(baseUrl);
+      const ort = requireOrt("onnxruntime-web");
       ort.env.wasm.numThreads = 1;
+      // Real file URLs: the loader and binary sit outside the ASAR, the JS entry inside it.
+      const { pathToFileURL } = await import("node:url");
+      const dist = asarUnpackedPath(dirname(requireOrt.resolve("onnxruntime-web")),
+        Boolean(process.versions.electron));
+      ort.env.wasm.wasmPaths = {
+        mjs: pathToFileURL(join(dist, "ort-wasm-simd-threaded.mjs")).href,
+        wasm: pathToFileURL(join(dist, "ort-wasm-simd-threaded.wasm")).href,
+      };
       const { readFile } = await import("node:fs/promises");
       const session = await ort.InferenceSession.create(await readFile(message.path),
         ${JSON.stringify(SMART_TURN_SESSION)});
@@ -234,11 +244,20 @@ type Reply = {
   readonly probability?: unknown;
 };
 
+/**
+ * Returns `path` in the ASAR's `.unpacked` sibling under Electron, where loaders outside its
+ * patched `fs` (Koffi, ESM, Emscripten) can read it. Self-contained because the worker embeds it.
+ */
+export function asarUnpackedPath(path: string, electron: boolean) {
+  return electron ? path.replace(/\.asar([\\/])/g, ".asar.unpacked$1") : path;
+}
+
 // transcribe-cpp has an import-only export. Load its disk entry with require so
 // Node SEA can reach it, including its native dependencies.
 const loaderEntry = `
   const { createRequire, findPackageJSON } = await import("node:module");
   const { dirname, join } = await import("node:path");
+  const asarUnpackedPath = ${asarUnpackedPath.toString()};
   const loadSpeechModule = async (moduleUrl) => {
     let speech;
     if (moduleUrl) speech = await import(moduleUrl);
@@ -249,7 +268,7 @@ const loaderEntry = `
     }
     if (process.versions.electron && !process.env.TRANSCRIBE_LIBRARY) {
       const directory = speech.artifactDir();
-      const unpacked = directory.replace(/\\.asar([\\\\/])/g, ".asar.unpacked$1");
+      const unpacked = asarUnpackedPath(directory, true);
       // Koffi opens native libraries outside Electron's ASAR-aware filesystem.
       if (unpacked !== directory) process.env.TRANSCRIBE_LIBRARY = join(unpacked,
         process.platform === "win32" ? "transcribe.dll"
@@ -555,3 +574,39 @@ type NativeSpeechOptions = {
   readonly language?: string;
   readonly vocabulary?: readonly string[];
 };
+
+// One second of a 220 Hz tone: the pinned v3.2 weights score it 0.8171, off both saturated ends.
+const SMART_TURN_PROBE_PCM = Float32Array.from(
+  { length: 16_000 },
+  (_, index) => 0.3 * Math.sin((2 * Math.PI * 220 * index) / 16_000),
+);
+const SMART_TURN_PROBE_RANGE = [0.8, 0.83] as const;
+
+/**
+ * Runs one Smart Turn prediction on fixed PCM through the production worker and returns its
+ * probability with the onnxruntime-web entry this process resolves. Rejects outside the range.
+ */
+export async function probeSmartTurn(modelPath: string) {
+  const timeoutMs = 60_000;
+  const entry = NodeModule.createRequire(import.meta.url).resolve("onnxruntime-web");
+  const signal = AbortSignal.timeout(timeoutMs);
+  let step = "loading";
+  try {
+    const turn = await loadNativeTurn(modelPath, signal);
+    try {
+      step = "predicting";
+      const probability = await turn.tryPredict(SMART_TURN_PROBE_PCM);
+      const [low, high] = SMART_TURN_PROBE_RANGE;
+      if (probability === undefined || !(probability >= low && probability <= high))
+        throw new Error(
+          `Smart Turn scored ${probability} on the probe tone, outside [${low}, ${high}].`,
+        );
+      return { probability, entry };
+    } finally {
+      await turn.dispose();
+    }
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    throw new Error(`Smart Turn timed out after ${timeoutMs} ms while ${step}.`, { cause: error });
+  }
+}
