@@ -21,24 +21,26 @@ export function makeVoiceShortcuts() {
   };
 
   return {
+    /** Returns the actions whose chord the system refused, for the page to show. */
     set(shortcuts: VoiceConversationShortcuts | null, contents: Contents) {
       release();
       const registered: string[] = [];
+      const refused: VoiceShortcutAction[] = [];
       for (const action of VoiceShortcutAction.literals) {
         const chord = shortcuts?.[action] ?? null;
         if (chord === null) continue;
         const accelerator = toElectronAccelerator(chord);
         try {
-          // A taken chord is skipped; Settings checked it when it was recorded.
           const ok = Electron.globalShortcut.register(accelerator, () => {
             if (!contents.isDestroyed()) contents.send(VOICE_SHORTCUT_CHANNEL, action);
           });
           if (ok) registered.push(accelerator);
+          else refused.push(action);
         } catch {
-          // An accelerator Electron cannot parse is as unusable as a taken one.
+          refused.push(action); // an accelerator Electron cannot parse is as unusable as a taken one
         }
       }
-      if (registered.length === 0) return;
+      if (registered.length === 0) return refused;
       for (const event of PAGE_GONE) contents.on(event as "destroyed", release);
       current = {
         registered,
@@ -46,6 +48,7 @@ export function makeVoiceShortcuts() {
           for (const event of PAGE_GONE) contents.removeListener(event as "destroyed", release);
         },
       };
+      return refused;
     },
     release,
     /** A probe would report this app's own chord taken, and its unregister would drop it. */

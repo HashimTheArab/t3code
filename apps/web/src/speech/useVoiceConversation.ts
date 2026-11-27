@@ -57,6 +57,7 @@ import {
   useClientSettings,
 } from "../hooks/useSettings";
 import { getActiveLocale, m } from "../i18n/messages";
+import { formatSnapShotShortcutLabel } from "../lib/snapShotShortcut";
 import { newMessageId, randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { readEnvironment, useEnvironment } from "../state/environments";
@@ -447,13 +448,17 @@ function openSession(input: SessionInput) {
     getClientSettings().voiceConversationVoice === VOICE_CONVERSATION_CAPTIONS_ONLY;
   let wasCaptionsOnly = captionsOnly();
 
-  // One notice slot: why Phonon is not speaking, then why the device voice cannot either.
-  const notices: { phonon: string | null; captions: string | null } = {
+  // One notice slot: why Phonon is not speaking, why the device voice cannot either, and which
+  // global shortcuts the system refused.
+  const notices: { phonon: string | null; captions: string | null; shortcuts: string | null } = {
     phonon: null,
     captions: null,
+    shortcuts: null,
   };
   const showNotice = () =>
-    input.onNotice([notices.phonon, notices.captions].filter(Boolean).join(" ") || null);
+    input.onNotice(
+      [notices.phonon, notices.captions, notices.shortcuts].filter(Boolean).join(" ") || null,
+    );
   const loadDeviceNotice = () => {
     if (captionsOnly()) return; // the user's choice, shown by the strip's Voice off
     void loadCaptionsOnlyNotice(agentVoice(), abort.signal).then(
@@ -542,7 +547,21 @@ function openSession(input: SessionInput) {
     const key = JSON.stringify(wanted);
     if (key === registered) return;
     registered = key;
-    void desktop.setVoiceShortcuts(wanted).catch(() => undefined);
+    void desktop.setVoiceShortcuts(wanted).then(
+      (refused) => {
+        if (ended || registered !== key) return;
+        const taken = refused.flatMap((action) => {
+          const chord = wanted?.[action];
+          return chord ? [formatSnapShotShortcutLabel(chord)] : [];
+        });
+        notices.shortcuts =
+          taken.length === 0
+            ? null
+            : m(msg("Taken by another app: {shortcuts}.", { shortcuts: taken.join(", ") }));
+        showNotice();
+      },
+      () => undefined,
+    );
   };
   // A link card waits on the user only, so the request gate omits it; Talk reveals it instead.
   const pendingLink = () => {

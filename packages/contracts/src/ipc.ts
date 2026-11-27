@@ -1167,8 +1167,10 @@ export interface DesktopBridge {
     shortcut: SnapShotShortcut,
   ) => Promise<DesktopSnapShotShortcutAvailability>;
   setSnapShotShortcutSuppressed: (suppressed: boolean) => Promise<void>;
-  /** Replaces the global voice shortcuts; null clears them. */
-  setVoiceShortcuts: (shortcuts: VoiceConversationShortcuts | null) => Promise<void>;
+  /** Replaces the global voice shortcuts (null clears them); resolves the actions the system refused. */
+  setVoiceShortcuts: (
+    shortcuts: VoiceConversationShortcuts | null,
+  ) => Promise<readonly VoiceShortcutAction[]>;
   /** Whether the system would register `shortcut` for this app now. */
   checkVoiceShortcut: (shortcut: SnapShotKeyChord) => Promise<boolean>;
   onVoiceShortcut: (listener: (action: VoiceShortcutAction) => void) => () => void;

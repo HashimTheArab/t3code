@@ -138,14 +138,21 @@ describe("desktop voice shortcuts", () => {
   );
 
   it.effect(
-    "a taken chord is skipped while the others register; the check reports it, and a chord held for voice as free",
+    "a chord refused at registration is reported while the others register; the check reports a taken chord, and one held for voice as free",
     () =>
       withShortcuts(async ({ set, check }) => {
         native.taken.add("Alt+Shift+S");
         expect(await check(STOP)).toBe(false);
         expect(await check(TALK)).toBe(true);
         expect(native.registered.size).toBe(0); // the check holds nothing
-        await set({ talk: TALK, stopAudio: STOP, stopAgent: AGENT });
+        native.taken.add("Alt+Shift+A"); // claimed after the check saw it free
+        expect(await set({ talk: TALK, stopAudio: STOP, stopAgent: AGENT })).toEqual([
+          "stopAudio",
+          "stopAgent",
+        ]);
+        expect([...native.registered.keys()]).toEqual(["Alt+Shift+T"]);
+        native.taken.delete("Alt+Shift+A");
+        expect(await set({ talk: TALK, stopAudio: STOP, stopAgent: AGENT })).toEqual(["stopAudio"]);
         expect([...native.registered.keys()]).toEqual(["Alt+Shift+T", "Alt+Shift+A"]);
         expect(await check(TALK)).toBe(true);
         expect([...native.registered.keys()]).toEqual(["Alt+Shift+T", "Alt+Shift+A"]);

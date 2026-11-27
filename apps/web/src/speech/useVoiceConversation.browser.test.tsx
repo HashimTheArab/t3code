@@ -31,6 +31,7 @@ import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import stylesheet from "~/index.css?inline";
+import { formatSnapShotShortcutLabel } from "~/lib/snapShotShortcut";
 
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform takes seconds; see ChatView tests.
@@ -1285,13 +1286,17 @@ const SHORTCUTS = {
 } satisfies Partial<ClientSettings>;
 
 /** The desktop shell's voice shortcut IPC: what the page asked to register, and its presses. */
-function fakeShortcutBridge(taken: ReadonlyArray<string> = []) {
+function fakeShortcutBridge(
+  taken: ReadonlyArray<string> = [],
+  refused: ReadonlyArray<VoiceShortcutAction> = [], // claimed by another app after any check
+) {
   const requests: Array<VoiceConversationShortcuts | null> = [];
   const listeners = new Set<(action: VoiceShortcutAction) => void>();
   const reveals = vi.fn(async () => {});
   const stub = stubGlobal("desktopBridge", {
     setVoiceShortcuts: async (shortcuts: VoiceConversationShortcuts | null) => {
       requests.push(shortcuts);
+      return shortcuts === null ? [] : refused.filter((action) => shortcuts[action] !== null);
     },
     checkVoiceShortcut: async (shortcut: { key: string }) => !taken.includes(shortcut.key),
     onVoiceShortcut: (listener: (action: VoiceShortcutAction) => void) => {
@@ -1363,6 +1368,19 @@ it("desktop shortcuts register only for an open conversation, stand down under S
   voice()!.end();
   await vi.waitFor(() => expect(shell.requests.at(-1)).toBeNull());
   expect(spokenSends()).toHaveLength(1);
+});
+it("a chord the system refuses when the conversation registers it is named on the strip until End", async () => {
+  await using app = await openApp(THREADS.shortcuts, {}, SHORTCUTS);
+  using shell = fakeShortcutBridge([], ["stopAgent"]);
+  await startListening(app.devices);
+  const notice = page.getByText(
+    `Taken by another app: ${formatSnapShotShortcutLabel(SHORTCUTS.voiceConversationShortcuts.stopAgent)}.`,
+  );
+  await expect.element(notice).toBeVisible();
+  expect(shell.requests).toEqual([SHORTCUTS.voiceConversationShortcuts]);
+  voice()!.end();
+  await vi.waitFor(() => expect(shell.requests.at(-1)).toBeNull());
+  await expect.element(notice).not.toBeInTheDocument();
 });
 it("Talk with a pending question focuses it and captures nothing; Stop agent focuses Stop without stopping the run, a draft notwithstanding", async () => {
   const thread = THREADS.shortcutRequest;

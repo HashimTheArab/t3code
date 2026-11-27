@@ -12,6 +12,7 @@ import {
   DesktopCaptureConfigApplied,
   SnapShotKeyChord,
   VoiceConversationShortcuts,
+  VoiceShortcutAction,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -252,10 +253,10 @@ export const installVoiceShortcuts = Effect.fn("desktop.ipc.installVoiceShortcut
     DesktopIpc.makeIpcMethod({
       channel: IpcChannels.SET_VOICE_SHORTCUTS_CHANNEL,
       payload: Schema.NullOr(VoiceConversationShortcuts),
-      result: Schema.Void,
+      result: Schema.Array(VoiceShortcutAction),
       handler: Effect.fn("desktop.ipc.setVoiceShortcuts")(function* (chosen, event) {
         const window = yield* ensureTrustedSnapShotSender(event);
-        shortcuts.set(chosen, window.webContents);
+        return shortcuts.set(chosen, window.webContents);
       }),
     }),
   );
