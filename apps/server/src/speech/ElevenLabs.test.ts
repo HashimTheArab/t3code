@@ -240,19 +240,14 @@ it.effect("relays a short first clause, then each later segment, in order and fr
     const vendor = yield* fakeVendor;
     const client = yield* open(yield* service(vendor));
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Sure." });
+    yield* client.send({ type: "segment", text: "Sure." });
     const upstream = yield* Queue.take(vendor.connections);
     expect(upstream.url).toBe(
       "/v1/text-to-dialogue/stream-input?model_id=eleven_v4_turbo&output_format=mp3_44100_128",
     );
     expect(upstream.headers["xi-api-key"]).toBe(KEY);
     expect(yield* upstream.received.take).toEqual({ voices: [VOICE] });
-    expect(yield* client.next).toEqual({
-      type: "ready",
-      codec: "mp3",
-      sampleRate: 44_100,
-      channels: 1,
-    });
+    expect(yield* client.next).toEqual({ type: "ready" });
     expect(yield* upstream.received.take).toEqual({
       inputs: [{ text: "Sure.", voice_id: VOICE, new_turn: true }],
     });
@@ -262,20 +257,23 @@ it.effect("relays a short first clause, then each later segment, in order and fr
     upstream.audio([3], true);
     expect(yield* client.next).toEqual({ binary: [1, 2] });
     expect(yield* client.next).toEqual({ binary: [3] });
-    expect(yield* client.next).toEqual({ type: "segment-end", id: 0 });
+    expect(yield* client.next).toEqual({ type: "segment-end" });
 
-    for (const [id, text] of [
+    for (const [byte, text] of [
       [1, "Here is the rest of the answer, which is long."],
       [2, "And a last sentence."],
     ] as const) {
-      yield* client.send({ type: "segment", id, text });
+      yield* client.send({ type: "segment", text });
       expect(yield* upstream.received.take).toEqual({
         inputs: [{ text, voice_id: VOICE, new_turn: true }],
       });
       expect(yield* upstream.received.take).toEqual({ flush: true });
-      upstream.say({ audio: Buffer.from([id]).toString("base64"), is_final_audio_for_turn: true });
-      expect(yield* client.next).toEqual({ binary: [id] });
-      expect(yield* client.next).toEqual({ type: "segment-end", id });
+      upstream.say({
+        audio: Buffer.from([byte]).toString("base64"),
+        is_final_audio_for_turn: true,
+      });
+      expect(yield* client.next).toEqual({ binary: [byte] });
+      expect(yield* client.next).toEqual({ type: "segment-end" });
     }
     expect(vendor.dials).toHaveLength(1);
 
@@ -290,10 +288,10 @@ it.effect("a second segment before the first one's end is refused as invalid", (
     const vendor = yield* fakeVendor;
     const client = yield* open(yield* service(vendor));
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "First." });
+    yield* client.send({ type: "segment", text: "First." });
     const upstream = yield* Queue.take(vendor.connections);
     expect(yield* client.next).toMatchObject({ type: "ready" });
-    yield* client.send({ type: "segment", id: 1, text: "Too soon." });
+    yield* client.send({ type: "segment", text: "Too soon." });
     expect(yield* client.next).toEqual({ close: 1008 });
     yield* wait(upstream.closed);
   }).pipe(Effect.provide(layer())),
@@ -307,12 +305,12 @@ it.effect.each([
     const vendor = yield* fakeVendor;
     const client = yield* open(yield* service(vendor));
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Hello there." });
+    yield* client.send({ type: "segment", text: "Hello there." });
     const upstream = yield* Queue.take(vendor.connections);
     yield* client.next;
     upstream.audio([9], afterEnd);
     yield* client.next;
-    if (afterEnd) expect(yield* client.next).toEqual({ type: "segment-end", id: 0 });
+    if (afterEnd) expect(yield* client.next).toEqual({ type: "segment-end" });
     yield* client.close;
     yield* wait(upstream.closed);
   }).pipe(Effect.provide(layer())),
@@ -323,13 +321,13 @@ it.effect("idles out 15 s after the last segment ends, but not while one is bein
     const vendor = yield* fakeVendor;
     const client = yield* open(yield* service(vendor));
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "A long answer." });
+    yield* client.send({ type: "segment", text: "A long answer." });
     const upstream = yield* Queue.take(vendor.connections);
     yield* client.next;
     yield* upstream.received.take;
     yield* upstream.received.take;
     yield* upstream.received.take;
-    // Audio keeps flowing for 27 s, past the idle limit, within the progress limit each time.
+    // Audio keeps flowing for 27 s, past the idle limit, never 15 s apart.
     for (const byte of [1, 2, 3]) {
       upstream.audio([byte]);
       expect(yield* client.next).toEqual({ binary: [byte] });
@@ -337,7 +335,7 @@ it.effect("idles out 15 s after the last segment ends, but not while one is bein
     }
     upstream.audio([4], true);
     expect(yield* client.next).toEqual({ binary: [4] });
-    expect(yield* client.next).toEqual({ type: "segment-end", id: 0 });
+    expect(yield* client.next).toEqual({ type: "segment-end" });
     yield* TestClock.adjust("15 seconds");
     expect(yield* client.next).toEqual({ close: 1000 });
     yield* wait(upstream.closed);
@@ -345,60 +343,24 @@ it.effect("idles out 15 s after the last segment ends, but not while one is bein
 );
 
 it.effect.each([
-  { name: "a vendor that goes silent before its final frame", hold: false, beats: 0, last: 10 },
-  { name: "a client that stops draining audio", hold: true, beats: 0, last: 10 },
-  // Progress every 9 s for 3 minutes: only the segment deadline ends it.
-  { name: "a vendor that never finishes the segment", hold: false, beats: 19, last: 9 },
-])("$name ends the stream as stalled and closes ElevenLabs", ({ hold, beats, last }) =>
+  { name: "a vendor that goes silent before its final frame", hold: false },
+  { name: "a client that stops draining audio", hold: true },
+])("$name ends the stream as stalled and closes ElevenLabs", ({ hold }) =>
   Effect.gen(function* () {
     const vendor = yield* fakeVendor;
     const client = yield* open(yield* service(vendor));
     if (hold) yield* client.hold;
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Stalls." });
+    yield* client.send({ type: "segment", text: "Stalls." });
     const upstream = yield* Queue.take(vendor.connections);
     yield* client.next;
     for (let index = 0; index < 3; index++) yield* upstream.received.take;
     upstream.audio([1]);
     expect(yield* client.next).toEqual({ binary: [1] });
-    for (let index = 0; index < beats; index++) {
-      yield* TestClock.adjust("9 seconds");
-      upstream.audio([2]);
-      expect(yield* client.next).toEqual({ binary: [2] });
-    }
-    yield* TestClock.adjust(`${last} seconds`);
+    yield* TestClock.adjust("15 seconds");
     expect(yield* client.next).toEqual(errorOf("stalled"));
     expect(yield* client.next).toEqual({ close: 1008 });
     yield* wait(upstream.closed);
-  }).pipe(Effect.provide(layer())),
-);
-
-it.effect("refuses a stream beyond the slots as busy without cutting off the open ones", () =>
-  Effect.gen(function* () {
-    const vendor = yield* fakeVendor;
-    const relay = yield* service(vendor);
-    const open3 = [];
-    for (let index = 0; index < 3; index++) {
-      const client = yield* open(relay);
-      yield* client.send({ type: "start", voiceId: VOICE });
-      yield* client.send({ type: "segment", id: 0, text: `Reply ${index}.` });
-      expect(yield* client.next).toMatchObject({ type: "ready" });
-      open3.push({ client, upstream: yield* Queue.take(vendor.connections) });
-    }
-    const fourth = yield* open(relay);
-    yield* fourth.send({ type: "start", voiceId: VOICE });
-    yield* fourth.send({ type: "segment", id: 0, text: "Me too." });
-    expect(yield* fourth.next).toEqual(errorOf("busy"));
-    expect(vendor.dials).toHaveLength(3);
-    open3[0]!.upstream.audio([7], true);
-    expect(yield* open3[0]!.client.next).toEqual({ binary: [7] });
-    // A closed stream frees its slot.
-    yield* open3[1]!.client.close;
-    yield* wait(open3[1]!.upstream.closed);
-    const fifth = yield* open(relay);
-    yield* fifth.send({ type: "start", voiceId: VOICE });
-    yield* fifth.send({ type: "segment", id: 0, text: "Now." });
-    expect(yield* fifth.next).toMatchObject({ type: "ready" });
   }).pipe(Effect.provide(layer())),
 );
 
@@ -420,7 +382,7 @@ it.effect.each([
     vendor.handshake = async () => ({ status, body });
     const client = yield* open(yield* service(vendor));
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Hi." });
+    yield* client.send({ type: "segment", text: "Hi." });
     expect(yield* client.next).toEqual(errorOf(reason));
     expect(yield* client.next).toEqual({ close: 1008 });
   }).pipe(Effect.provide(layer())),
@@ -440,7 +402,7 @@ it.effect.each([
     const vendor = yield* fakeVendor;
     const client = yield* open(yield* service(vendor));
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Hi." });
+    yield* client.send({ type: "segment", text: "Hi." });
     const upstream = yield* Queue.take(vendor.connections);
     yield* client.next;
     upstream.say(message);
@@ -476,7 +438,7 @@ it.effect.each([
     const relay = yield* service(vendor);
     const client = yield* open(relay);
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Hi." });
+    yield* client.send({ type: "segment", text: "Hi." });
     expect(yield* client.next).toEqual(errorOf(reason));
     expect(vendor.dials).toEqual([]);
     expect(yield* relay.usage.pipe(Effect.map((usage) => usage.characters))).toBe(0);
@@ -490,7 +452,7 @@ it.effect("sends the key only as the handshake header, never to the client, a bo
     const relay = yield* service(vendor);
     const client = yield* open(relay);
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Hi." });
+    yield* client.send({ type: "segment", text: "Hi." });
     const upstream = yield* Queue.take(vendor.connections);
     expect(upstream.headers["xi-api-key"]).toBe(KEY);
     const sent = [];
@@ -501,7 +463,7 @@ it.effect("sends the key only as the handshake header, never to the client, a bo
     vendor.handshake = async () => ({ status: 401, body: "{}" });
     const refused = yield* open(relay);
     yield* refused.send({ type: "start", voiceId: VOICE });
-    yield* refused.send({ type: "segment", id: 0, text: "Again." });
+    yield* refused.send({ type: "segment", text: "Again." });
     expect(yield* refused.next).toEqual(errorOf("rejected-key"));
     expect(vendor.dials.map((dial) => dial.headers["xi-api-key"])).toEqual([KEY, KEY]);
     const exposed = [
@@ -525,7 +487,7 @@ it.effect("counts characters before sending them and refuses past the monthly ca
     expect(Array.from(twenty)).toHaveLength(20);
     const first = yield* open(relay);
     yield* first.send({ type: "start", voiceId: VOICE });
-    yield* first.send({ type: "segment", id: 0, text: twenty });
+    yield* first.send({ type: "segment", text: twenty });
     const upstream = yield* Queue.take(vendor.connections);
     for (let index = 0; index < 3; index++) yield* upstream.received.take;
     yield* first.next;
@@ -535,7 +497,7 @@ it.effect("counts characters before sending them and refuses past the monthly ca
     yield* setSettings({ elevenLabsMonthlyCharacterCap: 40 });
     const racers = [yield* open(relay), yield* open(relay)];
     for (const racer of racers) yield* racer.send({ type: "start", voiceId: VOICE });
-    yield* Effect.forEach(racers, (racer) => racer.send({ type: "segment", id: 0, text: twenty }), {
+    yield* Effect.forEach(racers, (racer) => racer.send({ type: "segment", text: twenty }), {
       concurrency: "unbounded",
     });
     const answers = yield* Effect.forEach(racers, (racer) => racer.next);
@@ -551,7 +513,7 @@ it.effect("counts characters before sending them and refuses past the monthly ca
     upstream.audio([1], true);
     yield* first.next;
     yield* first.next;
-    yield* first.send({ type: "segment", id: 1, text: "More." });
+    yield* first.send({ type: "segment", text: "More." });
     expect(yield* first.next).toEqual(errorOf("cap-reached"));
     yield* wait(upstream.closed);
     expect(yield* Effect.sync(upstream.received.size)).toBe(0);
@@ -562,7 +524,7 @@ it.effect("counts characters before sending them and refuses past the monthly ca
     expect(yield* restarted.usage).toEqual({ month: "2026-11", characters: 40 });
     const again = yield* open(restarted);
     yield* again.send({ type: "start", voiceId: VOICE });
-    yield* again.send({ type: "segment", id: 0, text: "Okay." });
+    yield* again.send({ type: "segment", text: "Okay." });
     expect(yield* again.next).toMatchObject({ type: "ready" });
     expect(yield* restarted.usage).toEqual({ month: "2026-11", characters: 45 });
     yield* again.close;
@@ -572,14 +534,14 @@ it.effect("counts characters before sending them and refuses past the monthly ca
     expect(yield* restarted.usage).toEqual({ month: "2026-12", characters: 0 });
     const december = yield* open(restarted);
     yield* december.send({ type: "start", voiceId: VOICE });
-    yield* december.send({ type: "segment", id: 0, text: "December." });
+    yield* december.send({ type: "segment", text: "December." });
     expect(yield* december.next).toMatchObject({ type: "ready" });
     yield* december.close;
     yield* TestClock.setTime(Date.UTC(2026, 10, 30, 23, 30));
     expect((yield* Effect.flip(restarted.usage)).reason).toBe("usage-unavailable");
     const backward = yield* open(restarted);
     yield* backward.send({ type: "start", voiceId: VOICE });
-    yield* backward.send({ type: "segment", id: 0, text: "Back." });
+    yield* backward.send({ type: "segment", text: "Back." });
     expect(yield* backward.next).toEqual(errorOf("usage-unavailable"));
     yield* TestClock.setTime(Date.UTC(2026, 11, 1, 1, 0));
     expect(yield* restarted.usage).toEqual({ month: "2026-12", characters: 9 });
@@ -597,7 +559,7 @@ it.effect("a usage file that cannot be written or read pauses paid speech until 
     const speak = Effect.fn("test.speak")(function* (target: typeof relay, text: string) {
       const client = yield* open(target);
       yield* client.send({ type: "start", voiceId: VOICE });
-      yield* client.send({ type: "segment", id: 0, text });
+      yield* client.send({ type: "segment", text });
       return yield* client.next;
     });
     expect(yield* speak(relay, "Hello.")).toMatchObject({ type: "ready" });
@@ -656,11 +618,29 @@ it.effect.each([
     const relay = yield* service(vendor).pipe(Effect.provide(holdRename(writing, release.promise)));
     const client = yield* open(relay);
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Hello." });
+    yield* client.send({ type: "segment", text: "Hello." });
     yield* wait(writing.promise);
     yield* setSettings(change);
     release.resolve();
     expect(yield* client.next).toEqual(errorOf(reason));
+    expect(vendor.dials).toEqual([]);
+  }).pipe(Effect.provide(layer())),
+);
+
+it.effect("an admission that hangs ends the stream as stalled before anything dials", () =>
+  Effect.gen(function* () {
+    const vendor = yield* fakeVendor;
+    const writing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const relay = yield* service(vendor).pipe(Effect.provide(holdRename(writing, release.promise)));
+    const client = yield* open(relay);
+    yield* client.send({ type: "start", voiceId: VOICE });
+    yield* client.send({ type: "segment", text: "Hello." });
+    yield* wait(writing.promise);
+    yield* TestClock.adjust("15 seconds");
+    release.resolve();
+    expect(yield* client.next).toEqual(errorOf("stalled"));
+    expect(yield* client.next).toEqual({ close: 1008 });
     expect(vendor.dials).toEqual([]);
   }).pipe(Effect.provide(layer())),
 );
@@ -688,7 +668,7 @@ it.effect.each([
     };
     const client = yield* open(yield* service(vendor));
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Hello." });
+    yield* client.send({ type: "segment", text: "Hello." });
     yield* wait(dialed.promise);
     yield* setSettings(change);
     release.resolve();
@@ -713,7 +693,7 @@ it.effect.each([
       const vendor = yield* fakeVendor;
       const client = yield* open(yield* service(vendor));
       yield* client.send({ type: "start", voiceId: VOICE });
-      yield* client.send({ type: "segment", id: 0, text: "Hello." });
+      yield* client.send({ type: "segment", text: "Hello." });
       const upstream = yield* Queue.take(vendor.connections);
       for (let index = 0; index < 3; index++) yield* upstream.received.take;
       upstream.audio([1], true);
@@ -721,7 +701,7 @@ it.effect.each([
       yield* client.next;
       yield* client.next;
       yield* setSettings(change);
-      yield* client.send({ type: "segment", id: 1, text: "More." });
+      yield* client.send({ type: "segment", text: "More." });
       expect(yield* client.next).toEqual(errorOf(reason));
       yield* wait(upstream.closed);
       expect(yield* Effect.sync(upstream.received.size)).toBe(0);
@@ -734,13 +714,13 @@ it.effect("a vault answering differently behind the same reference is a changed 
     const vendor = yield* fakeVendor;
     const client = yield* open(yield* service(vendor));
     yield* client.send({ type: "start", voiceId: VOICE });
-    yield* client.send({ type: "segment", id: 0, text: "Hello." });
+    yield* client.send({ type: "segment", text: "Hello." });
     const upstream = yield* Queue.take(vendor.connections);
     for (let index = 0; index < 3; index++) yield* upstream.received.take;
     upstream.audio([1], true);
     for (let index = 0; index < 3; index++) yield* client.next;
     resolver.value = "xi-another-account";
-    yield* client.send({ type: "segment", id: 1, text: "More." });
+    yield* client.send({ type: "segment", text: "More." });
     expect(yield* client.next).toEqual(errorOf("key-changed"));
     yield* wait(upstream.closed);
     resolver.value = undefined;
@@ -897,12 +877,12 @@ it.live(
       const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
       yield* wait(new Promise((resolve) => socket.once("open", resolve)));
       socket.send(JSON.stringify({ type: "start", voiceId: VOICE }));
-      socket.send(JSON.stringify({ type: "segment", id: 0, text: "Sure." }));
+      socket.send(JSON.stringify({ type: "segment", text: "Sure." }));
       const upstream = yield* Queue.take(vendor.connections);
       upstream.audio([5, 6], true);
       expect(decodeEvent(yield* Queue.take(frames))).toMatchObject({ type: "ready" });
       expect(yield* Queue.take(frames)).toEqual([5, 6]);
-      expect(decodeEvent(yield* Queue.take(frames))).toEqual({ type: "segment-end", id: 0 });
+      expect(decodeEvent(yield* Queue.take(frames))).toEqual({ type: "segment-end" });
       yield* sessions.revoke(operator.sessionId);
       yield* wait(Promise.all([upstream.closed, closed]));
     }).pipe(Effect.scoped, Effect.provide(routeLayer)),

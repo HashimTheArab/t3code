@@ -298,12 +298,12 @@ it("an ElevenLabs segment is bounded in code points, and older servers' key stat
   const decodeCommand = decodeElevenLabsCommand;
   // 3,500 emoji are 7,000 UTF-16 units but within the code-point bound.
   expect(
-    decodeCommand(JSON.stringify({ type: "segment", id: 0, text: "🎉".repeat(3_500) })),
+    decodeCommand(JSON.stringify({ type: "segment", text: "🎉".repeat(3_500) })),
   ).toMatchObject({
     type: "segment",
   });
   expect(() =>
-    decodeCommand(JSON.stringify({ type: "segment", id: 0, text: "a".repeat(3_501) })),
+    decodeCommand(JSON.stringify({ type: "segment", text: "a".repeat(3_501) })),
   ).toThrow();
   expect(() => decodeCommand(JSON.stringify({ type: "start", voiceId: "../voices" }))).toThrow();
   expect(decodeCloudKeys({ openai: true, xai: false })).toEqual({

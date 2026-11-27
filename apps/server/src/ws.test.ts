@@ -140,7 +140,6 @@ import * as ReviewService from "./review/ReviewService.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as VoiceSession from "./speech/VoiceSession.ts";
-import * as ElevenLabs from "./speech/ElevenLabs.ts";
 import type * as VoiceEngine from "./speech/VoiceEngine.ts";
 import { layerEngines, makeFakeVoiceEngine } from "./speech/VoiceEngine.testkit.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
@@ -844,8 +843,6 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(TriageService.TriageService)({}),
   Layer.mock(TextGenerators.TextGenerators)({}),
   Layer.mock(VoiceSession.VoiceSessionService)({}),
-  // Any use is a defect: the vendor is reached only past the operate-scope guard.
-  Layer.mock(ElevenLabs.ElevenLabs)({}),
   Layer.mock(ProjectFaviconResolver.ProjectFaviconResolver)({}),
   Layer.mock(ProjectEnrichment.ProjectEnrichmentService)({}),
   Layer.mock(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator)({}),
@@ -3212,8 +3209,6 @@ const voiceTags = [
   WS_METHODS.voiceSessionOpen,
   WS_METHODS.voiceSessionSend,
   WS_METHODS.voiceFrontModels,
-  WS_METHODS.voiceElevenLabsUsage,
-  WS_METHODS.voiceElevenLabsVoices,
 ] as const;
 const voiceRpcs = WsRpcGroup.omit(
   ...[...WsRpcGroup.requests.keys()].filter(
@@ -3275,13 +3270,10 @@ it.effect("a voice session needs operate scope, and leaving its stream closes th
       ),
       // Where a front model would send is guarded like opening one.
       reader[WS_METHODS.voiceFrontModels]({}).pipe(Effect.flip),
-      // What the paid account holds and has spent is guarded like speaking with it.
-      reader[WS_METHODS.voiceElevenLabsUsage]({}).pipe(Effect.flip),
-      reader[WS_METHODS.voiceElevenLabsVoices]({}).pipe(Effect.flip),
     ]);
     assert.deepEqual(
       refused.map((error) => error._tag),
-      Array.from({ length: 5 }, () => "EnvironmentAuthorizationError"),
+      Array.from({ length: 3 }, () => "EnvironmentAuthorizationError"),
     );
     assert.strictEqual(yield* Queue.size(fake.calls), 0);
 

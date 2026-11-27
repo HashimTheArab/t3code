@@ -6,7 +6,6 @@ import {
   ElevenLabsUsage,
   type ElevenLabsVoice,
   ElevenLabsVoiceId,
-  isSecretReference,
   NonNegativeInt,
   SettingsSecretValue,
 } from "@t3tools/contracts";
@@ -24,7 +23,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -32,25 +30,14 @@ import * as Semaphore from "effect/Semaphore";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as Socket from "effect/socket/Socket";
 import * as ServerConfig from "../config.ts";
-import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { executeVendorRequest, isApiKey } from "./CloudSpeech.ts";
+import { executeVendorRequest, resolveCloudKey } from "./CloudSpeech.ts";
 
 const DIALOGUE_PATH =
   "/v1/text-to-dialogue/stream-input?model_id=eleven_v4_turbo&output_format=mp3_44100_128";
-const READY: ElevenLabsStreamEvent = {
-  type: "ready",
-  codec: "mp3",
-  sampleRate: 44_100,
-  channels: 1,
-};
-// Slots are refused, never taken over, so a second client cannot cut off the first one's reply.
-const MAX_STREAMS = 3;
-// Under ElevenLabs' 20 s, so the upstream socket never needs a keep-alive.
+// Under ElevenLabs' 20 s, so the upstream socket never needs a keep-alive; a segment that long
+// without activity has stalled.
 const IDLE_MS = 15_000;
-// Neither ElevenLabs nor the client's socket moved within an active segment.
-const PROGRESS_MS = 10_000;
-const SEGMENT_DEADLINE_MS = 180_000;
 const VOICE_PAGES = 10;
 const USAGE_FILE = "elevenlabs-usage.json";
 
@@ -121,17 +108,7 @@ const PersistedUsage = Schema.Struct({
 const decodePersistedUsage = Schema.decodeUnknownOption(Schema.fromJsonString(PersistedUsage));
 const encodePersistedUsage = Schema.encodeSync(Schema.fromJsonString(PersistedUsage));
 const encodeEvent = Schema.encodeSync(Schema.fromJsonString(ElevenLabsStreamEvent));
-const VendorRequest = Schema.Union([
-  Schema.Struct({ voices: Schema.Array(Schema.String) }),
-  Schema.Struct({
-    inputs: Schema.Array(
-      Schema.Struct({ text: Schema.String, voice_id: Schema.String, new_turn: Schema.Boolean }),
-    ),
-  }),
-  Schema.Struct({ flush: Schema.Literal(true) }),
-]);
-const encodeVendorRequest = Schema.encodeSync(Schema.fromJsonString(VendorRequest));
-const encodeUnknown = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 type Credential = { readonly source: SettingsSecretValue; readonly key: string };
 type Ending = ElevenLabsErrorReason | "closed" | "idle" | "invalid";
@@ -190,7 +167,6 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
   const path = yield* Path.Path;
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const usagePath = path.join(stateDir, USAGE_FILE);
-  const slots = yield* Semaphore.make(MAX_STREAMS);
   const ledgerLock = yield* Semaphore.make(1);
 
   const current = settings.getSettings.pipe(Effect.catch(() => fail("network")));
@@ -199,11 +175,8 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
   const credential = Effect.fn("ElevenLabs.credential")(function* (fresh: boolean) {
     const source = (yield* current).cloudSpeechCredentials.elevenlabs;
     if (!source) return yield* fail("missing-key");
-    if (fresh && isSecretReference(source)) yield* resolver.invalidate([source]);
-    const key = yield* requireSettingsSecret(resolver, source).pipe(
-      Effect.catch(() => fail("unreadable-key")),
-    );
-    if (!isApiKey(key)) return yield* fail("unreadable-key");
+    const key = Option.getOrUndefined(yield* resolveCloudKey(resolver, source, fresh));
+    if (!key) return yield* fail("unreadable-key");
     return { source, key } satisfies Credential;
   });
   // A changed setting, or a vault answering differently for the same reference, ends the request.
@@ -213,26 +186,18 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
       return yield* fail("key-changed");
   });
 
-  // Undefined until read; null when no file exists. Only a durable write changes it.
-  let ledger: { month: string; characters: number } | null | "unavailable" | undefined;
   const month = DateTime.now.pipe(Effect.map((now) => DateTime.formatIso(now).slice(0, 7)));
-  const load = Effect.gen(function* () {
-    if (ledger !== undefined && ledger !== "unavailable") return ledger;
-    const read = yield* Effect.result(fs.readFileString(usagePath));
-    if (Result.isFailure(read) && read.failure.reason._tag === "NotFound") return (ledger = null);
-    const decoded = Result.isSuccess(read) ? decodePersistedUsage(read.success) : Option.none();
-    if (Option.isSome(decoded)) return (ledger = decoded.value);
-    if (ledger !== "unavailable")
-      yield* Effect.logWarning("ElevenLabs usage file is unreadable; paid speech is paused");
-    return (ledger = "unavailable");
-  });
   // Months only roll forward: a clock behind the stored month must not reopen a spent one.
   const thisMonth = Effect.gen(function* () {
-    const stored = yield* load;
-    if (stored === "unavailable") return yield* fail("usage-unavailable");
     const now = yield* month;
-    if (stored && stored.month > now) return yield* fail("usage-unavailable");
-    return { month: now, characters: stored?.month === now ? stored.characters : 0 };
+    const read = yield* Effect.result(fs.readFileString(usagePath));
+    if (Result.isFailure(read) && read.failure.reason._tag === "NotFound")
+      return { month: now, characters: 0 };
+    const stored = Result.isSuccess(read)
+      ? Option.getOrUndefined(decodePersistedUsage(read.success))
+      : undefined;
+    if (!stored || stored.month > now) return yield* fail("usage-unavailable");
+    return { month: now, characters: stored.month === now ? stored.characters : 0 };
   });
   const usage = ledgerLock.withPermits(1)(thisMonth).pipe(Effect.withSpan("ElevenLabs.usage"));
   const cap = current.pipe(Effect.map((value) => value.elevenLabsMonthlyCharacterCap));
@@ -243,16 +208,14 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
         const used = yield* thisMonth;
         const total = used.characters + characters;
         if (total > (yield* cap)) return yield* fail("cap-reached");
-        const next = { month: used.month, characters: total };
         yield* writeFileStringAtomically({
           filePath: usagePath,
-          contents: `${encodePersistedUsage({ version: 1, ...next })}\n`,
+          contents: `${encodePersistedUsage({ version: 1, month: used.month, characters: total })}\n`,
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
           Effect.catch(() => fail("usage-unavailable")),
         );
-        ledger = next;
         return total;
       }),
     );
@@ -302,13 +265,10 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
     const work = yield* Scope.fork(yield* Scope.Scope);
     const outcome = yield* Deferred.make<Ending>();
     const end = (ending: Ending) => Deferred.succeed(outcome, ending).pipe(Effect.asVoid);
-    // Deadlines run from these instants, so the watchdog's own timing never moves them.
+    // Any frame from either side, or audio the client took, is activity.
     let lastActivity = yield* Clock.currentTimeMillis;
-    let lastProgress = lastActivity;
-    const wake = yield* Queue.sliding<void>(1);
-    const poke = Queue.offer(wake, undefined).pipe(Effect.asVoid);
-    const progressed = Effect.map(Clock.currentTimeMillis, (now) => {
-      lastProgress = now;
+    const touch = Effect.map(Clock.currentTimeMillis, (now) => {
+      lastActivity = now;
     });
     // A client that is gone ends the stream; its own reader reports it too.
     const toClient = (chunk: string | Uint8Array) =>
@@ -317,8 +277,7 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
     let voiceId: string | undefined;
     let held: Credential | undefined;
     let upstream: Socket.Writer | undefined;
-    // `speaking` once the text is on its way; admission has only the segment deadline.
-    let inFlight: { id: number; deadline: number; speaking: boolean } | undefined;
+    let inFlight = false;
 
     const pump = Effect.fnUntraced(function* (pull: Socket.Reader["pull"]) {
       while (true) {
@@ -328,20 +287,17 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
           const message = Option.getOrUndefined(decodeVendorMessage(text));
           if (!message) return yield* fail("network");
           if (message.error !== undefined && message.error !== null)
-            return yield* fail(vendorReason(encodeUnknown([message.error, message.message])));
-          yield* progressed;
+            return yield* fail(vendorReason(encodeJson([message.error, message.message])));
+          yield* touch;
           if (message.audio) {
             yield* toClient(Buffer.from(message.audio, "base64"));
             // Waiting here stops reading ElevenLabs, whose socket then pauses at its buffer limit.
             yield* drained;
-            yield* progressed;
+            yield* touch;
           }
-          if (message.is_final_audio_for_turn && inFlight?.speaking) {
-            const { id } = inFlight;
-            inFlight = undefined;
-            lastActivity = yield* Clock.currentTimeMillis;
-            yield* poke;
-            yield* send({ type: "segment-end", id });
+          if (message.is_final_audio_for_turn && inFlight) {
+            inFlight = false;
+            yield* send({ type: "segment-end" });
           }
           // Nothing asks ElevenLabs to finish, so a final frame means it ended the stream itself.
           if (message.is_final) return yield* fail("network");
@@ -385,11 +341,6 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
       if (!voiceId) return yield* end("invalid");
       if (held) yield* verify(held);
       else held = yield* credential(true);
-      if (!upstream) {
-        const free = yield* slots.takeIfAvailable(1);
-        if (!free) return yield* fail("busy");
-        yield* Scope.addFinalizer(work, slots.release(1));
-      }
       const total = yield* debit(Array.from(text).length);
       // The key or the cap may have changed while the count was written.
       yield* verify(held);
@@ -397,25 +348,20 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
       if (!upstream) {
         const opened = yield* dial(held.key);
         yield* verify(held);
-        yield* opened.write(encodeVendorRequest({ voices: [voiceId] }));
+        yield* opened.write(encodeJson({ voices: [voiceId] }));
         upstream = opened;
-        yield* send(READY);
+        yield* send({ type: "ready" });
       }
-      if (inFlight) inFlight.speaking = true;
-      yield* progressed;
-      yield* poke;
-      yield* upstream.write(
-        encodeVendorRequest({ inputs: [{ text, voice_id: voiceId, new_turn: true }] }),
-      );
+      yield* touch;
+      yield* upstream.write(encodeJson({ inputs: [{ text, voice_id: voiceId, new_turn: true }] }));
       // Without a flush ElevenLabs holds a short clause until about 40 characters arrive.
-      yield* upstream.write(encodeVendorRequest({ flush: true }));
+      yield* upstream.write(encodeJson({ flush: true }));
     });
 
     const receive = Effect.fnUntraced(function* () {
       while (true) {
         const frames = yield* reader.value.pull;
-        lastActivity = yield* Clock.currentTimeMillis;
-        yield* poke;
+        yield* touch;
         for (const frame of frames) {
           const command =
             typeof frame === "string" ? Option.getOrUndefined(decodeCommand(frame)) : undefined;
@@ -425,11 +371,7 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
             voiceId = command.voiceId;
             continue;
           }
-          inFlight = {
-            id: command.id,
-            deadline: lastActivity + SEGMENT_DEADLINE_MS,
-            speaking: false,
-          };
+          inFlight = true;
           yield* speak(command.text).pipe(
             Effect.catchTags({
               ElevenLabsError: (error) => end(error.reason),
@@ -441,18 +383,12 @@ export const make = Effect.fn("ElevenLabs.make")(function* (
       }
     });
 
-    // Idle applies between segments only; a segment in flight has progress and completion limits.
+    // Activity only moves the deadline later, so the watchdog just sleeps until it.
     const watch = Effect.gen(function* () {
       while (true) {
-        const segment = inFlight;
-        const due = !segment
-          ? lastActivity + IDLE_MS
-          : segment.speaking
-            ? Math.min(lastProgress + PROGRESS_MS, segment.deadline)
-            : segment.deadline;
-        const now = yield* Clock.currentTimeMillis;
-        if (now >= due) return yield* end(segment ? "stalled" : "idle");
-        yield* Queue.take(wake).pipe(Effect.timeoutOption(Duration.millis(due - now)));
+        const quiet = (yield* Clock.currentTimeMillis) - lastActivity;
+        if (quiet >= IDLE_MS) return yield* end(inFlight ? "stalled" : "idle");
+        yield* Effect.sleep(Duration.millis(IDLE_MS - quiet));
       }
     });
 

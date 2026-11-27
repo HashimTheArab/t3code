@@ -218,7 +218,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   spokenMessages: Schema.optionalKey(Schema.Boolean),
   /** Answers `voice.session.open`, so a conversation can run on a front model. */
   voiceSessions: Schema.optionalKey(Schema.Boolean),
-  /** Relays ElevenLabs speech on `/ws/voice/session` and answers `voice.elevenLabs.*`. */
+  /** Relays ElevenLabs speech on `/ws/voice/session` and serves the account's voices and usage. */
   elevenLabsVoice: Schema.optionalKey(Schema.Boolean),
   /**
    * The server config's flags of the same names. A server that names them here lets a client

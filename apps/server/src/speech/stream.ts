@@ -22,6 +22,7 @@ import * as Scope from "effect/Scope";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Socket from "effect/socket/Socket";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { drained } from "../preview/PreviewTunnel.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as ElevenLabs from "./ElevenLabs.ts";
@@ -331,29 +332,13 @@ export const speechStreamRouteLayer = Layer.unwrap(
 // Above this the client is not keeping up with the audio, so reading ElevenLabs waits.
 const RELAY_SEND_HIGH_WATER = 256 * 1024;
 
-/** Waits until `transport` holds at most the high-water mark of unsent bytes, or closes. */
-const drainedBelow = (
-  transport: ReturnType<typeof NodeHttpServerRequest.toIncomingMessage>["socket"],
-) =>
-  Effect.callback<void>((resume) => {
-    if (transport.writableLength <= RELAY_SEND_HIGH_WATER || transport.destroyed)
-      return resume(Effect.void);
-    const done = () => resume(Effect.void);
-    transport.once("drain", done);
-    transport.once("close", done);
-    return Effect.sync(() => {
-      transport.off("drain", done);
-      transport.off("close", done);
-    });
-  });
-
 export const elevenLabsStreamRouteLayer = Layer.unwrap(
   Effect.gen(function* () {
     const elevenLabs = yield* ElevenLabs.ElevenLabs;
     return voiceSocketRoute(ELEVENLABS_STREAM_PATH, (socket, request) =>
       elevenLabs.relay(
         socket,
-        drainedBelow(NodeHttpServerRequest.toIncomingMessage(request).socket),
+        drained(NodeHttpServerRequest.toIncomingMessage(request).socket, RELAY_SEND_HIGH_WATER),
       ),
     );
   }),

@@ -778,17 +778,17 @@ export const ElevenLabsErrorReason = Schema.Literals([
   "cap-reached",
   // The usage count cannot be read or written, or the clock is behind its month.
   "usage-unavailable",
-  // Every relay slot is in use; nothing was cut off.
-  "busy",
   // ElevenLabs or the client stopped making progress mid-segment.
   "stalled",
   "network",
 ]);
 export type ElevenLabsErrorReason = typeof ElevenLabsErrorReason.Type;
 
-export class ElevenLabsError extends Schema.TaggedError<ElevenLabsError>()("ElevenLabsError", {
-  reason: ElevenLabsErrorReason,
-}) {
+export class ElevenLabsError extends Schema.TaggedError<ElevenLabsError>()(
+  "ElevenLabsError",
+  { reason: ElevenLabsErrorReason },
+  { httpApiStatus: 422 },
+) {
   override get message() {
     return `ElevenLabs request refused: ${this.reason}.`;
   }
@@ -799,7 +799,6 @@ export const ElevenLabsStreamCommand = Schema.Union([
   Schema.Struct({ type: Schema.Literal("start"), voiceId: ElevenLabsVoiceId }),
   Schema.Struct({
     type: Schema.Literal("segment"),
-    id: NonNegativeInt,
     text: TrimmedNonEmptyString.check(
       Schema.makeFilter((text) => Array.from(text).length <= ELEVENLABS_SEGMENT_MAX_CHARS, {
         expected: `at most ${ELEVENLABS_SEGMENT_MAX_CHARS} code points`,
@@ -809,15 +808,11 @@ export const ElevenLabsStreamCommand = Schema.Union([
 ]);
 export type ElevenLabsStreamCommand = typeof ElevenLabsStreamCommand.Type;
 
-/** Binary frames between `ready` and the last `segment-end` are the codec's bytes. */
+/** Binary frames between `ready` and the last `segment-end` are mp3 bytes, 44.1 kHz mono. */
 export const ElevenLabsStreamEvent = Schema.Union([
-  Schema.Struct({
-    type: Schema.Literal("ready"),
-    codec: Schema.Literal("mp3"),
-    sampleRate: Schema.Literal(44_100),
-    channels: Schema.Literal(1),
-  }),
-  Schema.Struct({ type: Schema.Literal("segment-end"), id: NonNegativeInt }),
+  Schema.Struct({ type: Schema.Literal("ready") }),
+  // Ends the audio of the one segment in flight.
+  Schema.Struct({ type: Schema.Literal("segment-end") }),
   // Terminal; the socket then closes. A clean close without one is the idle timeout.
   Schema.Struct({ type: Schema.Literal("error"), reason: ElevenLabsErrorReason }),
 ]);

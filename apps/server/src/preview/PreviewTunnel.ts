@@ -127,9 +127,9 @@ const SEND_HIGH_WATER_BYTES = 1024 * 1024;
 
 // Effect's WebSocket writer never waits for its send buffer, so a slow client would queue a
 // whole response in memory. `ws` writes its frames to the upgraded TCP socket; wait on that.
-const drained = (connection: NodeNet.Socket) =>
+export const drained = (connection: NodeNet.Socket, highWater: number) =>
   Effect.callback<void>((resume) => {
-    if (connection.writableLength <= SEND_HIGH_WATER_BYTES || connection.destroyed) {
+    if (connection.writableLength <= highWater || connection.destroyed) {
       return resume(Effect.void);
     }
     const stopWaiting = () => connection.off("drain", done).off("close", done);
@@ -182,7 +182,7 @@ const handler = Effect.gen(function* () {
     // So does switching the tunnel off.
     yield* Effect.raceFirst(
       Effect.raceFirst(
-        pump(upstream.reader, clientWriter, drained(connection)),
+        pump(upstream.reader, clientWriter, drained(connection, SEND_HIGH_WATER_BYTES)),
         pump(clientReader, upstream.writer),
       ),
       Effect.raceFirst(

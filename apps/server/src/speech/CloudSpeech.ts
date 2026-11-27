@@ -19,6 +19,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
@@ -35,7 +36,7 @@ const endpoints = {
 };
 const OPENROUTER_CATALOG_URL =
   "https://openrouter.ai/api/v1/models?output_modalities=transcription&zdr=true";
-export const isApiKey = Schema.is(CloudSpeechApiKey);
+const isApiKey = Schema.is(CloudSpeechApiKey);
 const isModelId = Schema.is(CloudSpeechModelId);
 const sameCredential = Schema.toEquivalence(SettingsSecretValue);
 const OpenRouterCatalog = Schema.Struct({
@@ -51,6 +52,17 @@ export const executeVendorRequest =
         Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
         Effect.provideService(HttpClient.TracerPropagationEnabled, false),
       );
+
+/** A saved key's value, or none when its vault cannot answer or it is not a key. `fresh` asks a vault again. */
+export const resolveCloudKey = Effect.fnUntraced(function* (
+  resolver: SecretResolver.SecretResolver["Service"],
+  source: SettingsSecretValue,
+  fresh: boolean,
+) {
+  if (fresh && isSecretReference(source)) yield* resolver.invalidate([source]);
+  const key = yield* requireSettingsSecret(resolver, source).pipe(Effect.option);
+  return Option.filter(key, isApiKey);
+});
 
 function wave(samples: Float32Array) {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
@@ -210,12 +222,8 @@ export const layer = Layer.effect(
         if (provider === "openrouter" && !(yield* models).some((entry) => entry.id === model))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
         // A vault that locked since the last recording must not authorize a new upload.
-        if (isSecretReference(source)) yield* resolver.invalidate([source]);
-        const unreadable = () => new CloudSpeechError({ provider, reason: "unreadable-key" });
-        const key = yield* requireSettingsSecret(resolver, source).pipe(
-          Effect.mapError(unreadable),
-        );
-        if (!isApiKey(key)) return yield* unreadable();
+        const key = Option.getOrUndefined(yield* resolveCloudKey(resolver, source, true));
+        if (!key) return yield* new CloudSpeechError({ provider, reason: "unreadable-key" });
         const audio = wave(samples);
         const request = HttpClientRequest.post(endpoints[provider].url).pipe(
           HttpClientRequest.bearerToken(Redacted.make(key)),
