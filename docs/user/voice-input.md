@@ -123,7 +123,11 @@ Conversation** in [Keybindings](./keybindings.md). Conversations start once a th
 its first message. Press the button again or **End** on the strip to stop; leaving the
 thread ends it too, and the agent keeps working in text.
 
-- **Listening** in **Settings → Voice → Conversations** picks the mode for the next
+**Settings → Voice → Conversations** shows a conversation as four steps, each with where it
+runs and what leaves this machine, and a summary of the typical response time measured
+here over the last 20 turns.
+
+- **Hearing you finish** picks the listening mode for the next
   conversation. **Hands-free** sends what you said when you stop talking. When an environment
   transcribes, a pause mid-sentence gets up to about two seconds for you to go on. **Push-to-talk**
   records only while you hold the dictation shortcut or the strip's talk button, and sends
@@ -156,6 +160,35 @@ utterance at a time. With a cloud destination, the first conversation after you 
 it says so before the microphone opens: hands-free sends everything it hears as speech,
 nearby voices included, and each utterance is billed. Answers are read on this device,
 Phonon included; no text goes to a speech service.
+
+### Direct relay or a front model
+
+**Front model** decides who answers first.
+
+- **Off: send my words directly** (direct relay, the default) sends each transcript to the
+  thread's agent as a message, as if you had typed it. You hear a short "sent" cue, then the
+  start of the agent's answer once its run finishes. Nothing goes anywhere else.
+- A **front model** answers within about a second, says what the agent is doing, and passes
+  your words on. It sends your words verbatim; when it would rather rephrase or merge them,
+  the strip shows the rewrite with **Send** and **Discard**, and nothing goes until you tap
+  **Send**. It never stops the agent or answers a request for you. The strip shows each send
+  as it went, with what you said when the two differ.
+  - **Claude** or **Codex (your plan)** runs on a provider you are signed in to and uses that
+    plan's limits, with no per-token charge. Your words and a short summary of the thread go
+    to Anthropic (`api.anthropic.com`) or OpenAI (`chatgpt.com`).
+  - A text generator with an **API key** sends them to that service and is billed per token;
+    a small model costs about $0.02–0.05 an hour of talking (an estimate).
+
+The first conversation to a destination asks before anything is sent there; **Use direct
+relay** starts without it. **Revoke** in the same row withdraws that permission, and an open
+conversation stops using the front model at its next turn. If the front model stops working,
+hits a usage limit or loses its sign-in, the strip says why and offers **Switch to direct
+relay** and **Retry front model**; nothing is sent on its own. **Use direct relay** and
+**Front model on** in the command palette switch the open conversation either way. Each
+front model shows how fast it reached its first words on this device; **Recommended** marks
+the fastest one you allowed once it answers within 0.9 seconds, and direct relay until then.
+
+The voices cost nothing: installed device voices and Phonon both run on this device.
 
 ## Improve recognition
 
