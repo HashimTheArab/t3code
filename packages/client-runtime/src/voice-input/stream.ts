@@ -17,6 +17,9 @@ import * as Schema from "effect/Schema";
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
 // Conversation audio waits in the socket window; a larger chunk adds directly to endpoint latency.
 const ENDPOINTING_CHUNK_BYTES = (SPEECH_SAMPLE_RATE * 4) / 10;
+// Two seconds of audio in flight however it is chunked, so 100 ms conversation chunks keep up on a
+// slow link as dictation's one-second chunks do.
+const SEND_WINDOW_BYTES = SPEECH_STREAM_MAX_CHUNK_BYTES * 2;
 
 /** Conversation mode: the environment finds the end of the utterance and transcribes it once. */
 export interface SpeechStreamEndpointing {
@@ -103,7 +106,10 @@ export function openSpeechStream(input: {
   // Consent is checked before each send, so a cancel between acknowledgements sends nothing more.
   const pump = () => {
     if (!isReady || closed || finishSent || (endpointed && !cloud)) return;
-    while (inFlight.length < 2 && queue.length) {
+    while (
+      queue.length &&
+      (!inFlight.length || inFlightBytes + queue[0]!.byteLength <= SEND_WINDOW_BYTES)
+    ) {
       if (!input.canSend()) return revoked();
       const chunk = queue.shift()!;
       inFlight.push(chunk.byteLength);

@@ -85,9 +85,9 @@ it("rejects recordings beyond the duration limit", async () => {
 it.each(["cancel", "revoke"])("does not send queued frames after %s", async (action) => {
   let allowed = true;
   const { socket, stream, abort, onText } = connect(undefined, () => allowed);
-  stream.feed(new Float32Array([0.1]));
-  stream.feed(new Float32Array([0.2]));
-  stream.feed(new Float32Array([0.3]));
+  // Two seconds fill the send window, so the third second is still queued.
+  for (let second = 0; second < 3; second++)
+    stream.feed(new Float32Array(SPEECH_STREAM_MAX_CHUNK_BYTES / 4));
   if (action === "cancel") abort.abort();
   else allowed = false;
   socket.receive({ type: "update", revision: 1, text: { committed: "late", tentative: "" } });
@@ -156,12 +156,23 @@ it("sends no audio to a server that predates endpointing or lacks Silero", async
 it("sends conversation audio in 100 ms chunks; dictation still merges a second", () => {
   const { socket } = converse(new Float32Array(16_000));
   socket.receive({ type: "ready", endpointing: true });
-  expect(socket.sent.map((frame) => (frame as Uint8Array).byteLength)).toEqual([6_400, 6_400]);
+  expect(socket.sent.map((frame) => (frame as Uint8Array).byteLength)).toEqual(
+    Array.from({ length: 10 }, () => 6_400),
+  );
 
   const dictation = connect(new Float32Array(16_000));
   expect(dictation.socket.sent.map((frame) => (frame as Uint8Array).byteLength)).toEqual([
     SPEECH_STREAM_MAX_CHUNK_BYTES,
   ]);
+});
+
+it("keeps two seconds of conversation audio in flight, as dictation does, so a slow link keeps up", () => {
+  const { socket, stream } = converse();
+  socket.receive({ type: "ready", endpointing: true });
+  stream.feed(new Float32Array(SPEECH_STREAM_MAX_CHUNK_BYTES / 4 / 2)); // half a second, unacknowledged
+  expect(socket.sent).toHaveLength(5);
+  stream.feed(new Float32Array((SPEECH_STREAM_MAX_CHUNK_BYTES / 4) * 2));
+  expect(socket.sent).toHaveLength(20);
 });
 
 it("checks consent before each send, so a grant lost mid-pump stops the next chunk", async () => {
@@ -174,18 +185,18 @@ it("checks consent before each send, so a grant lost mid-pump stops the next chu
 });
 
 it("trimming drops queued audio past a sample but keeps what was sent", async () => {
-  const { socket, stream } = converse(new Float32Array(1_600 * 4).map((_, i) => i));
+  const { socket, stream } = converse(new Float32Array(1_600 * 24).map((_, i) => i));
   socket.receive({ type: "ready", endpointing: true });
-  expect(socket.sent).toHaveLength(2);
-  stream.trim(1_600 * 2 + 100);
+  // Two seconds of 100 ms chunks are in flight; four chunks wait.
+  expect(socket.sent).toHaveLength(20);
+  stream.trim(1_600 * 20 + 100);
   const final = stream.finish();
-  socket.receive({ type: "update", revision: 1, text: null });
-  socket.receive({ type: "update", revision: 2, text: null });
-  socket.receive({ type: "update", revision: 3, text: null });
+  for (let revision = 1; revision <= 21; revision++)
+    socket.receive({ type: "update", revision, text: null });
   const audio = socket.sent.filter((frame) => typeof frame !== "string") as Uint8Array[];
   const samples = audio.flatMap((frame) => [...new Float32Array(frame.slice().buffer)]);
-  expect(samples).toHaveLength(1_600 * 2 + 100);
-  expect(samples.at(-1)).toBe(1_600 * 2 + 99);
+  expect(samples).toHaveLength(1_600 * 20 + 100);
+  expect(samples.at(-1)).toBe(1_600 * 20 + 99);
   expect(stream.dispatched()).toBe(true);
   expect(socket.sent.at(-1)).toBe('{"type":"finish"}');
   socket.receive({ type: "finished", text: "hello" });
@@ -195,26 +206,26 @@ it("trimming drops queued audio past a sample but keeps what was sent", async ()
 it("delivers endpointing events and drops unsent audio before the endpoint callback", async () => {
   const { socket, calls, onText, stream } = converse();
   socket.receive({ type: "ready", endpointing: true });
-  for (let chunk = 0; chunk < 4; chunk++)
+  for (let second = 0; second < 4; second++)
     stream.feed(new Float32Array(SPEECH_STREAM_MAX_CHUNK_BYTES / 4));
-  expect(socket.sent).toHaveLength(2);
+  expect(socket.sent).toHaveLength(20);
   socket.receive({ type: "speech-start", startSample: 512 });
   // An older server may still send previews; conversation mode never shows them.
   socket.receive({ type: "update", revision: 1, text: { committed: "", tentative: "hi" } });
-  expect(socket.sent).toHaveLength(3);
+  expect(socket.sent).toHaveLength(21);
   socket.receive({ type: "endpoint", endSample: 9600, voicedMs: 288 });
-  socket.receive({ type: "update", revision: 2, text: null });
-  socket.receive({ type: "update", revision: 3, text: null });
+  for (let revision = 2; revision <= 21; revision++)
+    socket.receive({ type: "update", revision, text: null });
   stream.feed(new Float32Array([0.5]));
   const final = stream.finish();
-  expect(socket.sent).toHaveLength(3);
+  expect(socket.sent).toHaveLength(21);
   socket.receive({ type: "finished", text: "hello" });
   await expect(final).resolves.toBe("hello");
   expect(onText).not.toHaveBeenCalled();
   expect(calls).toEqual([
     ["ready", 0],
-    ["speech-start", 512, 2],
-    ["endpoint", { endSample: 9600, voicedMs: 288 }, 3],
+    ["speech-start", 512, 20],
+    ["endpoint", { endSample: 9600, voicedMs: 288 }, 21],
   ]);
 });
 
