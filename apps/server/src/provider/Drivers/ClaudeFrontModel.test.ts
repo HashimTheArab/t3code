@@ -675,7 +675,7 @@ describe("Claude front model spawn environment", () => {
     host: NodeJS.ProcessEnv,
     instance: Record<string, string> = {},
   ) =>
-    mergeClaudeProcessEnvironment({ homePath }, instanceEnv(instance), host).pipe(
+    mergeClaudeProcessEnvironment({ homePath, enabled: true }, instanceEnv(instance), host).pipe(
       Effect.flatMap((env) => claudeFrontModelEnv({ homePath }, env)),
       Effect.filterOrElse(
         (env) => env !== undefined,
@@ -744,7 +744,7 @@ describe("Claude front model spawn environment", () => {
         Effect.gen(function* () {
           yield* writeSettings(homePath, { env: { CLAUDE_CODE_OAUTH_TOKEN: "settings-oauth" } });
           const inherited = (configDir: string, storeDir = "/keychain/identity") =>
-            mergeClaudeProcessEnvironment({ homePath: "" }, undefined, {
+            mergeClaudeProcessEnvironment({ homePath: "", enabled: true }, undefined, {
               PATH: "/usr/bin",
               CLAUDE_CONFIG_DIR: configDir,
               CLAUDE_SECURESTORAGE_CONFIG_DIR: storeDir,

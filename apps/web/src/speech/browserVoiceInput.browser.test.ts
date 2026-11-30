@@ -930,7 +930,7 @@ describe("conversation capture", () => {
     socket.receive({ type: "endpoint", endSample: 8_000 + 800 * MS, voicedMs: 780 });
     const sent = audioFrames(socket).length;
     h.play(200, "speech");
-    for (let ack = 1; ack <= 2; ack++)
+    for (let ack = 1; ack <= audioFrames(socket).length; ack++)
       socket.receive({ type: "update", revision: ack, text: null });
     await vi.waitFor(() =>
       expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 8_000 + 800 * MS }),
@@ -1083,7 +1083,7 @@ describe("conversation capture", () => {
     socket.receive({ type: "ready", endpointing: true });
     socket.receive({ type: "endpoint", endSample: 3_000, voicedMs: 300 });
     h.play(40, "silence");
-    for (let ack = 1; ack <= 2; ack++)
+    for (let ack = 1; ack <= audioFrames(socket).length; ack++)
       socket.receive({ type: "update", revision: ack, text: null });
     await vi.waitFor(() =>
       expect(commands(socket).at(-1)).toEqual({ type: "finish", endSample: 3_000 }),
